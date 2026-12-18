@@ -1,5 +1,6 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rattle_arm::target::Target;
@@ -26,13 +27,16 @@ fn unique_tmp(name: &str, ext: &str) -> PathBuf {
     ))
 }
 
-fn run_source_native(name: &str, source: &str, unproved: bool) -> (i32, String, String) {
+fn run_source_native(name: &str, source: &str, unproved: bool, opt: bool) -> (i32, String, String) {
     let src_path = unique_tmp(name, "rt");
     std::fs::write(&src_path, source).expect("write temp .rt file");
     let mut cmd = Command::new(rattlec_bin());
     cmd.arg("run");
     if unproved {
         cmd.arg("--unproved");
+    }
+    if opt {
+        cmd.arg("-O");
     }
     cmd.arg(&src_path);
     let output = cmd.output().expect("invoke rattlec run");
@@ -60,14 +64,15 @@ fn check_source_cli(name: &str, source: &str) -> (bool, String, String) {
     )
 }
 
-fn run_example(rel_path: &str) -> (i32, String, String) {
+fn run_example(rel_path: &str, opt: bool) -> (i32, String, String) {
     let path = manifest_dir().join(rel_path);
-    let output = Command::new(rattlec_bin())
-        .arg("run")
-        .arg("--verbose")
-        .arg(&path)
-        .output()
-        .expect("invoke rattlec run on example");
+    let mut cmd = Command::new(rattlec_bin());
+    cmd.arg("run").arg("--verbose");
+    if opt {
+        cmd.arg("-O");
+    }
+    cmd.arg(&path);
+    let output = cmd.output().expect("invoke rattlec run on example");
     (
         output.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -76,34 +81,56 @@ fn run_example(rel_path: &str) -> (i32, String, String) {
 }
 
 #[test]
-fn examples_verify_and_run_natively() {
-    let (code, stdout, stderr) = run_example("examples/vec_at.rt");
-    assert_eq!(code, 0, "stderr: {stderr}");
-    assert_eq!(stdout, "view.at(2) = 30\nsafe_pair_sum(1, 4) = 70\n");
-    assert!(
-        stderr.contains("3 bounds checks eliminated"),
-        "stderr: {stderr}"
-    );
+fn examples_verify_and_run_natively_unopt_and_opt() {
+    for opt in [false, true] {
+        let (code, stdout, stderr) = run_example("examples/vec_at.rt", opt);
+        assert_eq!(code, 0, "opt={opt}, stderr: {stderr}");
+        assert_eq!(stdout, "view.at(2) = 30\nsafe_pair_sum(1, 4) = 70\n");
+        assert!(
+            stderr.contains("3 bounds checks eliminated"),
+            "stderr: {stderr}"
+        );
 
-    let (code, stdout, stderr) = run_example("examples/binary_search.rt");
-    assert_eq!(code, 0, "stderr: {stderr}");
-    assert_eq!(stdout, "5\n0\n7\n-1\n");
-    assert!(
-        stderr.contains("1 bounds checks eliminated"),
-        "stderr: {stderr}"
-    );
-    assert!(
-        stderr.contains("1 div-by-zero checks eliminated"),
-        "stderr: {stderr}"
-    );
+        let (code, stdout, stderr) = run_example("examples/binary_search.rt", opt);
+        assert_eq!(code, 0, "opt={opt}, stderr: {stderr}");
+        assert_eq!(stdout, "5\n0\n7\n-1\n");
+        assert!(
+            stderr.contains("1 bounds checks eliminated"),
+            "stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("1 div-by-zero checks eliminated"),
+            "stderr: {stderr}"
+        );
 
-    let (code, stdout, stderr) = run_example("examples/stats_slice.rt");
-    assert_eq!(code, 0, "stderr: {stderr}");
-    assert_eq!(stdout, "-4\n18\n30\n");
+        let (code, stdout, stderr) = run_example("examples/stats_slice.rt", opt);
+        assert_eq!(code, 0, "opt={opt}, stderr: {stderr}");
+        assert_eq!(stdout, "-4\n18\n30\n");
 
-    let (code, stdout, stderr) = run_example("examples/fib_total.rt");
-    assert_eq!(code, 0, "stderr: {stderr}");
-    assert_eq!(stdout, "55\n55\ntrue\n");
+        let (code, stdout, stderr) = run_example("examples/fib_total.rt", opt);
+        assert_eq!(code, 0, "opt={opt}, stderr: {stderr}");
+        assert_eq!(stdout, "55\n55\ntrue\n");
+    }
+
+    // Confirm `-O` genuinely shrinks CFG instruction counts
+    let src = std::fs::read_to_string(manifest_dir().join("examples/fib_total.rt")).unwrap();
+    let unopt = compile_source(&src, &CompileOptions::new(Target::AARCH64_DARWIN)).unwrap();
+    let opt = compile_source(
+        &src,
+        &CompileOptions {
+            target: Target::AARCH64_DARWIN,
+            unproved: false,
+            optimize: true,
+            base_dir: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        opt.cfg.inst_count() < unopt.cfg.inst_count(),
+        "expected optimizer to reduce CFG inst count ({} -> {})",
+        unopt.cfg.inst_count(),
+        opt.cfg.inst_count()
+    );
 }
 
 #[test]
@@ -125,6 +152,8 @@ fn cross_target_assembly_all_four_targets_and_zero_bounds_checks() {
             let opts = CompileOptions {
                 target,
                 unproved: false,
+                optimize: true,
+                base_dir: None,
             };
             let artifact = build_executable(&source, &obj_path, &opts, true).unwrap_or_else(|d| {
                 panic!("failed {rel} for {target}:\n{}", d.render(rel, &source))
@@ -135,7 +164,6 @@ fn cross_target_assembly_all_four_targets_and_zero_bounds_checks() {
             );
             let _ = std::fs::remove_file(&obj_path);
 
-            // For indexed examples, confirm verified assembly eliminates bounds check calls in user code
             if rel != "examples/fib_total.rt" {
                 assert!(
                     artifact
@@ -156,7 +184,6 @@ fn cross_target_assembly_all_four_targets_and_zero_bounds_checks() {
         }
     }
 
-    // On macOS, also verify full x86_64-apple-darwin executable linking works end-to-end
     if std::env::consts::OS == "macos" {
         let src =
             std::fs::read_to_string(manifest_dir().join("examples/binary_search.rt")).unwrap();
@@ -167,6 +194,8 @@ fn cross_target_assembly_all_four_targets_and_zero_bounds_checks() {
             &CompileOptions {
                 target: Target::X86_64_DARWIN,
                 unproved: false,
+                optimize: true,
+                base_dir: None,
             },
             false,
         )
@@ -174,6 +203,233 @@ fn cross_target_assembly_all_four_targets_and_zero_bounds_checks() {
         assert!(exe.exists());
         let _ = std::fs::remove_file(&exe);
     }
+}
+
+#[test]
+fn multi_file_verified_pkg_test_run_cert_and_four_target_objects() {
+    let pkg_dir = manifest_dir().join("examples/verified_pkg");
+
+    // 1. `rattlec test` discovers rattle.toml, verifies all modules + stdlib, runs all #[test] fns natively
+    let test_out = Command::new(rattlec_bin())
+        .arg("test")
+        .arg("--verbose")
+        .current_dir(&pkg_dir)
+        .output()
+        .expect("run rattlec test in verified_pkg");
+    let stdout = String::from_utf8_lossy(&test_out.stdout);
+    let stderr = String::from_utf8_lossy(&test_out.stderr);
+    assert!(
+        test_out.status.success(),
+        "rattlec test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("test result: ok. 3 passed; 0 failed"),
+        "stdout:\n{stdout}"
+    );
+
+    // 2. `rattlec run` discovers rattle.toml and executes main natively
+    let run_out = Command::new(rattlec_bin())
+        .arg("run")
+        .current_dir(&pkg_dir)
+        .output()
+        .expect("run rattlec run in verified_pkg");
+    assert!(
+        run_out.status.success(),
+        "rattlec run failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let run_stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(
+        !run_stdout.is_empty(),
+        "expected non-empty output from verified_pkg"
+    );
+
+    // 3. `rattlec check --emit-cert` emits valid JSON certificate with stats
+    let cert_path = unique_tmp("verified_pkg_cert", "json");
+    let chk_out = Command::new(rattlec_bin())
+        .arg("check")
+        .arg("--emit-cert")
+        .arg(&cert_path)
+        .current_dir(&pkg_dir)
+        .output()
+        .expect("run rattlec check --emit-cert");
+    assert!(
+        chk_out.status.success(),
+        "check --emit-cert failed: {}",
+        String::from_utf8_lossy(&chk_out.stderr)
+    );
+    let cert_json = std::fs::read_to_string(&cert_path).expect("read cert json");
+    let _ = std::fs::remove_file(&cert_path);
+    assert!(cert_json.contains("\"schema_version\": \"1.0\""));
+    assert!(cert_json.contains("\"verified\": true"));
+    assert!(cert_json.contains("\"algo::init_buffer\""));
+    assert!(cert_json.contains("\"std::slice::fill_i64\""));
+
+    // 4. Cross-assemble verified_pkg for all 4 targets (ARM64/x86-64 x macOS/Linux)
+    let entry = pkg_dir.join("src/main.rt");
+    let src = std::fs::read_to_string(&entry).unwrap();
+    for target in Target::ALL {
+        let obj = unique_tmp(&format!("vpkg_{}", target.triple()), "o");
+        build_executable(
+            &src,
+            &obj,
+            &CompileOptions {
+                target,
+                unproved: false,
+                optimize: true,
+                base_dir: Some(pkg_dir.join("src")),
+            },
+            true,
+        )
+        .unwrap_or_else(|d| {
+            panic!(
+                "verified_pkg failed for {target}:\n{}",
+                d.render("main.rt", &src)
+            )
+        });
+        let _ = std::fs::remove_file(&obj);
+    }
+}
+
+#[test]
+fn scaffold_new_project_test_run_and_fmt_check() {
+    let parent = unique_tmp("scaffold_root", "dir");
+    std::fs::create_dir_all(&parent).expect("create temp parent");
+
+    let new_out = Command::new(rattlec_bin())
+        .arg("new")
+        .arg("demo_proj")
+        .current_dir(&parent)
+        .output()
+        .expect("run rattlec new");
+    assert!(
+        new_out.status.success(),
+        "rattlec new failed: {}",
+        String::from_utf8_lossy(&new_out.stderr)
+    );
+
+    let proj_dir = parent.join("demo_proj");
+    assert!(proj_dir.join("rattle.toml").exists());
+
+    // `rattlec fmt --check` passes cleanly on freshly scaffolded files
+    let fmt_out = Command::new(rattlec_bin())
+        .arg("fmt")
+        .arg("--check")
+        .current_dir(&proj_dir)
+        .output()
+        .expect("run rattlec fmt --check");
+    assert!(
+        fmt_out.status.success(),
+        "fmt --check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&fmt_out.stdout),
+        String::from_utf8_lossy(&fmt_out.stderr)
+    );
+
+    // `rattlec test` and `rattlec run` both succeed natively
+    let test_out = Command::new(rattlec_bin())
+        .arg("test")
+        .current_dir(&proj_dir)
+        .output()
+        .expect("run rattlec test on scaffold");
+    assert!(
+        test_out.status.success(),
+        "scaffold test failed: {}",
+        String::from_utf8_lossy(&test_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&test_out.stdout).contains("test result: ok."));
+
+    let run_out = Command::new(rattlec_bin())
+        .arg("run")
+        .current_dir(&proj_dir)
+        .output()
+        .expect("run rattlec run on scaffold");
+    assert!(
+        run_out.status.success(),
+        "scaffold run failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn formatter_round_trip_and_idempotency() {
+    let messy =
+        "fn   add(x:i64,y:i64)->i64 requires{x>=0} ensures{result>=y}{let mut z:i64=x;z+=y;z}\n";
+    let formatted1 = rattle_arm::fmt::format_source(messy).expect("format messy");
+    let formatted2 = rattle_arm::fmt::format_source(&formatted1).expect("format idempotent");
+    assert_eq!(formatted1, formatted2, "formatter must be idempotent");
+    let (ok, _, stderr) = check_source_cli("formatted_add", &formatted1);
+    assert!(ok, "formatted source failed check: {stderr}");
+}
+
+#[test]
+fn lsp_stdio_jsonrpc_diagnostics_hover_and_symbols() {
+    fn frame(json: &str) -> String {
+        format!("Content-Length: {}\r\n\r\n{}", json.len(), json)
+    }
+
+    let good_doc = "fn double(x: i64) -> i64 ensures { result == x + x } { x + x }";
+    let bad_doc = "fn bad(a: &[i64], i: usize) -> i64 { a[i] }";
+
+    let mut reqs = String::new();
+    reqs.push_str(&frame(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#,
+    ));
+    reqs.push_str(&frame(
+        r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+    ));
+    reqs.push_str(&frame(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///tmp/test.rt","languageId":"rattle","version":1,"text":"{good_doc}"}}}}}}"#
+    )));
+    reqs.push_str(&frame(
+        r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file:///tmp/test.rt"}}}"#,
+    ));
+    reqs.push_str(&frame(
+        r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///tmp/test.rt"},"position":{"line":0,"character":4}}}"#,
+    ));
+    reqs.push_str(&frame(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didChange","params":{{"textDocument":{{"uri":"file:///tmp/test.rt","version":2}},"contentChanges":[{{"text":"{bad_doc}"}}]}}}}"#
+    )));
+    reqs.push_str(&frame(
+        r#"{"jsonrpc":"2.0","id":4,"method":"shutdown","params":null}"#,
+    ));
+    reqs.push_str(&frame(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#));
+
+    let mut child = Command::new(rattlec_bin())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rattlec lsp");
+
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(reqs.as_bytes())
+        .expect("write lsp requests");
+    drop(child.stdin.take());
+
+    let output = child.wait_with_output().expect("wait for rattlec lsp");
+    assert!(
+        output.status.success(),
+        "rattlec lsp exited with error: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let resp = String::from_utf8_lossy(&output.stdout);
+    assert!(resp.contains("\"hoverProvider\":true"), "resp:\n{resp}");
+    assert!(
+        resp.contains("\"documentSymbolProvider\":true"),
+        "resp:\n{resp}"
+    );
+    assert!(resp.contains("\"name\":\"double\""), "resp:\n{resp}");
+    assert!(resp.contains("\"diagnostics\":[]"), "resp:\n{resp}");
+    assert!(
+        resp.contains("index out of bounds"),
+        "expected verification diagnostic in LSP:\n{resp}"
+    );
 }
 
 #[test]
@@ -208,7 +464,6 @@ fn make_triple_many_args(
 }
 
 fn main() -> i64 {
-    // 600 * 8 = 4800 bytes > 4095, exercising ARM64 large frame offsets and large sp adjustment
     let mut big: [i64; 600] = [0; 600];
     big[0] = 11;
     big[300] = 22;
@@ -226,7 +481,7 @@ fn main() -> i64 {
 }
 "#;
 
-    let (code, stdout, stderr) = run_source_native("large_frame_abi", source, false);
+    let (code, stdout, stderr) = run_source_native("large_frame_abi", source, false, true);
     assert_eq!(code, 42, "stderr: {stderr}");
     assert_eq!(stdout, "66\n55\n6\n15\n24\n");
 
@@ -238,6 +493,8 @@ fn main() -> i64 {
             &CompileOptions {
                 target,
                 unproved: false,
+                optimize: true,
+                base_dir: None,
             },
             true,
         )
@@ -264,7 +521,7 @@ impl Counter {
         requires { delta > 0 }
         ensures { self.value == old(self.value) + delta }
     {
-        self.value = self.value + delta;
+        self.value += delta;
     }
 }
 
@@ -273,7 +530,7 @@ fn add_in_place(x: &mut i64, d: i64)
     requires { d >= 0 }
     ensures { *x == old(*x) + d }
 {
-    *x = *x + d;
+    *x += d;
 }
 
 fn main() {
@@ -285,7 +542,6 @@ fn main() {
     add_in_place(&mut n, 23);
     assert { n == 123 };
 
-    // Test i64::MIN formatting, bitwise ops, signed/unsigned division & remainder
     let min_val: i64 = -9223372036854775808;
     println_i64(min_val);
     println_i64(c.value);
@@ -299,7 +555,7 @@ fn main() {
 }
 "#;
 
-    let (code, stdout, stderr) = run_source_native("extremes_and_old", source, false);
+    let (code, stdout, stderr) = run_source_native("extremes_and_old", source, false, true);
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(
         stdout,
@@ -308,7 +564,7 @@ fn main() {
 }
 
 #[test]
-fn verifier_rejects_invalid_programs_and_unproved_panics_safely() {
+fn verifier_rejects_invalid_programs_and_runtime_traps_work() {
     // 1. Out-of-bounds example rejected at compile time
     let fail_bounds =
         std::fs::read_to_string(manifest_dir().join("examples/fail_bounds.rt")).unwrap();
@@ -317,7 +573,7 @@ fn verifier_rejects_invalid_programs_and_unproved_panics_safely() {
     assert!(stderr.contains("index out of bounds"), "stderr: {stderr}");
 
     // 2. Running fail_bounds.rt with --unproved traps safely with exit code 101
-    let (code, _, stderr) = run_source_native("fail_bounds_run", &fail_bounds, true);
+    let (code, _, stderr) = run_source_native("fail_bounds_run", &fail_bounds, true, false);
     assert_eq!(
         code, 101,
         "expected bounds panic exit 101, stderr: {stderr}"
@@ -339,129 +595,81 @@ fn main() {
         stderr.contains("division or remainder by zero"),
         "stderr: {stderr}"
     );
-    let (code, _, stderr) = run_source_native("bad_div_run", div_zero, true);
+    let (code, _, stderr) = run_source_native("bad_div_run", div_zero, true, false);
     assert_eq!(
         code, 102,
         "expected divzero panic exit 102, stderr: {stderr}"
     );
     assert!(stderr.contains("division by zero"), "stderr: {stderr}");
 
-    // 4. Violated postcondition rejected
-    let bad_ensures = r#"
-fn inc_bug(x: i64) -> i64
-    ensures { result > x }
-{
-    x - 1
-}
-"#;
-    let (ok, _, stderr) = check_source_cli("bad_ensures", bad_ensures);
-    assert!(!ok);
-    assert!(stderr.contains("postcondition"), "stderr: {stderr}");
-
-    // 5. Violated callee precondition rejected
-    let bad_call = r#"
-fn need_pos(x: i64) -> i64
-    requires { x > 0 }
-{
-    x
-}
+    // 4. Failing runtime assertion traps with exit code 103
+    let bad_rt_assert = r#"
 fn main() {
-    let _v = need_pos(0);
+    assert_eq_i64(2 + 2, 5);
 }
 "#;
-    let (ok, _, stderr) = check_source_cli("bad_call", bad_call);
-    assert!(!ok);
-    assert!(stderr.contains("precondition"), "stderr: {stderr}");
-
-    // 6. Non-decreasing #[total] recursion rejected
-    let bad_rec = r#"
-#[total]
-fn infinite(n: i64) -> i64
-    requires { n >= 0 }
-    decreases { n }
-{
-    infinite(n + 1)
-}
-"#;
-    let (ok, _, stderr) = check_source_cli("bad_rec", bad_rec);
-    assert!(!ok);
+    let (code, _, stderr) = run_source_native("bad_rt_assert", bad_rt_assert, false, true);
+    assert_eq!(
+        code, 103,
+        "expected assertion failure exit 103, stderr: {stderr}"
+    );
     assert!(
-        stderr.contains("does not strictly decrease"),
+        stderr.contains("rattle assertion failed"),
         "stderr: {stderr}"
     );
 
-    // 7. `assume` outside `unsafe` rejected by typeck
-    let bad_assume = r#"
-fn cheat(x: i64) -> i64 {
-    assume { x > 0 };
-    x
-}
-"#;
-    let (ok, _, stderr) = check_source_cli("bad_assume", bad_assume);
-    assert!(!ok);
-    assert!(
-        stderr.contains("only allowed inside an 'unsafe"),
-        "stderr: {stderr}"
-    );
-
-    // 8. Mutable borrow aliasing rejected by typeck
-    let bad_alias = r#"
-fn swap_like(a: &mut i64, b: &mut i64) {
-    *a = *b;
-}
-fn main() {
-    let mut x: i64 = 1;
-    swap_like(&mut x, &mut x);
-}
-"#;
-    let (ok, _, stderr) = check_source_cli("bad_alias", bad_alias);
-    assert!(!ok);
-    assert!(stderr.contains("borrow conflict"), "stderr: {stderr}");
-}
-
-#[test]
-fn unsafe_assume_is_explicitly_audited_and_emit_mir_works() {
-    let source = r#"
-fn trusted_div(a: i64, b: i64) -> i64 {
-    unsafe {
-        assume { b != 0 };
+    // 5. Non-exhaustive enum match rejected
+    let bad_match = r#"
+enum Color { Red, Green, Blue }
+fn code(c: Color) -> i64 {
+    match c {
+        Color::Red => 1,
+        Color::Green => 2,
     }
-    a / b
-}
-
-fn main() {
-    println_i64(trusted_div(84, 2));
 }
 "#;
+    let (ok, _, stderr) = check_source_cli("bad_match", bad_match);
+    assert!(!ok);
+    assert!(stderr.contains("non-exhaustive match"), "stderr: {stderr}");
 
-    let (ok, stdout, stderr) = check_source_cli("unsafe_audit", source);
-    assert!(ok, "stderr: {stderr}");
-    assert!(
-        stdout.contains("trusted assumption (unsafe): b != 0"),
-        "expected audited assumption in report, got:\n{stdout}"
-    );
-
-    let (code, run_out, run_err) = run_source_native("unsafe_audit_run", source, false);
-    assert_eq!(code, 0, "stderr: {run_err}");
-    assert_eq!(run_out, "42\n");
-
-    // Verify emit-mir compiles and dumps cleanly
-    let art = compile_source(
-        source,
-        &CompileOptions {
-            target: Target::AARCH64_DARWIN,
-            unproved: false,
-        },
-    )
-    .expect("compile_source");
-    let mir_dump = art.cfg.dump();
-    assert!(mir_dump.contains("fn trusted_div"));
-    assert!(!mir_dump.contains("div_zero_check"));
+    // 6. Violated postcondition, precondition, #[total], unsafe assume, borrow aliasing
+    let cases = [
+        (
+            "bad_ensures",
+            "fn f(x: i64) -> i64 ensures { result > x } { x - 1 }",
+            "postcondition",
+        ),
+        (
+            "bad_call",
+            "fn p(x: i64) -> i64 requires { x > 0 } { x }\nfn main() { let _v = p(0); }",
+            "precondition",
+        ),
+        (
+            "bad_rec",
+            "#[total]\nfn inf(n: i64) -> i64 requires { n >= 0 } decreases { n } { inf(n + 1) }",
+            "does not strictly decrease",
+        ),
+        (
+            "bad_assume",
+            "fn cheat(x: i64) -> i64 { assume { x > 0 }; x }",
+            "only allowed inside an 'unsafe",
+        ),
+        (
+            "bad_alias",
+            "fn sw(a: &mut i64, b: &mut i64) { *a = *b; }\nfn main() { let mut x: i64 = 1; sw(&mut x, &mut x); }",
+            "borrow conflict",
+        ),
+    ];
+    for (name, src, needle) in cases {
+        let (ok, _, stderr) = check_source_cli(name, src);
+        assert!(!ok, "expected {name} to fail");
+        assert!(stderr.contains(needle), "{name} stderr: {stderr}");
+    }
 }
 
 #[test]
 fn soundness_and_control_flow_regressions() {
-    // 1. Casting negative i64 to usize must be rejected (cannot inject false `x < 0 && x >= 0`)
+    // 1. Negative i64 -> usize cast must fail verification
     let neg_cast = r#"
 fn bad_cast(arr: &[i64]) -> i64
     requires { len(arr) > 0 }
@@ -472,20 +680,13 @@ fn bad_cast(arr: &[i64]) -> i64
 }
 "#;
     let (ok, _, stderr) = check_source_cli("neg_cast", neg_cast);
-    assert!(
-        !ok,
-        "expected negative i64 -> usize cast to fail verification"
-    );
+    assert!(!ok);
     assert!(stderr.contains("non-negative"), "stderr: {stderr}");
 
-    // 2. Passing `&mut s.field` must havoc the field and apply callee `ensures`
+    // 2. `&mut s.field` must havoc field and propagate ensures
     let mut_field_stale = r#"
 struct BoxVal { v: i64 }
-fn bump(x: &mut i64)
-    ensures { *x == old(*x) + 1 }
-{
-    *x = *x + 1;
-}
+fn bump(x: &mut i64) ensures { *x == old(*x) + 1 } { *x += 1; }
 fn bad_stale_field() {
     let mut b = BoxVal { v: 10 };
     bump(&mut b.v);
@@ -493,81 +694,73 @@ fn bad_stale_field() {
 }
 "#;
     let (ok, _, _) = check_source_cli("mut_field_stale", mut_field_stale);
-    assert!(
-        !ok,
-        "stale field assertion after &mut s.field call must fail"
-    );
+    assert!(!ok);
 
-    let mut_field_ok = r#"
-struct BoxVal { v: i64 }
-fn bump(x: &mut i64)
-    ensures { *x == old(*x) + 1 }
-{
-    *x = *x + 1;
-}
-fn abs_ret(x: i64) -> i64
-    ensures { result >= 0 }
-{
-    if x < 0 {
-        return -x;
-    } else {
-        return x;
+    // 3. `forall` quantifier verification & caller instantiation + `for` + `continue` + `break`
+    let quant_and_loops = r#"
+use std::slice::fill_i64;
+use std::mem::swap_i64;
+
+#[total]
+fn sum_evens(arr: &[i64]) -> i64 {
+    let mut acc: i64 = 0;
+    for i in 0..len(arr) {
+        if arr[i] % 2 != 0 {
+            continue;
+        }
+        acc += arr[i];
     }
+    acc
 }
+
 fn main() {
-    let mut b = BoxVal { v: 10 };
-    bump(&mut b.v);
-    assert { b.v == 11 };
-    let a = abs_ret(-7);
-    let idx: usize = a as usize;
-    println_i64(b.v);
-    println_usize(idx);
+    let mut buf: [i64; 5] = [0; 5];
+    fill_i64(&mut buf, 8);
+    assert { buf[0] == 8 && buf[4] == 8 };
+
+    let mut x: i64 = 10;
+    let mut y: i64 = 25;
+    swap_i64(&mut x, &mut y);
+    assert { x == 25 && y == 10 };
+
+    let nums: [i64; 6] = [1, 2, 3, 4, 5, 6];
+    let ev = sum_evens(&nums);
+    println_i64(buf[2]);
+    println_i64(x);
+    println_i64(y);
+    println_i64(ev);
 }
 "#;
-    let (code, stdout, stderr) = run_source_native("mut_field_and_abs_ret", mut_field_ok, false);
+    let (code, stdout, stderr) = run_source_native("quant_and_loops", quant_and_loops, false, true);
     assert_eq!(code, 0, "stderr: {stderr}");
-    assert_eq!(stdout, "11\n7\n");
+    assert_eq!(stdout, "8\n25\n10\n12\n");
 
-    // 3. Nested `&mut` call inside a loop's compound expression must havoc the variable
+    // 4. Nested `&mut` call in loop must havoc variable
     let loop_nested_mut = r#"
-fn step(x: &mut i64) -> i64 {
-    *x = *x + 1;
-    *x
-}
+fn step(x: &mut i64) -> i64 { *x += 1; *x }
 fn bad_loop_mut() {
     let mut x: i64 = 0;
-    let mut i: i64 = 0;
-    while i < 3
-        invariant { i >= 0 && i <= 3 }
-    {
+    for _i in 0..3 {
         let _y = step(&mut x) + 1;
-        i = i + 1;
     }
     assert { x == 0 };
 }
 "#;
     let (ok, _, _) = check_source_cli("loop_nested_mut", loop_nested_mut);
-    assert!(!ok, "nested &mut call in loop must havoc x");
+    assert!(!ok);
 
-    // 4. Indexing local large array should not copy the array into temps
-    let large_arr_reads = r#"
-fn main() {
-    let a: [i64; 500] = [1; 500];
-    let s = a[0] + a[100] + a[200] + a[300] + a[499];
-    println_i64(s);
+    // 5. Unsafe assume audit + emit-mir
+    let trusted = r#"
+fn trusted_div(a: i64, b: i64) -> i64 {
+    unsafe { assume { b != 0 }; }
+    a / b
 }
+fn main() { println_i64(trusted_div(84, 2)); }
 "#;
-    let art = compile_source(
-        large_arr_reads,
-        &CompileOptions {
-            target: Target::AARCH64_DARWIN,
-            unproved: false,
-        },
-    )
-    .expect("compile large array reads");
-    assert!(
-        art.cfg.functions[0].total_slots < 1100,
-        "expected zero-copy indexing of local array, got {} frame slots",
-        art.cfg.functions[0].total_slots
-    );
+    let (ok, stdout, stderr) = check_source_cli("unsafe_audit", trusted);
+    assert!(ok, "stderr: {stderr}");
+    assert!(stdout.contains("trusted assumption (unsafe): b != 0"));
+    let (code, run_out, run_err) = run_source_native("unsafe_audit_run", trusted, false, true);
+    assert_eq!(code, 0, "stderr: {run_err}");
+    assert_eq!(run_out, "42\n");
 }

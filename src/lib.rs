@@ -1,18 +1,25 @@
 pub mod ast;
+pub mod cert;
 pub mod codegen;
+pub mod fmt;
 pub mod lexer;
+pub mod lsp;
 pub mod mir;
+pub mod module;
+pub mod opt;
 pub mod parser;
+pub mod project;
 pub mod solver;
 pub mod span;
+pub mod stdlib;
 pub mod target;
 pub mod typeck;
 pub mod verifier;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::mir::{CfgProgram, MirProgram, lower_to_cfg};
-use crate::span::Diagnostic;
+use crate::mir::{CfgProgram, MirProgram, lower_to_cfg, lower_to_cfg_test_runner};
+use crate::span::{DiagStage, Diagnostic};
 use crate::target::Target;
 use crate::verifier::{VerificationReport, verify_program};
 
@@ -20,6 +27,19 @@ use crate::verifier::{VerificationReport, verify_program};
 pub struct CompileOptions {
     pub target: Target,
     pub unproved: bool,
+    pub optimize: bool,
+    pub base_dir: Option<PathBuf>,
+}
+
+impl CompileOptions {
+    pub fn new(target: Target) -> Self {
+        Self {
+            target,
+            unproved: false,
+            optimize: false,
+            base_dir: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -34,7 +54,15 @@ pub fn check_source(
     source: &str,
     unproved: bool,
 ) -> Result<(MirProgram, Option<VerificationReport>), Diagnostic> {
-    let ast = parser::parse(source)?;
+    check_source_with_dir(source, None, unproved)
+}
+
+pub fn check_source_with_dir(
+    source: &str,
+    base_dir: Option<&Path>,
+    unproved: bool,
+) -> Result<(MirProgram, Option<VerificationReport>), Diagnostic> {
+    let ast = module::resolve_program(source, base_dir)?;
     let mut mir = typeck::check_and_lower(&ast)?;
     let report = if unproved {
         None
@@ -45,8 +73,30 @@ pub fn check_source(
 }
 
 pub fn compile_source(source: &str, opts: &CompileOptions) -> Result<CompileArtifact, Diagnostic> {
-    let (mir, report) = check_source(source, opts.unproved)?;
-    let cfg = lower_to_cfg(&mir, source);
+    compile_internal(source, opts, false)
+}
+
+pub fn compile_test_runner(
+    source: &str,
+    opts: &CompileOptions,
+) -> Result<CompileArtifact, Diagnostic> {
+    compile_internal(source, opts, true)
+}
+
+fn compile_internal(
+    source: &str,
+    opts: &CompileOptions,
+    test_mode: bool,
+) -> Result<CompileArtifact, Diagnostic> {
+    let (mir, report) = check_source_with_dir(source, opts.base_dir.as_deref(), opts.unproved)?;
+    let mut cfg = if test_mode {
+        lower_to_cfg_test_runner(&mir, source)
+    } else {
+        lower_to_cfg(&mir, source)
+    };
+    if opts.optimize {
+        opt::optimize_cfg(&mut cfg);
+    }
     let assembly = codegen::emit_assembly(&cfg, opts.target);
     Ok(CompileArtifact {
         mir,
@@ -63,7 +113,26 @@ pub fn build_executable(
     emit_obj_only: bool,
 ) -> Result<CompileArtifact, Diagnostic> {
     let artifact = compile_source(source, opts)?;
+    assemble_or_link(&artifact, out_path, opts.target, emit_obj_only)?;
+    Ok(artifact)
+}
 
+pub fn build_test_executable(
+    source: &str,
+    out_path: &Path,
+    opts: &CompileOptions,
+) -> Result<CompileArtifact, Diagnostic> {
+    let artifact = compile_test_runner(source, opts)?;
+    assemble_or_link(&artifact, out_path, opts.target, false)?;
+    Ok(artifact)
+}
+
+fn assemble_or_link(
+    artifact: &CompileArtifact,
+    out_path: &Path,
+    target: Target,
+    emit_obj_only: bool,
+) -> Result<(), Diagnostic> {
     let stem = out_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -72,7 +141,7 @@ pub fn build_executable(
     let asm_path = std::env::temp_dir().join(format!("{stem}_{pid}.s"));
     std::fs::write(&asm_path, &artifact.assembly).map_err(|e| {
         Diagnostic::new(
-            crate::span::DiagStage::Codegen,
+            DiagStage::Codegen,
             None,
             format!(
                 "failed to write temporary assembly '{}': {e}",
@@ -82,12 +151,10 @@ pub fn build_executable(
     })?;
 
     let link_res = if emit_obj_only {
-        codegen::linker::assemble_object(&asm_path, out_path, opts.target)
+        codegen::linker::assemble_object(&asm_path, out_path, target)
     } else {
-        codegen::linker::link_executable(&asm_path, out_path, opts.target)
+        codegen::linker::link_executable(&asm_path, out_path, target)
     };
     let _ = std::fs::remove_file(&asm_path);
-    link_res?;
-
-    Ok(artifact)
+    link_res
 }

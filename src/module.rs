@@ -1,0 +1,781 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use crate::ast::*;
+use crate::parser;
+use crate::span::{DiagStage, Diagnostic, Span};
+use crate::stdlib;
+
+#[derive(Debug, Clone)]
+struct LoadedModule {
+    items: Vec<Item>,
+    /// Exported items: local_name -> (qualified_name, is_pub).
+    exports: HashMap<String, (String, bool)>,
+    /// Module-level aliases from `use` statements: short_name -> target_qualified_path.
+    imports: HashMap<String, String>,
+    /// Module-level wildcard imported module prefixes (from `use m::*;`).
+    globs: Vec<String>,
+}
+
+/// Loads all transitive `mod` and `use std::*` dependencies and flattens them into
+/// a single resolved `Program` with canonical qualified item names.
+pub fn resolve_program(source: &str, base_dir: Option<&Path>) -> Result<Program, Diagnostic> {
+    let root_ast = parser::parse(source)?;
+    let mut loader = ModuleLoader {
+        base_dir: base_dir.map(Path::to_path_buf),
+        modules: HashMap::new(),
+        order: Vec::new(),
+        visiting: HashSet::new(),
+    };
+    loader.load_module("", root_ast, base_dir)?;
+    loader.flatten()
+}
+
+struct ModuleLoader {
+    base_dir: Option<PathBuf>,
+    modules: HashMap<String, LoadedModule>,
+    order: Vec<String>,
+    visiting: HashSet<String>,
+}
+
+impl ModuleLoader {
+    fn qualify(prefix: &str, name: &str) -> String {
+        if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}::{name}")
+        }
+    }
+
+    fn load_module(
+        &mut self,
+        prefix: &str,
+        ast: Program,
+        dir: Option<&Path>,
+    ) -> Result<(), Diagnostic> {
+        if self.modules.contains_key(prefix) {
+            return Ok(());
+        }
+        if !self.visiting.insert(prefix.to_string()) {
+            return Err(Diagnostic::new(
+                DiagStage::Parser,
+                None,
+                format!("cyclic module dependency involving '{prefix}'"),
+            ));
+        }
+
+        let mut exports = HashMap::new();
+        let mut kept_items = Vec::new();
+        let mut uses = Vec::new();
+
+        for item in ast.items {
+            match item {
+                Item::Mod(m) => {
+                    let child_prefix = Self::qualify(prefix, &m.name);
+                    if let Some(inline) = m.inline_items {
+                        self.load_module(&child_prefix, Program { items: inline }, dir)?;
+                    } else {
+                        let search_dir = dir.or(self.base_dir.as_deref()).ok_or_else(|| {
+                            Diagnostic::new(
+                                DiagStage::Parser,
+                                Some(m.span),
+                                format!(
+                                    "cannot resolve external 'mod {};' without a source directory",
+                                    m.name
+                                ),
+                            )
+                        })?;
+                        let file1 = search_dir.join(format!("{}.rt", m.name));
+                        let file2 = search_dir.join(&m.name).join("mod.rt");
+                        let (path, next_dir) = if file1.exists() {
+                            (file1, search_dir.to_path_buf())
+                        } else if file2.exists() {
+                            let d = search_dir.join(&m.name);
+                            (file2, d)
+                        } else {
+                            return Err(Diagnostic::new(
+                                DiagStage::Parser,
+                                Some(m.span),
+                                format!(
+                                    "module file for 'mod {}' not found (expected '{}' or '{}')",
+                                    m.name,
+                                    file1.display(),
+                                    file2.display()
+                                ),
+                            ));
+                        };
+                        let child_src = std::fs::read_to_string(&path).map_err(|e| {
+                            Diagnostic::new(
+                                DiagStage::Parser,
+                                Some(m.span),
+                                format!("failed to read module '{}': {e}", path.display()),
+                            )
+                        })?;
+                        let child_ast = parser::parse(&child_src).map_err(|mut d| {
+                            d.notes
+                                .push(format!("while parsing module '{}'", path.display()));
+                            d
+                        })?;
+                        self.load_module(&child_prefix, child_ast, Some(&next_dir))?;
+                    }
+                    exports.insert(m.name.clone(), (child_prefix, m.is_pub));
+                }
+                Item::Use(u) => {
+                    // Auto-load any referenced `std::<module>`
+                    if u.path.len() >= 2 && u.path[0] == "std" {
+                        let std_mod = &u.path[1];
+                        self.load_std_module(std_mod, u.span)?;
+                    }
+                    uses.push(u);
+                }
+                Item::Const(ref c) => {
+                    exports.insert(c.name.clone(), (Self::qualify(prefix, &c.name), c.is_pub));
+                    kept_items.push(item);
+                }
+                Item::Struct(ref s) => {
+                    exports.insert(s.name.clone(), (Self::qualify(prefix, &s.name), s.is_pub));
+                    kept_items.push(item);
+                }
+                Item::Enum(ref e) => {
+                    exports.insert(e.name.clone(), (Self::qualify(prefix, &e.name), e.is_pub));
+                    kept_items.push(item);
+                }
+                Item::Function(ref f) => {
+                    exports.insert(f.name.clone(), (Self::qualify(prefix, &f.name), f.is_pub));
+                    kept_items.push(item);
+                }
+                Item::Impl(_) => kept_items.push(item),
+            }
+        }
+
+        // Resolve `use` statements into import aliases / glob list
+        let mut imports = HashMap::new();
+        let mut globs = Vec::new();
+        for u in uses {
+            if u.path.last().is_some_and(|s| s == "*") {
+                let mod_path = u.path[..u.path.len() - 1].join("::");
+                globs.push(mod_path);
+            } else {
+                let full = u.path.join("::");
+                let short = u.alias.unwrap_or_else(|| u.path.last().unwrap().clone());
+                imports.insert(short, full);
+            }
+        }
+
+        self.visiting.remove(prefix);
+        self.order.push(prefix.to_string());
+        self.modules.insert(
+            prefix.to_string(),
+            LoadedModule {
+                items: kept_items,
+                exports,
+                imports,
+                globs,
+            },
+        );
+        Ok(())
+    }
+
+    fn load_std_module(&mut self, name: &str, span: Span) -> Result<(), Diagnostic> {
+        let prefix = format!("std::{name}");
+        if self.modules.contains_key(&prefix) {
+            return Ok(());
+        }
+        let src = stdlib::get_std_module(name).ok_or_else(|| {
+            Diagnostic::new(
+                DiagStage::Parser,
+                Some(span),
+                format!(
+                    "unknown standard library module 'std::{name}' (available: std::math, std::slice, std::mem, std::option)"
+                ),
+            )
+        })?;
+        let ast = parser::parse(src)?;
+        self.load_module(&prefix, ast, None)
+    }
+
+    fn flatten(self) -> Result<Program, Diagnostic> {
+        // Pre-index all module exports for cross-module visibility validation & glob expansion
+        let mut all_exports: HashMap<String, HashMap<String, (String, bool)>> = HashMap::new();
+        let mut all_modules: HashSet<String> = HashSet::new();
+        for (p, m) in &self.modules {
+            all_modules.insert(p.clone());
+            all_exports.insert(p.clone(), m.exports.clone());
+        }
+
+        let mut flattened_items = Vec::new();
+
+        for prefix in &self.order {
+            let module = &self.modules[prefix];
+            let env = ModuleResolveEnv {
+                current_prefix: prefix,
+                local_exports: &module.exports,
+                imports: &module.imports,
+                globs: &module.globs,
+                all_exports: &all_exports,
+                all_modules: &all_modules,
+            };
+
+            // Validate explicit `use` imports for existence & visibility
+            for (alias, target) in &module.imports {
+                env.validate_use_target(alias, target)?;
+            }
+
+            for item in &module.items {
+                let rewritten = env.rewrite_item(item)?;
+                flattened_items.push(rewritten);
+            }
+        }
+
+        Ok(Program {
+            items: flattened_items,
+        })
+    }
+}
+
+struct ModuleResolveEnv<'a> {
+    current_prefix: &'a str,
+    local_exports: &'a HashMap<String, (String, bool)>,
+    imports: &'a HashMap<String, String>,
+    globs: &'a [String],
+    all_exports: &'a HashMap<String, HashMap<String, (String, bool)>>,
+    all_modules: &'a HashSet<String>,
+}
+
+impl<'a> ModuleResolveEnv<'a> {
+    fn validate_use_target(&self, _alias: &str, target: &str) -> Result<(), Diagnostic> {
+        if self.all_modules.contains(target) {
+            return Ok(());
+        }
+        if let Some((mod_path, item_name)) = target.rsplit_once("::") {
+            if let Some(exports) = self.all_exports.get(mod_path)
+                && let Some((_, is_pub)) = exports.get(item_name)
+            {
+                if *is_pub || mod_path == self.current_prefix {
+                    return Ok(());
+                }
+                return Err(Diagnostic::new(
+                    DiagStage::TypeCheck,
+                    None,
+                    format!("item '{target}' is private in module '{mod_path}'"),
+                ));
+            }
+            return Err(Diagnostic::new(
+                DiagStage::TypeCheck,
+                None,
+                format!("cannot resolve imported item '{target}'"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn resolve_symbol_path(&self, raw: &str, span: Span) -> Result<String, Diagnostic> {
+        // Primitive or builtin names stay untouched
+        if matches!(
+            raw,
+            "i64"
+                | "usize"
+                | "bool"
+                | "str"
+                | "len"
+                | "print_i64"
+                | "println_i64"
+                | "print_usize"
+                | "println_usize"
+                | "print_bool"
+                | "println_bool"
+                | "print_str"
+                | "println_str"
+                | "runtime_assert"
+                | "assert_eq_i64"
+                | "assert_eq_usize"
+                | "assert_eq_bool"
+        ) {
+            return Ok(raw.to_string());
+        }
+
+        // Single-segment identifier
+        if !raw.contains("::") {
+            if let Some((q, _)) = self.local_exports.get(raw) {
+                return Ok(q.clone());
+            }
+            if let Some(imp) = self.imports.get(raw) {
+                return Ok(imp.clone());
+            }
+            for gmod in self.globs {
+                if let Some(exports) = self.all_exports.get(gmod)
+                    && let Some((q, is_pub)) = exports.get(raw)
+                    && (*is_pub || gmod == self.current_prefix)
+                {
+                    return Ok(q.clone());
+                }
+            }
+            return Ok(raw.to_string());
+        }
+
+        // Multi-segment path: `first::rest...`
+        let segs: Vec<&str> = raw.split("::").collect();
+        // Expand leading imported alias (e.g. `math::clamp_i64` -> `std::math::clamp_i64`
+        // or `OptionI64::Some` -> `std::option::OptionI64::Some`)
+        let expanded = if let Some(imp) = self.imports.get(segs[0]) {
+            format!("{imp}::{}", segs[1..].join("::"))
+        } else if let Some((q, _)) = self.local_exports.get(segs[0]) {
+            format!("{q}::{}", segs[1..].join("::"))
+        } else {
+            let mut found = None;
+            for gmod in self.globs {
+                if let Some(exports) = self.all_exports.get(gmod)
+                    && let Some((q, is_pub)) = exports.get(segs[0])
+                    && (*is_pub || gmod == self.current_prefix)
+                {
+                    found = Some(format!("{q}::{}", segs[1..].join("::")));
+                    break;
+                }
+            }
+            found.unwrap_or_else(|| raw.to_string())
+        };
+
+        // Check cross-module visibility when accessing `mod_path::item` (or `mod_path::Enum::Variant`)
+        let exp_segs: Vec<&str> = expanded.split("::").collect();
+        for split in (1..exp_segs.len()).rev() {
+            let mod_candidate = exp_segs[..split].join("::");
+            if self.all_modules.contains(&mod_candidate) {
+                let item_name = exp_segs[split];
+                if let Some(exports) = self.all_exports.get(&mod_candidate)
+                    && let Some((_, is_pub)) = exports.get(item_name)
+                    && !*is_pub
+                    && mod_candidate != self.current_prefix
+                {
+                    return Err(Diagnostic::new(
+                        DiagStage::TypeCheck,
+                        Some(span),
+                        format!(
+                            "item '{item_name}' in module '{mod_candidate}' is private (mark with 'pub')"
+                        ),
+                    ));
+                }
+                break;
+            }
+        }
+
+        Ok(expanded)
+    }
+
+    fn rewrite_item(&self, item: &Item) -> Result<Item, Diagnostic> {
+        match item {
+            Item::Const(c) => Ok(Item::Const(ConstDef {
+                is_pub: c.is_pub,
+                name: ModuleLoader::qualify(self.current_prefix, &c.name),
+                ty: self.rewrite_type(&c.ty)?,
+                value: self.rewrite_expr(&c.value, &HashSet::new())?,
+                span: c.span,
+            })),
+            Item::Struct(s) => {
+                let mut fields = Vec::with_capacity(s.fields.len());
+                for f in &s.fields {
+                    fields.push(FieldDef {
+                        is_pub: f.is_pub,
+                        name: f.name.clone(),
+                        ty: self.rewrite_type(&f.ty)?,
+                        span: f.span,
+                    });
+                }
+                Ok(Item::Struct(StructDef {
+                    is_pub: s.is_pub,
+                    name: ModuleLoader::qualify(self.current_prefix, &s.name),
+                    fields,
+                    span: s.span,
+                }))
+            }
+            Item::Enum(e) => {
+                let mut variants = Vec::with_capacity(e.variants.len());
+                for v in &e.variants {
+                    variants.push(VariantDef {
+                        name: v.name.clone(),
+                        payload: match &v.payload {
+                            Some(t) => Some(self.rewrite_type(t)?),
+                            None => None,
+                        },
+                        span: v.span,
+                    });
+                }
+                Ok(Item::Enum(EnumDef {
+                    is_pub: e.is_pub,
+                    name: ModuleLoader::qualify(self.current_prefix, &e.name),
+                    variants,
+                    span: e.span,
+                }))
+            }
+            Item::Impl(imp) => {
+                let target = self.resolve_symbol_path(&imp.target, imp.span)?;
+                let mut methods = Vec::with_capacity(imp.methods.len());
+                for m in &imp.methods {
+                    methods.push(self.rewrite_fn(m, false)?);
+                }
+                Ok(Item::Impl(ImplBlock {
+                    target,
+                    methods,
+                    span: imp.span,
+                }))
+            }
+            Item::Function(f) => Ok(Item::Function(self.rewrite_fn(f, true)?)),
+            Item::Mod(_) | Item::Use(_) => unreachable!(),
+        }
+    }
+
+    fn rewrite_fn(&self, f: &FnDef, qualify_name: bool) -> Result<FnDef, Diagnostic> {
+        let name = if qualify_name {
+            ModuleLoader::qualify(self.current_prefix, &f.name)
+        } else {
+            f.name.clone()
+        };
+        let mut params = Vec::with_capacity(f.params.len());
+        let mut locals = HashSet::new();
+        for p in &f.params {
+            locals.insert(p.name.clone());
+            params.push(Param {
+                name: p.name.clone(),
+                mutable: p.mutable,
+                ty: self.rewrite_type(&p.ty)?,
+                span: p.span,
+            });
+        }
+        let ret_ty = match &f.ret_ty {
+            Some(t) => Some(self.rewrite_type(t)?),
+            None => None,
+        };
+        let contracts = FnContracts {
+            requires: self.rewrite_clauses(&f.contracts.requires, &locals)?,
+            ensures: self.rewrite_clauses(&f.contracts.ensures, &locals)?,
+            decreases: self.rewrite_clauses(&f.contracts.decreases, &locals)?,
+        };
+        Ok(FnDef {
+            is_pub: f.is_pub,
+            name,
+            is_total: f.is_total,
+            is_test: f.is_test,
+            params,
+            ret_ty,
+            contracts,
+            body: self.rewrite_block(&f.body, &locals)?,
+            span: f.span,
+        })
+    }
+
+    fn rewrite_clauses(
+        &self,
+        clauses: &[ContractClause],
+        locals: &HashSet<String>,
+    ) -> Result<Vec<ContractClause>, Diagnostic> {
+        let mut out = Vec::with_capacity(clauses.len());
+        for c in clauses {
+            out.push(ContractClause {
+                expr: self.rewrite_expr(&c.expr, locals)?,
+                span: c.span,
+            });
+        }
+        Ok(out)
+    }
+
+    fn rewrite_type(&self, ty: &TypeExpr) -> Result<TypeExpr, Diagnostic> {
+        let kind = match &ty.kind {
+            TypeExprKind::Unit => TypeExprKind::Unit,
+            TypeExprKind::Named(name) => {
+                TypeExprKind::Named(self.resolve_symbol_path(name, ty.span)?)
+            }
+            TypeExprKind::Array(elem, len) => {
+                let new_len = match len {
+                    ArrayLen::Lit(n) => ArrayLen::Lit(*n),
+                    ArrayLen::Const(c) => ArrayLen::Const(self.resolve_symbol_path(c, ty.span)?),
+                };
+                TypeExprKind::Array(Box::new(self.rewrite_type(elem)?), new_len)
+            }
+            TypeExprKind::Ref { inner, mutable } => TypeExprKind::Ref {
+                inner: Box::new(self.rewrite_type(inner)?),
+                mutable: *mutable,
+            },
+            TypeExprKind::SliceRef { elem, mutable } => TypeExprKind::SliceRef {
+                elem: Box::new(self.rewrite_type(elem)?),
+                mutable: *mutable,
+            },
+        };
+        Ok(TypeExpr {
+            kind,
+            span: ty.span,
+        })
+    }
+
+    fn rewrite_block(
+        &self,
+        b: &Block,
+        outer_locals: &HashSet<String>,
+    ) -> Result<Block, Diagnostic> {
+        let mut locals = outer_locals.clone();
+        let mut stmts = Vec::with_capacity(b.stmts.len());
+        for s in &b.stmts {
+            stmts.push(self.rewrite_stmt(s, &mut locals)?);
+        }
+        let tail = match &b.tail {
+            Some(t) => Some(Box::new(self.rewrite_expr(t, &locals)?)),
+            None => None,
+        };
+        Ok(Block {
+            stmts,
+            tail,
+            is_unsafe: b.is_unsafe,
+            span: b.span,
+        })
+    }
+
+    fn rewrite_stmt(&self, s: &Stmt, locals: &mut HashSet<String>) -> Result<Stmt, Diagnostic> {
+        let kind = match &s.kind {
+            StmtKind::Let {
+                name,
+                mutable,
+                ty,
+                init,
+            } => {
+                let rinit = self.rewrite_expr(init, locals)?;
+                locals.insert(name.clone());
+                StmtKind::Let {
+                    name: name.clone(),
+                    mutable: *mutable,
+                    ty: match ty {
+                        Some(t) => Some(self.rewrite_type(t)?),
+                        None => None,
+                    },
+                    init: rinit,
+                }
+            }
+            StmtKind::Assign { target, op, value } => StmtKind::Assign {
+                target: self.rewrite_expr(target, locals)?,
+                op: *op,
+                value: self.rewrite_expr(value, locals)?,
+            },
+            StmtKind::Return(v) => StmtKind::Return(match v {
+                Some(e) => Some(self.rewrite_expr(e, locals)?),
+                None => None,
+            }),
+            StmtKind::Break => StmtKind::Break,
+            StmtKind::Continue => StmtKind::Continue,
+            StmtKind::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+            } => StmtKind::While {
+                cond: self.rewrite_expr(cond, locals)?,
+                invariants: self.rewrite_clauses(invariants, locals)?,
+                decreases: self.rewrite_clauses(decreases, locals)?,
+                body: self.rewrite_block(body, locals)?,
+            },
+            StmtKind::For {
+                var,
+                start,
+                end,
+                invariants,
+                body,
+            } => {
+                let rstart = self.rewrite_expr(start, locals)?;
+                let rend = self.rewrite_expr(end, locals)?;
+                let mut inner_locals = locals.clone();
+                inner_locals.insert(var.clone());
+                StmtKind::For {
+                    var: var.clone(),
+                    start: rstart,
+                    end: rend,
+                    invariants: self.rewrite_clauses(invariants, &inner_locals)?,
+                    body: self.rewrite_block(body, &inner_locals)?,
+                }
+            }
+            StmtKind::Assert(e) => StmtKind::Assert(self.rewrite_expr(e, locals)?),
+            StmtKind::Assume(e) => StmtKind::Assume(self.rewrite_expr(e, locals)?),
+            StmtKind::Expr(e) => StmtKind::Expr(self.rewrite_expr(e, locals)?),
+        };
+        Ok(Stmt { kind, span: s.span })
+    }
+
+    fn rewrite_expr(&self, e: &Expr, locals: &HashSet<String>) -> Result<Expr, Diagnostic> {
+        let kind = match &e.kind {
+            ExprKind::IntLit(v) => ExprKind::IntLit(*v),
+            ExprKind::BoolLit(b) => ExprKind::BoolLit(*b),
+            ExprKind::StrLit(s) => ExprKind::StrLit(s.clone()),
+            ExprKind::UnitLit => ExprKind::UnitLit,
+            ExprKind::Ident(name) => {
+                if !name.contains("::") && locals.contains(name) {
+                    ExprKind::Ident(name.clone())
+                } else if name.contains("::")
+                    || self.local_exports.contains_key(name)
+                    || self.imports.contains_key(name)
+                    || self.globs.iter().any(|g| {
+                        self.all_exports
+                            .get(g)
+                            .is_some_and(|ex| ex.contains_key(name))
+                    })
+                {
+                    ExprKind::Ident(self.resolve_symbol_path(name, e.span)?)
+                } else {
+                    ExprKind::Ident(name.clone())
+                }
+            }
+            ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
+                op: *op,
+                lhs: Box::new(self.rewrite_expr(lhs, locals)?),
+                rhs: Box::new(self.rewrite_expr(rhs, locals)?),
+            },
+            ExprKind::Unary { op, expr } => ExprKind::Unary {
+                op: *op,
+                expr: Box::new(self.rewrite_expr(expr, locals)?),
+            },
+            ExprKind::Cast { expr, ty } => ExprKind::Cast {
+                expr: Box::new(self.rewrite_expr(expr, locals)?),
+                ty: self.rewrite_type(ty)?,
+            },
+            ExprKind::Call { callee, args } => {
+                let resolved = self.resolve_symbol_path(callee, e.span)?;
+                let mut rargs = Vec::with_capacity(args.len());
+                for a in args {
+                    rargs.push(self.rewrite_expr(a, locals)?);
+                }
+                ExprKind::Call {
+                    callee: resolved,
+                    args: rargs,
+                }
+            }
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                let mut rargs = Vec::with_capacity(args.len());
+                for a in args {
+                    rargs.push(self.rewrite_expr(a, locals)?);
+                }
+                ExprKind::MethodCall {
+                    receiver: Box::new(self.rewrite_expr(receiver, locals)?),
+                    method: method.clone(),
+                    args: rargs,
+                }
+            }
+            ExprKind::Field { base, field } => ExprKind::Field {
+                base: Box::new(self.rewrite_expr(base, locals)?),
+                field: field.clone(),
+            },
+            ExprKind::Index { base, index } => ExprKind::Index {
+                base: Box::new(self.rewrite_expr(base, locals)?),
+                index: Box::new(self.rewrite_expr(index, locals)?),
+            },
+            ExprKind::Slice { base, start, end } => ExprKind::Slice {
+                base: Box::new(self.rewrite_expr(base, locals)?),
+                start: match start {
+                    Some(s) => Some(Box::new(self.rewrite_expr(s, locals)?)),
+                    None => None,
+                },
+                end: match end {
+                    Some(x) => Some(Box::new(self.rewrite_expr(x, locals)?)),
+                    None => None,
+                },
+            },
+            ExprKind::ArrayLit(xs) => {
+                let mut rxs = Vec::with_capacity(xs.len());
+                for x in xs {
+                    rxs.push(self.rewrite_expr(x, locals)?);
+                }
+                ExprKind::ArrayLit(rxs)
+            }
+            ExprKind::ArrayRepeat { elem, count } => {
+                let new_count = match count {
+                    ArrayLen::Lit(n) => ArrayLen::Lit(*n),
+                    ArrayLen::Const(c) => ArrayLen::Const(self.resolve_symbol_path(c, e.span)?),
+                };
+                ExprKind::ArrayRepeat {
+                    elem: Box::new(self.rewrite_expr(elem, locals)?),
+                    count: new_count,
+                }
+            }
+            ExprKind::StructLit { name, fields } => {
+                let resolved = self.resolve_symbol_path(name, e.span)?;
+                let mut rfs = Vec::with_capacity(fields.len());
+                for (fnm, fv, fsp) in fields {
+                    rfs.push((fnm.clone(), self.rewrite_expr(fv, locals)?, *fsp));
+                }
+                ExprKind::StructLit {
+                    name: resolved,
+                    fields: rfs,
+                }
+            }
+            ExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => ExprKind::If {
+                cond: Box::new(self.rewrite_expr(cond, locals)?),
+                then_block: self.rewrite_block(then_block, locals)?,
+                else_branch: match else_branch {
+                    Some(eb) => Some(Box::new(self.rewrite_expr(eb, locals)?)),
+                    None => None,
+                },
+            },
+            ExprKind::Match { scrutinee, arms } => {
+                let mut rarms = Vec::with_capacity(arms.len());
+                for arm in arms {
+                    let mut arm_locals = locals.clone();
+                    let pat = match &arm.pattern.kind {
+                        PatternKind::Variant {
+                            enum_name,
+                            variant,
+                            binding,
+                        } => {
+                            if let Some(b) = binding {
+                                arm_locals.insert(b.clone());
+                            }
+                            let resolved_enum = match enum_name {
+                                Some(en) => Some(self.resolve_symbol_path(en, arm.pattern.span)?),
+                                None => None,
+                            };
+                            Pattern {
+                                kind: PatternKind::Variant {
+                                    enum_name: resolved_enum,
+                                    variant: variant.clone(),
+                                    binding: binding.clone(),
+                                },
+                                span: arm.pattern.span,
+                            }
+                        }
+                        other => Pattern {
+                            kind: other.clone(),
+                            span: arm.pattern.span,
+                        },
+                    };
+                    rarms.push(MatchArm {
+                        pattern: pat,
+                        body: self.rewrite_expr(&arm.body, &arm_locals)?,
+                        span: arm.span,
+                    });
+                }
+                ExprKind::Match {
+                    scrutinee: Box::new(self.rewrite_expr(scrutinee, locals)?),
+                    arms: rarms,
+                }
+            }
+            ExprKind::Block(b) => ExprKind::Block(self.rewrite_block(b, locals)?),
+            ExprKind::Old(inner) => ExprKind::Old(Box::new(self.rewrite_expr(inner, locals)?)),
+            ExprKind::Forall {
+                var,
+                start,
+                end,
+                body,
+            } => {
+                let mut q_locals = locals.clone();
+                q_locals.insert(var.clone());
+                ExprKind::Forall {
+                    var: var.clone(),
+                    start: Box::new(self.rewrite_expr(start, locals)?),
+                    end: Box::new(self.rewrite_expr(end, locals)?),
+                    body: Box::new(self.rewrite_expr(body, &q_locals)?),
+                }
+            }
+        };
+        Ok(Expr { kind, span: e.span })
+    }
+}

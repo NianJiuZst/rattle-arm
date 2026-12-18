@@ -5,13 +5,22 @@ pub enum TokenKind {
     // Keywords
     Fn,
     Pub,
+    Mod,
+    Use,
+    Const,
     Struct,
+    Enum,
     Impl,
     Let,
     Mut,
     If,
     Else,
+    Match,
     While,
+    For,
+    In,
+    Break,
+    Continue,
     Return,
     True,
     False,
@@ -24,6 +33,7 @@ pub enum TokenKind {
     Assert,
     Assume,
     Old,
+    Forall,
 
     // Literals & identifiers
     Ident(String),
@@ -43,16 +53,25 @@ pub enum TokenKind {
     Semi,
     Dot,
     DotDot,
-    Arrow,   // ->
-    Implies, // ==>
-    Hash,    // #
+    Arrow,    // ->
+    FatArrow, // =>
+    Implies,  // ==>
+    Hash,     // #
 
-    // Operators
+    // Operators & compound assignments
     Plus,
     Minus,
     Star,
     Slash,
     Percent,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
+    AmpEq,
+    PipeEq,
+    CaretEq,
     Amp,
     AmpAmp,
     Pipe,
@@ -159,7 +178,6 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                     }
                     pos += 1;
                 } else {
-                    // Preserve UTF-8 characters properly
                     let rest = &source[pos..];
                     let ch = rest.chars().next().unwrap();
                     val.push(ch);
@@ -180,15 +198,21 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             continue;
         }
 
-        // Number literal (decimal or 0x hex)
+        // Number literal (decimal, 0x hex, or 0b binary)
         if b.is_ascii_digit() {
             let mut radix = 10u32;
-            if b == b'0'
-                && pos + 1 < bytes.len()
-                && (bytes[pos + 1] == b'x' || bytes[pos + 1] == b'X')
-            {
-                radix = 16;
-                pos += 2;
+            if b == b'0' && pos + 1 < bytes.len() {
+                match bytes[pos + 1] {
+                    b'x' | b'X' => {
+                        radix = 16;
+                        pos += 2;
+                    }
+                    b'b' | b'B' => {
+                        radix = 2;
+                        pos += 2;
+                    }
+                    _ => {}
+                }
             }
             let num_start = pos;
             let mut digits = String::new();
@@ -198,6 +222,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                     pos += 1;
                 } else if (radix == 10 && c.is_ascii_digit())
                     || (radix == 16 && c.is_ascii_hexdigit())
+                    || (radix == 2 && (c == b'0' || c == b'1'))
                 {
                     digits.push(c as char);
                     pos += 1;
@@ -236,13 +261,22 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             let kind = match ident {
                 "fn" => TokenKind::Fn,
                 "pub" => TokenKind::Pub,
+                "mod" => TokenKind::Mod,
+                "use" => TokenKind::Use,
+                "const" => TokenKind::Const,
                 "struct" => TokenKind::Struct,
+                "enum" => TokenKind::Enum,
                 "impl" => TokenKind::Impl,
                 "let" => TokenKind::Let,
                 "mut" => TokenKind::Mut,
                 "if" => TokenKind::If,
                 "else" => TokenKind::Else,
+                "match" => TokenKind::Match,
                 "while" => TokenKind::While,
+                "for" => TokenKind::For,
+                "in" => TokenKind::In,
+                "break" => TokenKind::Break,
+                "continue" => TokenKind::Continue,
                 "return" => TokenKind::Return,
                 "true" => TokenKind::True,
                 "false" => TokenKind::False,
@@ -255,6 +289,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 "assert" => TokenKind::Assert,
                 "assume" => TokenKind::Assume,
                 "old" => TokenKind::Old,
+                "forall" => TokenKind::Forall,
                 _ => TokenKind::Ident(ident.to_string()),
             };
             tokens.push(Token {
@@ -264,7 +299,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             continue;
         }
 
-        // Multi-character operators first
+        // 3-character operator
         if pos + 2 < bytes.len() && &bytes[pos..pos + 3] == b"==>" {
             pos += 3;
             tokens.push(Token {
@@ -273,10 +308,13 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             });
             continue;
         }
+
+        // 2-character operators
         if pos + 1 < bytes.len() {
             let two = &bytes[pos..pos + 2];
             let kind = match two {
                 b"->" => Some(TokenKind::Arrow),
+                b"=>" => Some(TokenKind::FatArrow),
                 b"::" => Some(TokenKind::ColonColon),
                 b".." => Some(TokenKind::DotDot),
                 b"&&" => Some(TokenKind::AmpAmp),
@@ -287,6 +325,14 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 b">=" => Some(TokenKind::Ge),
                 b"<<" => Some(TokenKind::Shl),
                 b">>" => Some(TokenKind::Shr),
+                b"+=" => Some(TokenKind::PlusEq),
+                b"-=" => Some(TokenKind::MinusEq),
+                b"*=" => Some(TokenKind::StarEq),
+                b"/=" => Some(TokenKind::SlashEq),
+                b"%=" => Some(TokenKind::PercentEq),
+                b"&=" => Some(TokenKind::AmpEq),
+                b"|=" => Some(TokenKind::PipeEq),
+                b"^=" => Some(TokenKind::CaretEq),
                 _ => None,
             };
             if let Some(kind) = kind {

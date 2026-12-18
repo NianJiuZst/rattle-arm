@@ -1,0 +1,5 @@
+[package]
+name = "verified_pkg"
+version = "0.2.0"
+entry = "src/main.rt"
+opt = true

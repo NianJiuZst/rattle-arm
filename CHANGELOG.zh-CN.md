@@ -2,19 +2,30 @@
 
 本文档记录 **Rattle-ARM (`rattlec`)** 的所有重要变更。
 
+## [0.2.0] - 2026-12-19
+
+### 新增
+- **多文件模块系统与内嵌已验证标准库**：
+  - 支持 `mod`、`use`（单符号、模块、通配 `*`、别名 `as`）、跨模块 `pub` 可见性校验与循环依赖检测（`src/module.rs`）。
+  - 内嵌经编译器静态验证的标准库模块：`std::option`、`std::math`、`std::mem`、`std::slice`（`src/stdlib.rs`）。
+- **语言核心能力大幅增强**：
+  - 支持带数据载荷的代数枚举 `enum`、`impl Enum` 方法以及带**编译期穷尽性检查的 `match`** 表达式。
+  - 支持 `const` 编译期常量，可直接用于 `[T; CONST]` 数组长度、代码与契约。
+  - 支持自动验证的 `for var in start..end` 循环（自动注入范围不变式与 `#[total]` 终止度量，无需手写即可消除边界检查）。
+  - 支持 `break`、`continue` 以及复合赋值运算符（`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`）。
+  - 支持契约有界全称量词 **`forall(k in lo..hi => P)`**，求解器内建 Skolem 化与触发词实例化推理（`src/solver.rs`、`src/verifier.rs`）。
+- **CFG 优化 Pass（`-O` / `--opt` / `--release`）**：
+  - 实现基本块内常量折叠、代数化简、单槽位拷贝传播、死纯临时写入消除以及不可达基本块清理与压缩（`src/opt.rs`）。
+- **完整配套开发者工具链**：
+  - 支持 `rattle.toml` 项目发现与 `rattlec new <name>` 脚手架（`src/project.rs`）。
+  - 内置原生测试框架 `rattlec test`，支持 `#[test]` 与 `runtime_assert` / `assert_eq_{i64,usize,bool}`（断言失败在 ARM64 与 x86-64 上统一以退出码 103 终止）。
+  - 新增规范 AST 源码格式化器 `rattlec fmt [--check]`（`src/fmt.rs`）。
+  - 新增零依赖标准 stdio JSON-RPC 语言服务器 `rattlec lsp`，提供实时验证诊断/反例、Hover 与文档符号大纲（`src/lsp.rs`）。
+  - 新增 `--emit-cert <path.json>` 结构化 JSON 验证证书导出（`src/cert.rs`）。
+- **示例与文档体系**：
+  - 新增多文件综合验证示例工程 `examples/verified_pkg/` 与完整语言参考手册 `docs/LANGUAGE_GUIDE.md`。
+
 ## [0.1.0] - 2026-12-19
 
 ### 新增
-- **前端与类型系统**：实现词法分析器、递归下降/Pratt 解析器与类型检查器，支持 `i64`、`usize`、`bool`、`str`、`()`、结构体、`impl` 方法（`self`/`&self`/`&mut self`）、定长数组、`&[T]`/`&mut [T]` 切片、子切片 `&arr[lo..hi]`、`unsafe` 块以及函数调用可变借用别名冲突检查。
-- **双层 MIR 与 CFG 降级**：结构化 MIR 用于精确 Hoare 逻辑验证，线性基本块 CFG 供全部后端统一消费（支持 `rattlec emit-mir` 导出检查）。
-- **静态形式化验证器与内置 SMT 求解器**：
-  - 支持 `requires`、`ensures`（含 `result` 与 `old(...)`）、`assert`、带显式审计的 `unsafe { assume }`、`invariant`、`decreases` 以及 `#[total]` 终止性验证。
-  - 内置线性整数与数组求解器，支持 GCD 整数紧缩、等式消元、Select-over-Store 数组读写公理、精确欧几里得除法边界推理与反例生成。
-  - 编译期自动消除已证明的数组/切片边界检查与除零检查。
-- **原生 ARM64 与 x86-64 双架构后端**：
-  - 对称支持 `aarch64-apple-darwin`、`aarch64-unknown-linux-gnu`、`x86_64-apple-darwin` 与 `x86_64-unknown-linux-gnu`。
-  - 完整处理超大栈帧（> 4096 字节）、多槽位结构体 `sret` 返回、超寄存器数量的栈传参以及纯汇编内置 I/O 与 panic 运行时存根。
-- **命令行工具、示例与 CI**：
-  - 提供 `rattlec` 子命令：`check`、`build`、`run`、`emit-mir`、`emit-asm`、`targets`。
-  - 附带正向验证示例（`vec_at.rt`、`binary_search.rt`、`stats_slice.rt`、`fib_total.rt`）与反例演示（`fail_bounds.rt`）。
-  - 提供顶层全链路真机测试与 4 平台跨架构汇编校验（`tests/e2e.rs`），以及覆盖 macOS ARM64 与 Linux x86-64 的 GitHub Actions CI。
+- 初始版本：纯 Rust 编译器前端、类型与借用检查器、MIR/CFG 降级、内置 SMT 验证器、对称 ARM64 & x86-64 双架构后端（macOS & Linux）、示例程序、双语文档与端到端测试套件。

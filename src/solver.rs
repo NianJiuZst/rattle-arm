@@ -111,6 +111,12 @@ pub enum Formula {
     And(Vec<Formula>),
     Or(Vec<Formula>),
     Implies(Box<Formula>, Box<Formula>),
+    Forall {
+        var: String,
+        lo: Term,
+        hi: Term,
+        body: Box<Formula>,
+    },
 }
 
 #[allow(clippy::should_implement_trait)]
@@ -174,7 +180,11 @@ impl Formula {
     }
 
     pub fn implies(a: Formula, b: Formula) -> Self {
-        Formula::Implies(Box::new(a), Box::new(b))
+        match (a, b) {
+            (Formula::False, _) | (_, Formula::True) => Formula::True,
+            (Formula::True, b) => b,
+            (a, b) => Formula::Implies(Box::new(a), Box::new(b)),
+        }
     }
 }
 
@@ -196,6 +206,9 @@ impl fmt::Display for Formula {
                 write!(f, "({})", s.join(" || "))
             }
             Formula::Implies(a, b) => write!(f, "({a} ==> {b})"),
+            Formula::Forall { var, lo, hi, body } => {
+                write!(f, "forall({var} in {lo}..{hi} => {body})")
+            }
         }
     }
 }
@@ -206,23 +219,335 @@ pub enum ProofResult {
     Counterexample(String),
 }
 
+const MAX_TRIGGERS_PER_QUANTIFIER: usize = 16;
+
 /// Returns `Proved` iff `assumptions ==> goal` is valid (i.e. `assumptions && !goal` is UNSAT).
 pub fn prove(assumptions: &[Formula], goal: &Formula) -> ProofResult {
-    let mut all = Vec::with_capacity(assumptions.len() + 1);
-    all.extend(assumptions.iter().cloned());
-    all.push(Formula::not(goal.clone()));
-    let negated = Formula::and(all);
+    let mut base_assumptions = assumptions.to_vec();
+    let mut skolem_id = 0usize;
+    let mut skolem_terms = Vec::new();
+    prove_goal(
+        &mut base_assumptions,
+        goal,
+        &mut skolem_id,
+        &mut skolem_terms,
+    )
+}
 
-    match is_unsat(&negated) {
-        SatResult::Unsat => ProofResult::Proved,
-        SatResult::Sat(model) => ProofResult::Counterexample(model),
+fn prove_goal(
+    assumptions: &mut Vec<Formula>,
+    goal: &Formula,
+    skolem_id: &mut usize,
+    skolem_terms: &mut Vec<Term>,
+) -> ProofResult {
+    match goal {
+        Formula::True => ProofResult::Proved,
+        Formula::And(xs) => {
+            for x in xs {
+                let res = prove_goal(assumptions, x, skolem_id, skolem_terms);
+                if matches!(res, ProofResult::Counterexample(_)) {
+                    return res;
+                }
+            }
+            ProofResult::Proved
+        }
+        Formula::Implies(lhs, rhs) => {
+            let saved = assumptions.len();
+            assumptions.push((**lhs).clone());
+            let res = prove_goal(assumptions, rhs, skolem_id, skolem_terms);
+            assumptions.truncate(saved);
+            res
+        }
+        Formula::Forall { var, lo, hi, body } => {
+            let id = *skolem_id;
+            *skolem_id += 1;
+            let sk = Term::var(format!("sk_{var}_{id}"));
+            let saved_a = assumptions.len();
+            let saved_s = skolem_terms.len();
+            assumptions.push(Formula::Le(lo.clone(), sk.clone()));
+            assumptions.push(Formula::lt(sk.clone(), hi.clone()));
+            skolem_terms.push(sk.clone());
+            let inst_body = subst_term_in_formula(body, var, &sk);
+            let res = prove_goal(assumptions, &inst_body, skolem_id, skolem_terms);
+            assumptions.truncate(saved_a);
+            skolem_terms.truncate(saved_s);
+            res
+        }
+        _ => {
+            let mut all = Vec::with_capacity(assumptions.len() + 1);
+            all.extend(assumptions.iter().cloned());
+            all.push(Formula::not(goal.clone()));
+            let negated = Formula::and(all);
+
+            match check_unsat_quantified(&negated, skolem_terms) {
+                SatResult::Unsat => ProofResult::Proved,
+                SatResult::Sat(model) => ProofResult::Counterexample(model),
+            }
+        }
     }
 }
 
 /// Checks if a set of path assumptions is contradictory (unreachable branch).
 pub fn is_contradictory(assumptions: &[Formula]) -> bool {
     let conj = Formula::and(assumptions.to_vec());
-    matches!(is_unsat(&conj), SatResult::Unsat)
+    matches!(check_unsat_quantified(&conj, &[]), SatResult::Unsat)
+}
+
+fn check_unsat_quantified(formula: &Formula, skolem_terms: &[Term]) -> SatResult {
+    if !formula_has_forall(formula) {
+        return is_unsat(formula);
+    }
+
+    let mut select_triggers = Vec::new();
+    let mut bound = BTreeSet::new();
+    let mut has_zero = false;
+    let mut has_one = false;
+    collect_ground_triggers(
+        formula,
+        &mut bound,
+        &mut select_triggers,
+        &mut has_zero,
+        &mut has_one,
+    );
+
+    let mut primary = Vec::new();
+    for t in skolem_terms.iter().chain(&select_triggers) {
+        if primary.len() >= MAX_TRIGGERS_PER_QUANTIFIER {
+            break;
+        }
+        if !primary.contains(t) {
+            primary.push(t.clone());
+        }
+    }
+
+    let mut first_sat = None;
+    if !primary.is_empty() {
+        let inst = instantiate_foralls(formula, true, &primary, 0);
+        match is_unsat(&inst) {
+            SatResult::Unsat => return SatResult::Unsat,
+            SatResult::Sat(m) => first_sat = Some(m),
+        }
+    }
+
+    let mut all_triggers = primary.clone();
+    if has_zero
+        && all_triggers.len() < MAX_TRIGGERS_PER_QUANTIFIER
+        && !all_triggers.contains(&Term::Const(0))
+    {
+        all_triggers.push(Term::Const(0));
+    }
+    if has_one
+        && all_triggers.len() < MAX_TRIGGERS_PER_QUANTIFIER
+        && !all_triggers.contains(&Term::Const(1))
+    {
+        all_triggers.push(Term::Const(1));
+    }
+
+    if all_triggers.len() > primary.len() || primary.is_empty() {
+        let inst = instantiate_foralls(formula, true, &all_triggers, 0);
+        is_unsat(&inst)
+    } else {
+        SatResult::Sat(
+            first_sat.unwrap_or_else(|| "could not prove quantified formula".to_string()),
+        )
+    }
+}
+
+fn formula_has_forall(f: &Formula) -> bool {
+    match f {
+        Formula::Forall { .. } => true,
+        Formula::True | Formula::False | Formula::Eq(..) | Formula::Ne(..) | Formula::Le(..) => {
+            false
+        }
+        Formula::Not(x) => formula_has_forall(x),
+        Formula::And(xs) | Formula::Or(xs) => xs.iter().any(formula_has_forall),
+        Formula::Implies(a, b) => formula_has_forall(a) || formula_has_forall(b),
+    }
+}
+
+fn collect_ground_triggers(
+    f: &Formula,
+    bound: &mut BTreeSet<String>,
+    out: &mut Vec<Term>,
+    has_zero: &mut bool,
+    has_one: &mut bool,
+) {
+    match f {
+        Formula::True | Formula::False => {}
+        Formula::Eq(a, b) | Formula::Ne(a, b) | Formula::Le(a, b) => {
+            collect_triggers_term(a, bound, out, has_zero, has_one);
+            collect_triggers_term(b, bound, out, has_zero, has_one);
+        }
+        Formula::Not(x) => collect_ground_triggers(x, bound, out, has_zero, has_one),
+        Formula::And(xs) | Formula::Or(xs) => {
+            for x in xs {
+                collect_ground_triggers(x, bound, out, has_zero, has_one);
+            }
+        }
+        Formula::Implies(a, b) => {
+            collect_ground_triggers(a, bound, out, has_zero, has_one);
+            collect_ground_triggers(b, bound, out, has_zero, has_one);
+        }
+        Formula::Forall { var, lo, hi, body } => {
+            collect_triggers_term(lo, bound, out, has_zero, has_one);
+            collect_triggers_term(hi, bound, out, has_zero, has_one);
+            let inserted = bound.insert(var.clone());
+            collect_ground_triggers(body, bound, out, has_zero, has_one);
+            if inserted {
+                bound.remove(var);
+            }
+        }
+    }
+}
+
+fn collect_triggers_term(
+    t: &Term,
+    bound: &mut BTreeSet<String>,
+    out: &mut Vec<Term>,
+    has_zero: &mut bool,
+    has_one: &mut bool,
+) {
+    match t {
+        Term::Const(0) => *has_zero = true,
+        Term::Const(1) => *has_one = true,
+        Term::Const(_) | Term::Var(_) => {}
+        Term::Add(a, b) | Term::Sub(a, b) | Term::Mul(a, b) | Term::Div(a, b) | Term::Rem(a, b) => {
+            collect_triggers_term(a, bound, out, has_zero, has_one);
+            collect_triggers_term(b, bound, out, has_zero, has_one);
+        }
+        Term::Neg(a) => collect_triggers_term(a, bound, out, has_zero, has_one),
+        Term::Select(arr, idx) => {
+            collect_triggers_term(arr, bound, out, has_zero, has_one);
+            collect_triggers_term(idx, bound, out, has_zero, has_one);
+            if !term_mentions_any(idx, bound) && !out.contains(idx.as_ref()) {
+                out.push((**idx).clone());
+            }
+        }
+        Term::Store(arr, idx, val) => {
+            collect_triggers_term(arr, bound, out, has_zero, has_one);
+            collect_triggers_term(idx, bound, out, has_zero, has_one);
+            collect_triggers_term(val, bound, out, has_zero, has_one);
+        }
+        Term::Ite(c, a, b) => {
+            collect_ground_triggers(c, bound, out, has_zero, has_one);
+            collect_triggers_term(a, bound, out, has_zero, has_one);
+            collect_triggers_term(b, bound, out, has_zero, has_one);
+        }
+        Term::Uninterp(_, args) => {
+            for a in args {
+                collect_triggers_term(a, bound, out, has_zero, has_one);
+            }
+        }
+    }
+}
+
+fn term_mentions_any(t: &Term, vars: &BTreeSet<String>) -> bool {
+    if vars.is_empty() {
+        return false;
+    }
+    match t {
+        Term::Const(_) => false,
+        Term::Var(v) => vars.contains(v),
+        Term::Add(a, b)
+        | Term::Sub(a, b)
+        | Term::Mul(a, b)
+        | Term::Div(a, b)
+        | Term::Rem(a, b)
+        | Term::Select(a, b) => term_mentions_any(a, vars) || term_mentions_any(b, vars),
+        Term::Neg(a) => term_mentions_any(a, vars),
+        Term::Store(a, i, v) => {
+            term_mentions_any(a, vars) || term_mentions_any(i, vars) || term_mentions_any(v, vars)
+        }
+        Term::Ite(c, a, b) => {
+            formula_mentions_any(c, vars)
+                || term_mentions_any(a, vars)
+                || term_mentions_any(b, vars)
+        }
+        Term::Uninterp(_, args) => args.iter().any(|a| term_mentions_any(a, vars)),
+    }
+}
+
+fn formula_mentions_any(f: &Formula, vars: &BTreeSet<String>) -> bool {
+    match f {
+        Formula::True | Formula::False => false,
+        Formula::Eq(a, b) | Formula::Ne(a, b) | Formula::Le(a, b) => {
+            term_mentions_any(a, vars) || term_mentions_any(b, vars)
+        }
+        Formula::Not(x) => formula_mentions_any(x, vars),
+        Formula::And(xs) | Formula::Or(xs) => xs.iter().any(|x| formula_mentions_any(x, vars)),
+        Formula::Implies(a, b) => formula_mentions_any(a, vars) || formula_mentions_any(b, vars),
+        Formula::Forall { var, lo, hi, body } => {
+            if term_mentions_any(lo, vars) || term_mentions_any(hi, vars) {
+                return true;
+            }
+            if vars.contains(var) {
+                let mut inner = vars.clone();
+                inner.remove(var);
+                formula_mentions_any(body, &inner)
+            } else {
+                formula_mentions_any(body, vars)
+            }
+        }
+    }
+}
+
+fn instantiate_foralls(
+    f: &Formula,
+    positive: bool,
+    triggers: &[Term],
+    nest_depth: usize,
+) -> Formula {
+    match f {
+        Formula::True | Formula::False | Formula::Eq(..) | Formula::Ne(..) | Formula::Le(..) => {
+            f.clone()
+        }
+        Formula::Not(inner) => {
+            Formula::not(instantiate_foralls(inner, !positive, triggers, nest_depth))
+        }
+        Formula::And(xs) => Formula::and(
+            xs.iter()
+                .map(|x| instantiate_foralls(x, positive, triggers, nest_depth))
+                .collect(),
+        ),
+        Formula::Or(xs) => Formula::or(
+            xs.iter()
+                .map(|x| instantiate_foralls(x, positive, triggers, nest_depth))
+                .collect(),
+        ),
+        Formula::Implies(a, b) => Formula::implies(
+            instantiate_foralls(a, !positive, triggers, nest_depth),
+            instantiate_foralls(b, positive, triggers, nest_depth),
+        ),
+        Formula::Forall { var, lo, hi, body } => {
+            if !positive {
+                // Negated `Forall` in an unexpected polarity: weaken so `Not(Forall)` -> `True`.
+                return Formula::False;
+            }
+            if triggers.is_empty() || nest_depth >= 2 {
+                return Formula::True;
+            }
+            let cap = if nest_depth == 0 {
+                MAX_TRIGGERS_PER_QUANTIFIER
+            } else {
+                4
+            };
+            let mut instances = Vec::new();
+            for t in triggers.iter().take(cap) {
+                let guard = Formula::and(vec![
+                    Formula::Le(lo.clone(), t.clone()),
+                    Formula::lt(t.clone(), hi.clone()),
+                ]);
+                let inst_body = subst_term_in_formula(body, var, t);
+                let inst_body = instantiate_foralls(&inst_body, true, triggers, nest_depth + 1);
+                instances.push(Formula::implies(guard, inst_body));
+            }
+            Formula::and(instances)
+        }
+    }
+}
+
+fn subst_term_in_formula(f: &Formula, var: &str, repl: &Term) -> Formula {
+    replace_term_in_formula(f, &Term::Var(var.to_string()), repl)
 }
 
 enum SatResult {
@@ -230,7 +555,7 @@ enum SatResult {
     Sat(String),
 }
 
-const MAX_BRANCHES: usize = 96;
+const MAX_BRANCHES: usize = 256;
 
 fn is_unsat(formula: &Formula) -> SatResult {
     let nnf = to_nnf(formula);
@@ -249,7 +574,7 @@ fn is_unsat(formula: &Formula) -> SatResult {
     SatResult::Unsat
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Atom {
     Eq(Term, Term),
     Ne(Term, Term),
@@ -258,9 +583,34 @@ enum Atom {
 
 fn to_nnf(f: &Formula) -> Formula {
     match f {
-        Formula::True | Formula::False | Formula::Eq(..) | Formula::Ne(..) | Formula::Le(..) => {
-            f.clone()
+        Formula::True | Formula::False => f.clone(),
+        Formula::Eq(Term::Const(a), Term::Const(b)) => {
+            if a == b {
+                Formula::True
+            } else {
+                Formula::False
+            }
         }
+        Formula::Eq(a, b) if a == b => Formula::True,
+        Formula::Ne(Term::Const(a), Term::Const(b)) => {
+            if a != b {
+                Formula::True
+            } else {
+                Formula::False
+            }
+        }
+        Formula::Ne(a, b) if a == b => Formula::False,
+        Formula::Le(Term::Const(a), Term::Const(b)) => {
+            if a <= b {
+                Formula::True
+            } else {
+                Formula::False
+            }
+        }
+        Formula::Le(a, b) if a == b => Formula::True,
+        Formula::Eq(..) | Formula::Ne(..) | Formula::Le(..) => f.clone(),
+        // Any remaining uninstantiated `Forall` in positive position safely weakens to `True`.
+        Formula::Forall { .. } => Formula::True,
         Formula::Implies(a, b) => {
             Formula::or(vec![to_nnf(&Formula::not((**a).clone())), to_nnf(b)])
         }
@@ -270,9 +620,9 @@ fn to_nnf(f: &Formula) -> Formula {
             Formula::True => Formula::False,
             Formula::False => Formula::True,
             Formula::Not(x) => to_nnf(x),
-            Formula::Eq(a, b) => Formula::Ne(a.clone(), b.clone()),
-            Formula::Ne(a, b) => Formula::Eq(a.clone(), b.clone()),
-            Formula::Le(a, b) => Formula::lt(b.clone(), a.clone()),
+            Formula::Eq(a, b) => to_nnf(&Formula::Ne(a.clone(), b.clone())),
+            Formula::Ne(a, b) => to_nnf(&Formula::Eq(a.clone(), b.clone())),
+            Formula::Le(a, b) => to_nnf(&Formula::lt(b.clone(), a.clone())),
             Formula::And(xs) => Formula::or(
                 xs.iter()
                     .map(|x| to_nnf(&Formula::not(x.clone())))
@@ -286,8 +636,53 @@ fn to_nnf(f: &Formula) -> Formula {
             Formula::Implies(a, b) => {
                 Formula::and(vec![to_nnf(a), to_nnf(&Formula::not((**b).clone()))])
             }
+            // Negated `Forall` in an unexpected position: conservatively weaken so proof fails safely.
+            Formula::Forall { .. } => Formula::True,
         },
     }
+}
+
+fn push_atom_pruned(br: &mut Vec<Atom>, atom: Atom) -> bool {
+    match &atom {
+        Atom::Eq(a, b) => {
+            if a == b {
+                return true;
+            }
+            if br.iter().any(
+                |x| matches!(x, Atom::Ne(x1, x2) if (x1 == a && x2 == b) || (x1 == b && x2 == a)),
+            ) {
+                return false;
+            }
+        }
+        Atom::Ne(a, b) => {
+            if a == b {
+                return false;
+            }
+            if br.iter().any(
+                |x| matches!(x, Atom::Eq(x1, x2) if (x1 == a && x2 == b) || (x1 == b && x2 == a)),
+            ) {
+                return false;
+            }
+        }
+        Atom::Le(a, b) => {
+            if a == b {
+                return true;
+            }
+            let neg_lhs = Term::add(b.clone(), Term::Const(1));
+            for x in br.iter() {
+                if let Atom::Le(x1, x2) = x
+                    && ((x1 == &neg_lhs && x2 == a)
+                        || (x1 == b && a == &Term::add(x2.clone(), Term::Const(1))))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    if !br.contains(&atom) {
+        br.push(atom);
+    }
+    true
 }
 
 fn collect_dnf(f: &Formula, branches: &mut Vec<Vec<Atom>>) -> bool {
@@ -295,27 +690,21 @@ fn collect_dnf(f: &Formula, branches: &mut Vec<Vec<Atom>>) -> bool {
         return false;
     }
     match f {
-        Formula::True => true,
+        Formula::True | Formula::Forall { .. } => true,
         Formula::False => {
             branches.clear();
             true
         }
         Formula::Eq(a, b) => {
-            for br in branches.iter_mut() {
-                br.push(Atom::Eq(a.clone(), b.clone()));
-            }
+            branches.retain_mut(|br| push_atom_pruned(br, Atom::Eq(a.clone(), b.clone())));
             true
         }
         Formula::Ne(a, b) => {
-            for br in branches.iter_mut() {
-                br.push(Atom::Ne(a.clone(), b.clone()));
-            }
+            branches.retain_mut(|br| push_atom_pruned(br, Atom::Ne(a.clone(), b.clone())));
             true
         }
         Formula::Le(a, b) => {
-            for br in branches.iter_mut() {
-                br.push(Atom::Le(a.clone(), b.clone()));
-            }
+            branches.retain_mut(|br| push_atom_pruned(br, Atom::Le(a.clone(), b.clone())));
             true
         }
         Formula::And(xs) => {
@@ -630,6 +1019,28 @@ impl<'a> Linearizer<'a> {
                     }
                     return LinExpr::var(v);
                 }
+                // Select over Ite (e.g. array updated inside an `if` / desugared `for` loop)
+                if let Term::Ite(cond, arr1, arr2) = arr.as_ref() {
+                    if matches!(cond.as_ref(), Formula::True) {
+                        return self.linearize(&Term::Select(arr1.clone(), idx.clone()));
+                    }
+                    if matches!(cond.as_ref(), Formula::False) {
+                        return self.linearize(&Term::Select(arr2.clone(), idx.clone()));
+                    }
+                    let is_new = !self.term_cache.contains_key(term);
+                    let v = self.intern_term(term, "sel_ite");
+                    if is_new {
+                        self.pending_splits.push(PendingSplit {
+                            target_term: term.clone(),
+                            fresh_var: v.clone(),
+                            cond1: (**cond).clone(),
+                            val1: Term::Select(arr1.clone(), idx.clone()),
+                            cond2: Formula::not((**cond).clone()),
+                            val2: Term::Select(arr2.clone(), idx.clone()),
+                        });
+                    }
+                    return LinExpr::var(v);
+                }
                 let lidx = self.linearize(idx);
                 let v = self.intern_term(term, "sel");
                 self.nonlinear.push(NonLinearAtom::Select {
@@ -781,6 +1192,23 @@ fn replace_term_in_formula(f: &Formula, target: &Term, repl: &Term) -> Formula {
             Box::new(replace_term_in_formula(a, target, repl)),
             Box::new(replace_term_in_formula(b, target, repl)),
         ),
+        Formula::Forall { var, lo, hi, body } => {
+            let new_lo = replace_term(lo, target, repl);
+            let new_hi = replace_term(hi, target, repl);
+            let mut shadowed = BTreeSet::new();
+            shadowed.insert(var.clone());
+            let new_body = if term_mentions_any(target, &shadowed) {
+                (**body).clone()
+            } else {
+                replace_term_in_formula(body, target, repl)
+            };
+            Formula::Forall {
+                var: var.clone(),
+                lo: new_lo,
+                hi: new_hi,
+                body: Box::new(new_body),
+            }
+        }
     }
 }
 
@@ -790,27 +1218,12 @@ fn replace_term(t: &Term, target: &Term, repl: &Term) -> Term {
     }
     match t {
         Term::Const(_) | Term::Var(_) => t.clone(),
-        Term::Add(a, b) => Term::Add(
-            Box::new(replace_term(a, target, repl)),
-            Box::new(replace_term(b, target, repl)),
-        ),
-        Term::Sub(a, b) => Term::Sub(
-            Box::new(replace_term(a, target, repl)),
-            Box::new(replace_term(b, target, repl)),
-        ),
-        Term::Neg(a) => Term::Neg(Box::new(replace_term(a, target, repl))),
-        Term::Mul(a, b) => Term::Mul(
-            Box::new(replace_term(a, target, repl)),
-            Box::new(replace_term(b, target, repl)),
-        ),
-        Term::Div(a, b) => Term::Div(
-            Box::new(replace_term(a, target, repl)),
-            Box::new(replace_term(b, target, repl)),
-        ),
-        Term::Rem(a, b) => Term::Rem(
-            Box::new(replace_term(a, target, repl)),
-            Box::new(replace_term(b, target, repl)),
-        ),
+        Term::Add(a, b) => Term::add(replace_term(a, target, repl), replace_term(b, target, repl)),
+        Term::Sub(a, b) => Term::sub(replace_term(a, target, repl), replace_term(b, target, repl)),
+        Term::Neg(a) => Term::neg(replace_term(a, target, repl)),
+        Term::Mul(a, b) => Term::mul(replace_term(a, target, repl), replace_term(b, target, repl)),
+        Term::Div(a, b) => Term::div(replace_term(a, target, repl), replace_term(b, target, repl)),
+        Term::Rem(a, b) => Term::rem(replace_term(a, target, repl), replace_term(b, target, repl)),
         Term::Select(a, i) => Term::Select(
             Box::new(replace_term(a, target, repl)),
             Box::new(replace_term(i, target, repl)),

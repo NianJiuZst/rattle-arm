@@ -20,11 +20,19 @@ impl EvalMode {
 }
 
 #[derive(Debug, Clone)]
+enum ConstVal {
+    I64(i64),
+    Usize(u64),
+    Bool(bool),
+}
+
+#[derive(Debug, Clone)]
 struct FnSig {
     id: FnId,
     name: String,
     symbol: String,
     is_total: bool,
+    is_test: bool,
     params: Vec<(String, bool, Ty, Span)>,
     ret_ty: Ty,
     span: Span,
@@ -36,8 +44,11 @@ pub fn check_and_lower(program: &Program) -> Result<MirProgram, Diagnostic> {
 }
 
 struct TypeChecker {
+    consts: HashMap<String, ConstVal>,
     struct_ids: HashMap<String, StructId>,
     structs: Vec<MirStruct>,
+    enum_ids: HashMap<String, EnumId>,
+    enums: Vec<MirEnum>,
     fn_ids: HashMap<String, FnId>,
     fn_sigs: Vec<FnSig>,
     next_check_id: CheckId,
@@ -46,8 +57,11 @@ struct TypeChecker {
 impl TypeChecker {
     fn new() -> Self {
         Self {
+            consts: HashMap::new(),
             struct_ids: HashMap::new(),
             structs: Vec::new(),
+            enum_ids: HashMap::new(),
+            enums: Vec::new(),
             fn_ids: HashMap::new(),
             fn_sigs: Vec::new(),
             next_check_id: 0,
@@ -61,68 +75,148 @@ impl TypeChecker {
     }
 
     fn run(&mut self, program: &Program) -> Result<MirProgram, Diagnostic> {
-        // Pass 1: register struct names
+        // Pass 0: evaluate compile-time constants (needed for `[T; CONST]` array sizes)
         for item in &program.items {
-            if let Item::Struct(s) = item {
-                if self.struct_ids.contains_key(&s.name) {
+            if let Item::Const(c) = item {
+                if self.consts.contains_key(&c.name) {
                     return Err(Diagnostic::new(
                         DiagStage::TypeCheck,
-                        Some(s.span),
-                        format!("duplicate struct definition '{}'", s.name),
+                        Some(c.span),
+                        format!("duplicate const definition '{}'", c.name),
                     ));
                 }
-                let id = self.structs.len();
-                self.struct_ids.insert(s.name.clone(), id);
-                self.structs.push(MirStruct {
-                    name: s.name.clone(),
-                    fields: Vec::new(),
-                    total_slots: 0,
-                    span: s.span,
-                });
+                let ty = self.resolve_primitive_const_type(&c.ty)?;
+                let val = self.eval_const_expr(&c.value, &ty)?;
+                self.consts.insert(c.name.clone(), val);
             }
         }
 
-        // Pass 1b: resolve struct field types
-        let mut raw_fields: Vec<Vec<(String, Ty, Span)>> = vec![Vec::new(); self.structs.len()];
+        // Pass 1: register struct and enum names
         for item in &program.items {
-            if let Item::Struct(s) = item {
-                let sid = self.struct_ids[&s.name];
-                let mut seen = HashSet::new();
-                for f in &s.fields {
-                    if !seen.insert(f.name.clone()) {
+            match item {
+                Item::Struct(s) => {
+                    if self.struct_ids.contains_key(&s.name) || self.enum_ids.contains_key(&s.name)
+                    {
                         return Err(Diagnostic::new(
                             DiagStage::TypeCheck,
-                            Some(f.span),
-                            format!("duplicate field '{}' in struct '{}'", f.name, s.name),
+                            Some(s.span),
+                            format!("duplicate type definition '{}'", s.name),
                         ));
                     }
-                    let fty = self.resolve_type(&f.ty)?;
-                    raw_fields[sid].push((f.name.clone(), fty, f.span));
+                    let id = self.structs.len();
+                    self.struct_ids.insert(s.name.clone(), id);
+                    self.structs.push(MirStruct {
+                        name: s.name.clone(),
+                        fields: Vec::new(),
+                        total_slots: 0,
+                        span: s.span,
+                    });
                 }
+                Item::Enum(e) => {
+                    if self.struct_ids.contains_key(&e.name) || self.enum_ids.contains_key(&e.name)
+                    {
+                        return Err(Diagnostic::new(
+                            DiagStage::TypeCheck,
+                            Some(e.span),
+                            format!("duplicate type definition '{}'", e.name),
+                        ));
+                    }
+                    if e.variants.is_empty() {
+                        return Err(Diagnostic::new(
+                            DiagStage::TypeCheck,
+                            Some(e.span),
+                            format!("enum '{}' must have at least one variant", e.name),
+                        ));
+                    }
+                    let id = self.enums.len();
+                    self.enum_ids.insert(e.name.clone(), id);
+                    self.enums.push(MirEnum {
+                        name: e.name.clone(),
+                        variants: Vec::new(),
+                        total_slots: 1,
+                        span: e.span,
+                    });
+                }
+                _ => {}
             }
         }
 
-        // Check for cyclic value containment in structs and compute slot layouts
-        let mut state = vec![0u8; self.structs.len()]; // 0=unvisited, 1=visiting, 2=done
+        // Pass 1b: resolve struct field types & enum variant payloads
+        let mut raw_fields: Vec<Vec<(String, Ty, Span)>> = vec![Vec::new(); self.structs.len()];
+        let mut raw_variants: Vec<Vec<(String, Option<Ty>, Span)>> =
+            vec![Vec::new(); self.enums.len()];
+
+        for item in &program.items {
+            match item {
+                Item::Struct(s) => {
+                    let sid = self.struct_ids[&s.name];
+                    let mut seen = HashSet::new();
+                    for f in &s.fields {
+                        if !seen.insert(f.name.clone()) {
+                            return Err(Diagnostic::new(
+                                DiagStage::TypeCheck,
+                                Some(f.span),
+                                format!("duplicate field '{}' in struct '{}'", f.name, s.name),
+                            ));
+                        }
+                        let fty = self.resolve_type(&f.ty)?;
+                        raw_fields[sid].push((f.name.clone(), fty, f.span));
+                    }
+                }
+                Item::Enum(e) => {
+                    let eid = self.enum_ids[&e.name];
+                    let mut seen = HashSet::new();
+                    for v in &e.variants {
+                        if !seen.insert(v.name.clone()) {
+                            return Err(Diagnostic::new(
+                                DiagStage::TypeCheck,
+                                Some(v.span),
+                                format!("duplicate variant '{}' in enum '{}'", v.name, e.name),
+                            ));
+                        }
+                        let pty = match &v.payload {
+                            Some(t) => Some(self.resolve_type(t)?),
+                            None => None,
+                        };
+                        raw_variants[eid].push((v.name.clone(), pty, v.span));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Compute layouts & detect recursive value containment across structs and enums
+        let mut s_state = vec![0u8; self.structs.len()];
+        let mut e_state = vec![0u8; self.enums.len()];
         for sid in 0..self.structs.len() {
-            self.compute_struct_layout(sid, &raw_fields, &mut state)?;
+            self.compute_struct_layout(
+                sid,
+                &raw_fields,
+                &raw_variants,
+                &mut s_state,
+                &mut e_state,
+            )?;
+        }
+        for eid in 0..self.enums.len() {
+            self.compute_enum_layout(eid, &raw_fields, &raw_variants, &mut s_state, &mut e_state)?;
         }
 
         // Pass 2: collect all function & impl method signatures
         let mut fn_items: Vec<(FnId, &FnDef)> = Vec::new();
         for item in &program.items {
             match item {
-                Item::Struct(_) => {}
                 Item::Function(f) => {
                     let id = self.register_fn_sig(&f.name, f)?;
                     fn_items.push((id, f));
                 }
                 Item::Impl(imp) => {
-                    if !self.struct_ids.contains_key(&imp.target) {
+                    if !self.struct_ids.contains_key(&imp.target)
+                        && !self.enum_ids.contains_key(&imp.target)
+                    {
                         return Err(Diagnostic::new(
                             DiagStage::TypeCheck,
                             Some(imp.span),
-                            format!("impl target struct '{}' is not defined", imp.target),
+                            format!("impl target type '{}' is not defined", imp.target),
                         ));
                     }
                     for m in &imp.methods {
@@ -131,12 +225,15 @@ impl TypeChecker {
                         fn_items.push((id, m));
                     }
                 }
+                _ => {}
             }
         }
 
         // Pass 3: check every function body and contracts
         let mut mir_fns = Vec::with_capacity(fn_items.len());
         let mut main_fn = None;
+        let mut test_fns = Vec::new();
+
         for (fid, fdef) in fn_items {
             let sig = self.fn_sigs[fid].clone();
             if sig.name == "main" {
@@ -156,28 +253,220 @@ impl TypeChecker {
                 }
                 main_fn = Some(fid);
             }
+            if sig.is_test {
+                if !sig.params.is_empty() || sig.ret_ty != Ty::Unit {
+                    return Err(Diagnostic::new(
+                        DiagStage::TypeCheck,
+                        Some(sig.span),
+                        format!(
+                            "#[test] function '{}' must take no parameters and return ()",
+                            sig.name
+                        ),
+                    ));
+                }
+                test_fns.push(fid);
+            }
             let mir_fn = self.check_fn(&sig, fdef)?;
             mir_fns.push(mir_fn);
         }
 
         Ok(MirProgram {
             structs: self.structs.clone(),
+            enums: self.enums.clone(),
             functions: mir_fns,
             main_fn,
+            test_fns,
             next_check_id: self.next_check_id,
         })
+    }
+
+    fn resolve_primitive_const_type(&self, ty: &TypeExpr) -> Result<Ty, Diagnostic> {
+        match &ty.kind {
+            TypeExprKind::Named(n) if n == "i64" => Ok(Ty::I64),
+            TypeExprKind::Named(n) if n == "usize" => Ok(Ty::Usize),
+            TypeExprKind::Named(n) if n == "bool" => Ok(Ty::Bool),
+            _ => Err(Diagnostic::new(
+                DiagStage::TypeCheck,
+                Some(ty.span),
+                "const items must have type i64, usize, or bool",
+            )),
+        }
+    }
+
+    fn eval_const_expr(&self, expr: &Expr, expected: &Ty) -> Result<ConstVal, Diagnostic> {
+        match (&expr.kind, expected) {
+            (ExprKind::IntLit(v), Ty::I64) => i64::try_from(*v).map(ConstVal::I64).map_err(|_| {
+                Diagnostic::new(
+                    DiagStage::TypeCheck,
+                    Some(expr.span),
+                    "i64 const out of range",
+                )
+            }),
+            (ExprKind::IntLit(v), Ty::Usize) => {
+                u64::try_from(*v).map(ConstVal::Usize).map_err(|_| {
+                    Diagnostic::new(
+                        DiagStage::TypeCheck,
+                        Some(expr.span),
+                        "usize const out of range",
+                    )
+                })
+            }
+            (ExprKind::BoolLit(b), Ty::Bool) => Ok(ConstVal::Bool(*b)),
+            (ExprKind::Ident(name), _) => {
+                let cv = self.consts.get(name).ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagStage::TypeCheck,
+                        Some(expr.span),
+                        format!("unknown constant '{name}' in const expression"),
+                    )
+                })?;
+                let matches = matches!(
+                    (cv, expected),
+                    (ConstVal::I64(_), Ty::I64)
+                        | (ConstVal::Usize(_), Ty::Usize)
+                        | (ConstVal::Bool(_), Ty::Bool)
+                );
+                if !matches {
+                    return Err(Diagnostic::new(
+                        DiagStage::TypeCheck,
+                        Some(expr.span),
+                        format!("constant '{name}' type mismatch"),
+                    ));
+                }
+                Ok(cv.clone())
+            }
+            (
+                ExprKind::Unary {
+                    op: UnaryOp::Neg,
+                    expr: inner,
+                },
+                Ty::I64,
+            ) => {
+                if let ExprKind::IntLit(v) = inner.kind
+                    && let Ok(iv) = i64::try_from(-v)
+                {
+                    return Ok(ConstVal::I64(iv));
+                }
+                if let ConstVal::I64(v) = self.eval_const_expr(inner, &Ty::I64)? {
+                    Ok(ConstVal::I64(v.wrapping_neg()))
+                } else {
+                    unreachable!()
+                }
+            }
+            (
+                ExprKind::Unary {
+                    op: UnaryOp::Not,
+                    expr: inner,
+                },
+                Ty::Bool,
+            ) => {
+                if let ConstVal::Bool(b) = self.eval_const_expr(inner, &Ty::Bool)? {
+                    Ok(ConstVal::Bool(!b))
+                } else {
+                    unreachable!()
+                }
+            }
+            (ExprKind::Binary { op, lhs, rhs }, Ty::I64) => {
+                let ConstVal::I64(a) = self.eval_const_expr(lhs, &Ty::I64)? else {
+                    unreachable!()
+                };
+                let ConstVal::I64(b) = self.eval_const_expr(rhs, &Ty::I64)? else {
+                    unreachable!()
+                };
+                let r = match op {
+                    BinOp::Add => a.checked_add(b),
+                    BinOp::Sub => a.checked_sub(b),
+                    BinOp::Mul => a.checked_mul(b),
+                    BinOp::Div if b != 0 => a.checked_div(b),
+                    BinOp::Rem if b != 0 => a.checked_rem(b),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagStage::TypeCheck,
+                        Some(expr.span),
+                        "invalid or overflowing i64 const expression",
+                    )
+                })?;
+                Ok(ConstVal::I64(r))
+            }
+            (ExprKind::Binary { op, lhs, rhs }, Ty::Usize) => {
+                let ConstVal::Usize(a) = self.eval_const_expr(lhs, &Ty::Usize)? else {
+                    unreachable!()
+                };
+                let ConstVal::Usize(b) = self.eval_const_expr(rhs, &Ty::Usize)? else {
+                    unreachable!()
+                };
+                let r = match op {
+                    BinOp::Add => a.checked_add(b),
+                    BinOp::Sub => a.checked_sub(b),
+                    BinOp::Mul => a.checked_mul(b),
+                    BinOp::Div if b != 0 => a.checked_div(b),
+                    BinOp::Rem if b != 0 => a.checked_rem(b),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagStage::TypeCheck,
+                        Some(expr.span),
+                        "invalid or overflowing usize const expression",
+                    )
+                })?;
+                Ok(ConstVal::Usize(r))
+            }
+            _ => Err(Diagnostic::new(
+                DiagStage::TypeCheck,
+                Some(expr.span),
+                "unsupported constant initializer expression",
+            )),
+        }
+    }
+
+    fn resolve_array_len(&self, alen: &ArrayLen, span: Span) -> Result<usize, Diagnostic> {
+        match alen {
+            ArrayLen::Lit(n) => {
+                if *n == 0 {
+                    return Err(Diagnostic::new(
+                        DiagStage::TypeCheck,
+                        Some(span),
+                        "zero-length arrays are not supported",
+                    ));
+                }
+                Ok(*n)
+            }
+            ArrayLen::Const(name) => match self.consts.get(name) {
+                Some(ConstVal::Usize(v)) if *v > 0 => usize::try_from(*v).map_err(|_| {
+                    Diagnostic::new(DiagStage::TypeCheck, Some(span), "array length too large")
+                }),
+                Some(ConstVal::I64(v)) if *v > 0 => usize::try_from(*v).map_err(|_| {
+                    Diagnostic::new(DiagStage::TypeCheck, Some(span), "array length too large")
+                }),
+                Some(_) => Err(Diagnostic::new(
+                    DiagStage::TypeCheck,
+                    Some(span),
+                    format!("constant '{name}' must be a positive integer for array length"),
+                )),
+                None => Err(Diagnostic::new(
+                    DiagStage::TypeCheck,
+                    Some(span),
+                    format!("unknown constant '{name}' in array length"),
+                )),
+            },
+        }
     }
 
     fn compute_struct_layout(
         &mut self,
         sid: StructId,
         raw_fields: &[Vec<(String, Ty, Span)>],
-        state: &mut [u8],
+        raw_variants: &[Vec<(String, Option<Ty>, Span)>],
+        s_state: &mut [u8],
+        e_state: &mut [u8],
     ) -> Result<(), Diagnostic> {
-        if state[sid] == 2 {
+        if s_state[sid] == 2 {
             return Ok(());
         }
-        if state[sid] == 1 {
+        if s_state[sid] == 1 {
             return Err(Diagnostic::new(
                 DiagStage::TypeCheck,
                 Some(self.structs[sid].span),
@@ -187,16 +476,16 @@ impl TypeChecker {
                 ),
             ));
         }
-        state[sid] = 1;
+        s_state[sid] = 1;
 
         for (_, fty, _) in &raw_fields[sid] {
-            self.visit_embedded_structs(fty, raw_fields, state)?;
+            self.visit_embedded_types(fty, raw_fields, raw_variants, s_state, e_state)?;
         }
 
         let mut offset = 0usize;
         let mut fields = Vec::new();
         for (fname, fty, _) in &raw_fields[sid] {
-            let slots = fty.slots(&self.structs);
+            let slots = fty.slots(&self.structs, &self.enums);
             fields.push(MirField {
                 name: fname.clone(),
                 ty: fty.clone(),
@@ -206,19 +495,75 @@ impl TypeChecker {
         }
         self.structs[sid].fields = fields;
         self.structs[sid].total_slots = offset;
-        state[sid] = 2;
+        s_state[sid] = 2;
         Ok(())
     }
 
-    fn visit_embedded_structs(
+    fn compute_enum_layout(
+        &mut self,
+        eid: EnumId,
+        raw_fields: &[Vec<(String, Ty, Span)>],
+        raw_variants: &[Vec<(String, Option<Ty>, Span)>],
+        s_state: &mut [u8],
+        e_state: &mut [u8],
+    ) -> Result<(), Diagnostic> {
+        if e_state[eid] == 2 {
+            return Ok(());
+        }
+        if e_state[eid] == 1 {
+            return Err(Diagnostic::new(
+                DiagStage::TypeCheck,
+                Some(self.enums[eid].span),
+                format!(
+                    "recursive enum '{}' has infinite size",
+                    self.enums[eid].name
+                ),
+            ));
+        }
+        e_state[eid] = 1;
+
+        for (_, opt_pty, _) in &raw_variants[eid] {
+            if let Some(pty) = opt_pty {
+                self.visit_embedded_types(pty, raw_fields, raw_variants, s_state, e_state)?;
+            }
+        }
+
+        let mut max_payload = 0usize;
+        let mut variants = Vec::new();
+        for (tag, (vname, opt_pty, _)) in raw_variants[eid].iter().enumerate() {
+            if let Some(pty) = opt_pty {
+                max_payload = max_payload.max(pty.slots(&self.structs, &self.enums));
+            }
+            variants.push(MirVariant {
+                name: vname.clone(),
+                tag,
+                payload: opt_pty.clone(),
+            });
+        }
+        self.enums[eid].variants = variants;
+        self.enums[eid].total_slots = 1 + max_payload;
+        e_state[eid] = 2;
+        Ok(())
+    }
+
+    fn visit_embedded_types(
         &mut self,
         ty: &Ty,
         raw_fields: &[Vec<(String, Ty, Span)>],
-        state: &mut [u8],
+        raw_variants: &[Vec<(String, Option<Ty>, Span)>],
+        s_state: &mut [u8],
+        e_state: &mut [u8],
     ) -> Result<(), Diagnostic> {
         match ty {
-            Ty::Struct(inner_id) => self.compute_struct_layout(*inner_id, raw_fields, state),
-            Ty::Array(elem, _) => self.visit_embedded_structs(elem, raw_fields, state),
+            Ty::Struct(inner_id) => {
+                self.compute_struct_layout(*inner_id, raw_fields, raw_variants, s_state, e_state)
+            }
+            Ty::Enum(inner_id) => {
+                self.compute_enum_layout(*inner_id, raw_fields, raw_variants, s_state, e_state)
+            }
+            Ty::Array(elem, _) => {
+                self.visit_embedded_types(elem, raw_fields, raw_variants, s_state, e_state)
+            }
             _ => Ok(()),
         }
     }
@@ -256,6 +601,7 @@ impl TypeChecker {
             name: full_name.to_string(),
             symbol,
             is_total: f.is_total,
+            is_test: f.is_test,
             params,
             ret_ty,
             span: f.span,
@@ -274,6 +620,8 @@ impl TypeChecker {
                 _ => {
                     if let Some(&sid) = self.struct_ids.get(name) {
                         Ok(Ty::Struct(sid))
+                    } else if let Some(&eid) = self.enum_ids.get(name) {
+                        Ok(Ty::Enum(eid))
                     } else {
                         Err(Diagnostic::new(
                             DiagStage::TypeCheck,
@@ -283,16 +631,10 @@ impl TypeChecker {
                     }
                 }
             },
-            TypeExprKind::Array(elem, len) => {
-                if *len == 0 {
-                    return Err(Diagnostic::new(
-                        DiagStage::TypeCheck,
-                        Some(ty.span),
-                        "zero-length arrays are not supported",
-                    ));
-                }
+            TypeExprKind::Array(elem, alen) => {
+                let len = self.resolve_array_len(alen, ty.span)?;
                 let ety = self.resolve_type(elem)?;
-                Ok(Ty::Array(Box::new(ety), *len))
+                Ok(Ty::Array(Box::new(ety), len))
             }
             TypeExprKind::Ref { inner, mutable } => {
                 let ity = self.resolve_type(inner)?;
@@ -322,6 +664,7 @@ impl TypeChecker {
             locals: Vec::new(),
             scopes: vec![HashMap::new()],
             in_unsafe: false,
+            loop_depth: 0,
             found_self_recursion: false,
         };
 
@@ -354,7 +697,7 @@ impl TypeChecker {
                     Some(c.span),
                     format!(
                         "decreases measure must be an integer (i64 or usize), found {}",
-                        expr.ty.display(&fn_ctx.tc.structs)
+                        expr.ty.display(&fn_ctx.tc.structs, &fn_ctx.tc.enums)
                     ),
                 ));
             }
@@ -388,6 +731,7 @@ impl TypeChecker {
             name: sig.name.clone(),
             symbol: sig.symbol.clone(),
             is_total: sig.is_total,
+            is_test: sig.is_test,
             params: param_ids,
             ret_ty: sig.ret_ty.clone(),
             locals: fn_ctx.locals,
@@ -410,6 +754,7 @@ struct FnChecker<'a> {
     locals: Vec<LocalDecl>,
     scopes: Vec<HashMap<String, LocalId>>,
     in_unsafe: bool,
+    loop_depth: usize,
     found_self_recursion: bool,
 }
 
@@ -461,14 +806,13 @@ impl<'a> FnChecker<'a> {
                 Some(span),
                 format!(
                     "{ctx}: expected {}, found {}",
-                    expected.display(&self.tc.structs),
-                    found.display(&self.tc.structs)
+                    expected.display(&self.tc.structs, &self.tc.enums),
+                    found.display(&self.tc.structs, &self.tc.enums)
                 ),
             ))
         }
     }
 
-    /// Returns `(MirBlock, result_ty, guaranteed_return)`.
     fn check_block(
         &mut self,
         block: &Block,
@@ -548,7 +892,7 @@ impl<'a> FnChecker<'a> {
                     false,
                 ))
             }
-            StmtKind::Assign { target, value } => {
+            StmtKind::Assign { target, op, value } => {
                 let (place, is_mut) = self.check_place(target, mode)?;
                 if !is_mut {
                     return Err(Diagnostic::new(
@@ -557,13 +901,47 @@ impl<'a> FnChecker<'a> {
                         "cannot assign to immutable place (declare with 'let mut' or use '&mut')",
                     ));
                 }
-                let val_mir = self.check_expr(value, Some(&place.ty), mode)?;
-                self.expect_ty(
-                    &val_mir.ty,
-                    &place.ty,
-                    value.span,
-                    "assignment type mismatch",
-                )?;
+                let val_mir = if let Some(bin_op) = op {
+                    if !place.ty.is_int() {
+                        return Err(Diagnostic::new(
+                            DiagStage::TypeCheck,
+                            Some(stmt.span),
+                            format!(
+                                "compound assignment '{}=' requires integer place, found {}",
+                                bin_op.as_str(),
+                                place.ty.display(&self.tc.structs, &self.tc.enums)
+                            ),
+                        ));
+                    }
+                    let rhs_mir = self.check_expr(value, Some(&place.ty), mode)?;
+                    self.expect_ty(
+                        &rhs_mir.ty,
+                        &place.ty,
+                        value.span,
+                        "compound assignment type mismatch",
+                    )?;
+                    let lhs_read = self.place_to_expr(&place);
+                    let div_check_id = if matches!(bin_op, BinOp::Div | BinOp::Rem) {
+                        Some(self.tc.alloc_check_id())
+                    } else {
+                        None
+                    };
+                    MirExpr {
+                        kind: MirExprKind::Binary {
+                            op: *bin_op,
+                            lhs: Box::new(lhs_read),
+                            rhs: Box::new(rhs_mir),
+                            div_check_id,
+                            div_proved: false,
+                        },
+                        ty: place.ty.clone(),
+                        span: stmt.span,
+                    }
+                } else {
+                    let v = self.check_expr(value, Some(&place.ty), mode)?;
+                    self.expect_ty(&v.ty, &place.ty, value.span, "assignment type mismatch")?;
+                    v
+                };
                 Ok((
                     MirStmt::Assign {
                         place,
@@ -590,6 +968,26 @@ impl<'a> FnChecker<'a> {
                     },
                     true,
                 ))
+            }
+            StmtKind::Break => {
+                if self.loop_depth == 0 {
+                    return Err(Diagnostic::new(
+                        DiagStage::TypeCheck,
+                        Some(stmt.span),
+                        "'break' is only valid inside a loop",
+                    ));
+                }
+                Ok((MirStmt::Break { span: stmt.span }, false))
+            }
+            StmtKind::Continue => {
+                if self.loop_depth == 0 {
+                    return Err(Diagnostic::new(
+                        DiagStage::TypeCheck,
+                        Some(stmt.span),
+                        "'continue' is only valid inside a loop",
+                    ));
+                }
+                Ok((MirStmt::Continue { span: stmt.span }, false))
             }
             StmtKind::While {
                 cond,
@@ -641,7 +1039,10 @@ impl<'a> FnChecker<'a> {
                     });
                 }
 
-                let (body_mir, body_ty, _) = self.check_block(body, Some(&Ty::Unit), mode)?;
+                self.loop_depth += 1;
+                let res = self.check_block(body, Some(&Ty::Unit), mode);
+                self.loop_depth -= 1;
+                let (body_mir, body_ty, _) = res?;
                 self.expect_ty(
                     &body_ty,
                     &Ty::Unit,
@@ -655,8 +1056,247 @@ impl<'a> FnChecker<'a> {
                         invariants: mir_invs,
                         decreases: mir_decs,
                         body: body_mir,
+                        step: None,
                         span: stmt.span,
                     },
+                    false,
+                ))
+            }
+            StmtKind::For {
+                var,
+                start,
+                end,
+                invariants,
+                body,
+            } => {
+                // Infer range integer type (prefer `usize`, matching array/slice indices)
+                let (start_mir, end_mir) =
+                    self.check_binary_pair(start, end, Some(&Ty::Usize), mode)?;
+                if !start_mir.ty.is_int() {
+                    return Err(Diagnostic::new(
+                        DiagStage::TypeCheck,
+                        Some(start.span.merge(end.span)),
+                        "for-loop range bounds must be integers (usize or i64)",
+                    ));
+                }
+                let iter_ty = start_mir.ty.clone();
+
+                self.push_scope();
+                let start_lid = self.declare_local(
+                    &format!("__for_start_{var}"),
+                    iter_ty.clone(),
+                    false,
+                    start.span,
+                );
+                let end_lid = self.declare_local(
+                    &format!("__for_end_{var}"),
+                    iter_ty.clone(),
+                    false,
+                    end.span,
+                );
+                let var_lid = self.declare_local(var, iter_ty.clone(), true, stmt.span);
+
+                let local_expr = |lid: LocalId, ty: &Ty, sp: Span| MirExpr {
+                    kind: MirExprKind::Local(lid),
+                    ty: ty.clone(),
+                    span: sp,
+                };
+                let one_lit = if iter_ty == Ty::Usize {
+                    MirExpr {
+                        kind: MirExprKind::UsizeLit(1),
+                        ty: Ty::Usize,
+                        span: stmt.span,
+                    }
+                } else {
+                    MirExpr {
+                        kind: MirExprKind::IntLit(1),
+                        ty: Ty::I64,
+                        span: stmt.span,
+                    }
+                };
+
+                // Automatic built-in range invariant: `start <= var && var <= end`
+                let auto_inv = MirContract {
+                    expr: MirExpr {
+                        kind: MirExprKind::Binary {
+                            op: BinOp::And,
+                            lhs: Box::new(MirExpr {
+                                kind: MirExprKind::Binary {
+                                    op: BinOp::Le,
+                                    lhs: Box::new(local_expr(start_lid, &iter_ty, stmt.span)),
+                                    rhs: Box::new(local_expr(var_lid, &iter_ty, stmt.span)),
+                                    div_check_id: None,
+                                    div_proved: true,
+                                },
+                                ty: Ty::Bool,
+                                span: stmt.span,
+                            }),
+                            rhs: Box::new(MirExpr {
+                                kind: MirExprKind::Binary {
+                                    op: BinOp::Le,
+                                    lhs: Box::new(local_expr(var_lid, &iter_ty, stmt.span)),
+                                    rhs: Box::new(local_expr(end_lid, &iter_ty, stmt.span)),
+                                    div_check_id: None,
+                                    div_proved: true,
+                                },
+                                ty: Ty::Bool,
+                                span: stmt.span,
+                            }),
+                            div_check_id: None,
+                            div_proved: true,
+                        },
+                        ty: Ty::Bool,
+                        span: stmt.span,
+                    },
+                    span: stmt.span,
+                };
+
+                let mut mir_invs = vec![auto_inv];
+                for inv in invariants {
+                    let e = self.check_expr(&inv.expr, Some(&Ty::Bool), EvalMode::LoopContract)?;
+                    self.expect_ty(
+                        &e.ty,
+                        &Ty::Bool,
+                        inv.span,
+                        "for-loop invariant must be bool",
+                    )?;
+                    mir_invs.push(MirContract {
+                        expr: e,
+                        span: inv.span,
+                    });
+                }
+
+                // Automatic termination measure: `end - var`
+                let auto_dec = MirContract {
+                    expr: MirExpr {
+                        kind: MirExprKind::Binary {
+                            op: BinOp::Sub,
+                            lhs: Box::new(local_expr(end_lid, &iter_ty, stmt.span)),
+                            rhs: Box::new(local_expr(var_lid, &iter_ty, stmt.span)),
+                            div_check_id: None,
+                            div_proved: true,
+                        },
+                        ty: iter_ty.clone(),
+                        span: stmt.span,
+                    },
+                    span: stmt.span,
+                };
+
+                self.loop_depth += 1;
+                let res = self.check_block(body, Some(&Ty::Unit), mode);
+                self.loop_depth -= 1;
+                let (body_mir, body_ty, _) = res?;
+                self.expect_ty(
+                    &body_ty,
+                    &Ty::Unit,
+                    body.span,
+                    "for body must evaluate to ()",
+                )?;
+                self.pop_scope();
+
+                // Step block: `var = var + 1;` (executed on both normal fallthrough AND `continue`)
+                let step_block = MirBlock {
+                    stmts: vec![MirStmt::Assign {
+                        place: MirPlace {
+                            kind: MirPlaceKind::Local(var_lid),
+                            ty: iter_ty.clone(),
+                            span: stmt.span,
+                        },
+                        value: MirExpr {
+                            kind: MirExprKind::Binary {
+                                op: BinOp::Add,
+                                lhs: Box::new(local_expr(var_lid, &iter_ty, stmt.span)),
+                                rhs: Box::new(one_lit),
+                                div_check_id: None,
+                                div_proved: true,
+                            },
+                            ty: iter_ty.clone(),
+                            span: stmt.span,
+                        },
+                        span: stmt.span,
+                    }],
+                    tail: None,
+                    is_unsafe: false,
+                    span: stmt.span,
+                };
+
+                let cond_lt = MirExpr {
+                    kind: MirExprKind::Binary {
+                        op: BinOp::Lt,
+                        lhs: Box::new(local_expr(var_lid, &iter_ty, stmt.span)),
+                        rhs: Box::new(local_expr(end_lid, &iter_ty, stmt.span)),
+                        div_check_id: None,
+                        div_proved: true,
+                    },
+                    ty: Ty::Bool,
+                    span: stmt.span,
+                };
+
+                let guard_lt = MirExpr {
+                    kind: MirExprKind::Binary {
+                        op: BinOp::Lt,
+                        lhs: Box::new(local_expr(start_lid, &iter_ty, stmt.span)),
+                        rhs: Box::new(local_expr(end_lid, &iter_ty, stmt.span)),
+                        div_check_id: None,
+                        div_proved: true,
+                    },
+                    ty: Ty::Bool,
+                    span: stmt.span,
+                };
+
+                // Guard with `if __for_start < __for_end` so empty/inverted ranges skip cleanly
+                let desugared_block = MirBlock {
+                    stmts: vec![
+                        MirStmt::Let {
+                            local: start_lid,
+                            init: start_mir,
+                            span: start.span,
+                        },
+                        MirStmt::Let {
+                            local: end_lid,
+                            init: end_mir,
+                            span: end.span,
+                        },
+                        MirStmt::Expr(MirExpr {
+                            kind: MirExprKind::If {
+                                cond: Box::new(guard_lt),
+                                then_block: MirBlock {
+                                    stmts: vec![
+                                        MirStmt::Let {
+                                            local: var_lid,
+                                            init: local_expr(start_lid, &iter_ty, stmt.span),
+                                            span: stmt.span,
+                                        },
+                                        MirStmt::While {
+                                            cond: cond_lt,
+                                            invariants: mir_invs,
+                                            decreases: vec![auto_dec],
+                                            body: body_mir,
+                                            step: Some(step_block),
+                                            span: stmt.span,
+                                        },
+                                    ],
+                                    tail: None,
+                                    is_unsafe: false,
+                                    span: stmt.span,
+                                },
+                                else_expr: None,
+                            },
+                            ty: Ty::Unit,
+                            span: stmt.span,
+                        }),
+                    ],
+                    tail: None,
+                    is_unsafe: false,
+                    span: stmt.span,
+                };
+
+                Ok((
+                    MirStmt::Expr(MirExpr {
+                        kind: MirExprKind::Block(desugared_block),
+                        ty: Ty::Unit,
+                        span: stmt.span,
+                    }),
                     false,
                 ))
             }
@@ -697,7 +1337,47 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// Resolves an assignable/addressable place expression and whether it is mutable.
+    fn place_to_expr(&mut self, place: &MirPlace) -> MirExpr {
+        match &place.kind {
+            MirPlaceKind::Local(lid) => MirExpr {
+                kind: MirExprKind::Local(*lid),
+                ty: place.ty.clone(),
+                span: place.span,
+            },
+            MirPlaceKind::Deref(e) => MirExpr {
+                kind: MirExprKind::Deref(e.clone()),
+                ty: place.ty.clone(),
+                span: place.span,
+            },
+            MirPlaceKind::Field {
+                base,
+                field_idx,
+                field_slot_offset,
+            } => MirExpr {
+                kind: MirExprKind::Field {
+                    base: Box::new(self.place_to_expr(base)),
+                    field_idx: *field_idx,
+                    field_slot_offset: *field_slot_offset,
+                },
+                ty: place.ty.clone(),
+                span: place.span,
+            },
+            MirPlaceKind::Index { base, index, .. } => {
+                let cid = self.tc.alloc_check_id();
+                MirExpr {
+                    kind: MirExprKind::Index {
+                        base: Box::new(self.place_to_expr(base)),
+                        index: index.clone(),
+                        check_id: cid,
+                        bounds_proved: false,
+                    },
+                    ty: place.ty.clone(),
+                    span: place.span,
+                }
+            }
+        }
+    }
+
     fn check_place(&mut self, expr: &Expr, mode: EvalMode) -> Result<(MirPlace, bool), Diagnostic> {
         match &expr.kind {
             ExprKind::Ident(name) => {
@@ -740,7 +1420,7 @@ impl<'a> FnChecker<'a> {
                         Some(expr.span),
                         format!(
                             "cannot dereference non-reference type {}",
-                            other.display(&self.tc.structs)
+                            other.display(&self.tc.structs, &self.tc.enums)
                         ),
                     )),
                 }
@@ -765,7 +1445,7 @@ impl<'a> FnChecker<'a> {
                             Some(expr.span),
                             format!(
                                 "cannot access field '{field}' on type {}",
-                                other.display(&self.tc.structs)
+                                other.display(&self.tc.structs, &self.tc.enums)
                             ),
                         ));
                     }
@@ -817,7 +1497,10 @@ impl<'a> FnChecker<'a> {
                         return Err(Diagnostic::new(
                             DiagStage::TypeCheck,
                             Some(expr.span),
-                            format!("cannot index type {}", other.display(&self.tc.structs)),
+                            format!(
+                                "cannot index type {}",
+                                other.display(&self.tc.structs, &self.tc.enums)
+                            ),
                         ));
                     }
                 };
@@ -849,6 +1532,16 @@ impl<'a> FnChecker<'a> {
                 "expression is not an addressable place",
             )),
         }
+    }
+
+    fn resolve_enum_variant_path(&self, path: &str) -> Option<(EnumId, usize)> {
+        let (enum_name, var_name) = path.rsplit_once("::")?;
+        let &eid = self.tc.enum_ids.get(enum_name)?;
+        let tag = self.tc.enums[eid]
+            .variants
+            .iter()
+            .position(|v| v.name == var_name)?;
+        Some((eid, tag))
     }
 
     fn check_expr(
@@ -911,19 +1604,59 @@ impl<'a> FnChecker<'a> {
                         span: expr.span,
                     });
                 }
-                let lid = self.lookup_local(name).ok_or_else(|| {
-                    Diagnostic::new(
-                        DiagStage::TypeCheck,
-                        Some(expr.span),
-                        format!("undefined variable '{name}'"),
-                    )
-                })?;
-                let ty = self.locals[lid].ty.clone();
-                Ok(MirExpr {
-                    kind: MirExprKind::Local(lid),
-                    ty,
-                    span: expr.span,
-                })
+                if let Some(lid) = self.lookup_local(name) {
+                    let ty = self.locals[lid].ty.clone();
+                    return Ok(MirExpr {
+                        kind: MirExprKind::Local(lid),
+                        ty,
+                        span: expr.span,
+                    });
+                }
+                if let Some(cv) = self.tc.consts.get(name) {
+                    return Ok(match cv {
+                        ConstVal::I64(v) => MirExpr {
+                            kind: MirExprKind::IntLit(*v),
+                            ty: Ty::I64,
+                            span: expr.span,
+                        },
+                        ConstVal::Usize(v) => MirExpr {
+                            kind: MirExprKind::UsizeLit(*v),
+                            ty: Ty::Usize,
+                            span: expr.span,
+                        },
+                        ConstVal::Bool(b) => MirExpr {
+                            kind: MirExprKind::BoolLit(*b),
+                            ty: Ty::Bool,
+                            span: expr.span,
+                        },
+                    });
+                }
+                if let Some((eid, tag)) = self.resolve_enum_variant_path(name) {
+                    let variant = &self.tc.enums[eid].variants[tag];
+                    if variant.payload.is_some() {
+                        return Err(Diagnostic::new(
+                            DiagStage::TypeCheck,
+                            Some(expr.span),
+                            format!(
+                                "enum variant '{name}' requires a payload argument (call as '{name}(...)')"
+                            ),
+                        ));
+                    }
+                    return Ok(MirExpr {
+                        kind: MirExprKind::EnumLit {
+                            enum_id: eid,
+                            tag,
+                            payload: None,
+                        },
+                        ty: Ty::Enum(eid),
+                        span: expr.span,
+                    });
+                }
+                Err(Diagnostic::new(
+                    DiagStage::TypeCheck,
+                    Some(expr.span),
+                    format!("undefined variable or item '{name}'"),
+                ))
             }
             ExprKind::Old(inner) => {
                 if mode != EvalMode::Ensures {
@@ -941,9 +1674,50 @@ impl<'a> FnChecker<'a> {
                     span: expr.span,
                 })
             }
+            ExprKind::Forall {
+                var,
+                start,
+                end,
+                body,
+            } => {
+                if !mode.is_spec() {
+                    return Err(Diagnostic::new(
+                        DiagStage::TypeCheck,
+                        Some(expr.span),
+                        "'forall(...)' quantifiers are only valid in contracts, invariants, assert, and assume",
+                    ));
+                }
+                let (s_mir, e_mir) = self.check_binary_pair(start, end, Some(&Ty::Usize), mode)?;
+                if !s_mir.ty.is_int() {
+                    return Err(Diagnostic::new(
+                        DiagStage::TypeCheck,
+                        Some(start.span.merge(end.span)),
+                        "forall range bounds must be integers",
+                    ));
+                }
+                self.push_scope();
+                let var_lid = self.declare_local(var, s_mir.ty.clone(), false, expr.span);
+                let body_mir = self.check_expr(body, Some(&Ty::Bool), mode)?;
+                self.expect_ty(
+                    &body_mir.ty,
+                    &Ty::Bool,
+                    body.span,
+                    "forall body must have type bool",
+                )?;
+                self.pop_scope();
+                Ok(MirExpr {
+                    kind: MirExprKind::Forall {
+                        var: var_lid,
+                        start: Box::new(s_mir),
+                        end: Box::new(e_mir),
+                        body: Box::new(body_mir),
+                    },
+                    ty: Ty::Bool,
+                    span: expr.span,
+                })
+            }
             ExprKind::Unary { op, expr: inner } => match op {
                 UnaryOp::Neg => {
-                    // Handle `-9223372036854775808` (i64::MIN) directly
                     if let ExprKind::IntLit(v) = inner.kind
                         && let Ok(iv) = i64::try_from(-v)
                     {
@@ -1008,14 +1782,13 @@ impl<'a> FnChecker<'a> {
                             Some(expr.span),
                             format!(
                                 "cannot dereference non-reference type {}",
-                                other.display(&self.tc.structs)
+                                other.display(&self.tc.structs, &self.tc.enums)
                             ),
                         )),
                     }
                 }
                 UnaryOp::Ref | UnaryOp::RefMut => {
                     let want_mut = *op == UnaryOp::RefMut;
-                    // Sub-slice borrow: `&a[lo..hi]` or `&mut a[lo..hi]`
                     if let ExprKind::Slice { base, start, end } = &inner.kind {
                         return self.check_subslice(
                             base,
@@ -1036,7 +1809,6 @@ impl<'a> FnChecker<'a> {
                         ));
                     }
 
-                    // Coerce `&[T; N]` / `&mut [T; N]` -> `&[T]` / `&mut [T]` when expected
                     if let Some(Ty::SliceRef {
                         elem: exp_elem,
                         mutable: exp_mut,
@@ -1066,7 +1838,6 @@ impl<'a> FnChecker<'a> {
                                 span: expr.span,
                             });
                         }
-                        // Also allow reborrowing `&mut [T]` as `&[T]`
                         if let Ty::SliceRef {
                             elem: s_elem,
                             mutable: s_mut,
@@ -1146,7 +1917,7 @@ impl<'a> FnChecker<'a> {
                                 format!(
                                     "ordering comparison '{}' requires integer operands, found {}",
                                     op.as_str(),
-                                    l.ty.display(&self.tc.structs)
+                                    l.ty.display(&self.tc.structs, &self.tc.enums)
                                 ),
                             ));
                         }
@@ -1157,7 +1928,7 @@ impl<'a> FnChecker<'a> {
                                 format!(
                                     "equality comparison '{}' requires integer or bool operands, found {}",
                                     op.as_str(),
-                                    l.ty.display(&self.tc.structs)
+                                    l.ty.display(&self.tc.structs, &self.tc.enums)
                                 ),
                             ));
                         }
@@ -1192,7 +1963,7 @@ impl<'a> FnChecker<'a> {
                                 format!(
                                     "arithmetic/bitwise operator '{}' requires integer operands, found {}",
                                     op.as_str(),
-                                    l.ty.display(&self.tc.structs)
+                                    l.ty.display(&self.tc.structs, &self.tc.enums)
                                 ),
                             ));
                         }
@@ -1226,8 +1997,8 @@ impl<'a> FnChecker<'a> {
                         Some(expr.span),
                         format!(
                             "unsupported cast from {} to {}",
-                            me.ty.display(&self.tc.structs),
-                            to.display(&self.tc.structs)
+                            me.ty.display(&self.tc.structs, &self.tc.enums),
+                            to.display(&self.tc.structs, &self.tc.enums)
                         ),
                     ));
                 }
@@ -1268,7 +2039,7 @@ impl<'a> FnChecker<'a> {
                             Some(expr.span),
                             format!(
                                 "cannot access field '{field}' on type {}",
-                                other.display(&self.tc.structs)
+                                other.display(&self.tc.structs, &self.tc.enums)
                             ),
                         ));
                     }
@@ -1317,7 +2088,10 @@ impl<'a> FnChecker<'a> {
                         return Err(Diagnostic::new(
                             DiagStage::TypeCheck,
                             Some(expr.span),
-                            format!("cannot index type {}", other.display(&self.tc.structs)),
+                            format!(
+                                "cannot index type {}",
+                                other.display(&self.tc.structs, &self.tc.enums)
+                            ),
                         ));
                     }
                 };
@@ -1369,6 +2143,7 @@ impl<'a> FnChecker<'a> {
                 })
             }
             ExprKind::ArrayRepeat { elem, count } => {
+                let len = self.tc.resolve_array_len(count, expr.span)?;
                 let exp_elem = match expected {
                     Some(Ty::Array(et, _)) => Some(et.as_ref()),
                     _ => None,
@@ -1378,9 +2153,9 @@ impl<'a> FnChecker<'a> {
                 Ok(MirExpr {
                     kind: MirExprKind::ArrayRepeat {
                         elem: Box::new(me),
-                        count: *count,
+                        count: len,
                     },
-                    ty: Ty::Array(Box::new(ety), *count),
+                    ty: Ty::Array(Box::new(ety), len),
                     span: expr.span,
                 })
             }
@@ -1493,6 +2268,9 @@ impl<'a> FnChecker<'a> {
                     })
                 }
             }
+            ExprKind::Match { scrutinee, arms } => {
+                self.check_match(scrutinee, arms, expected, expr.span, mode)
+            }
             ExprKind::Block(b) => {
                 let (mb, ty, _) = self.check_block(b, expected, mode)?;
                 Ok(MirExpr {
@@ -1504,6 +2282,226 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    fn check_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        expected: Option<&Ty>,
+        span: Span,
+        mode: EvalMode,
+    ) -> Result<MirExpr, Diagnostic> {
+        let scrut_mir = self.check_expr(scrutinee, None, mode)?;
+        let scrut_ty = scrut_mir.ty.clone();
+
+        let mut covered_variants: HashSet<usize> = HashSet::new();
+        let mut covered_true = false;
+        let mut covered_false = false;
+        let mut has_wildcard = false;
+
+        let mut mir_arms = Vec::with_capacity(arms.len());
+        let mut inferred_ty: Option<Ty> = expected.cloned();
+
+        for arm in arms {
+            self.push_scope();
+            let mir_pat = match (&arm.pattern.kind, &scrut_ty) {
+                (PatternKind::Wildcard, _) => {
+                    has_wildcard = true;
+                    MirPattern::Wildcard
+                }
+                (PatternKind::BoolLit(b), Ty::Bool) => {
+                    if *b {
+                        covered_true = true;
+                    } else {
+                        covered_false = true;
+                    }
+                    MirPattern::BoolLit(*b)
+                }
+                (PatternKind::IntLit(v), Ty::I64) => {
+                    let iv = i64::try_from(*v).map_err(|_| {
+                        Diagnostic::new(
+                            DiagStage::TypeCheck,
+                            Some(arm.pattern.span),
+                            "pattern integer out of i64 range",
+                        )
+                    })?;
+                    MirPattern::IntLit(iv)
+                }
+                (PatternKind::IntLit(v), Ty::Usize) => {
+                    let uv = u64::try_from(*v).map_err(|_| {
+                        Diagnostic::new(
+                            DiagStage::TypeCheck,
+                            Some(arm.pattern.span),
+                            "pattern integer out of usize range",
+                        )
+                    })?;
+                    MirPattern::UsizeLit(uv)
+                }
+                (
+                    PatternKind::Variant {
+                        enum_name,
+                        variant,
+                        binding,
+                    },
+                    Ty::Enum(eid),
+                ) => {
+                    let en = self.tc.enums[*eid].clone();
+                    if let Some(en_name) = enum_name
+                        && en_name != &en.name
+                    {
+                        self.pop_scope();
+                        return Err(Diagnostic::new(
+                            DiagStage::TypeCheck,
+                            Some(arm.pattern.span),
+                            format!(
+                                "match pattern enum '{en_name}' does not match scrutinee enum '{}'",
+                                en.name
+                            ),
+                        ));
+                    }
+                    let Some(tag) = en.variants.iter().position(|v| v.name == *variant) else {
+                        self.pop_scope();
+                        return Err(Diagnostic::new(
+                            DiagStage::TypeCheck,
+                            Some(arm.pattern.span),
+                            format!("enum '{}' has no variant '{variant}'", en.name),
+                        ));
+                    };
+                    if !covered_variants.insert(tag) {
+                        self.pop_scope();
+                        return Err(Diagnostic::new(
+                            DiagStage::TypeCheck,
+                            Some(arm.pattern.span),
+                            format!("duplicate match arm for variant '{}::{variant}'", en.name),
+                        ));
+                    }
+                    let mir_binding = match (&en.variants[tag].payload, binding) {
+                        (Some(pty), Some(bname)) => {
+                            let lid =
+                                self.declare_local(bname, pty.clone(), false, arm.pattern.span);
+                            Some(lid)
+                        }
+                        (None, None) => None,
+                        (Some(_), None) => {
+                            self.pop_scope();
+                            return Err(Diagnostic::new(
+                                DiagStage::TypeCheck,
+                                Some(arm.pattern.span),
+                                format!(
+                                    "variant '{}::{variant}' carries a payload; bind it as '{variant}(x)'",
+                                    en.name
+                                ),
+                            ));
+                        }
+                        (None, Some(_)) => {
+                            self.pop_scope();
+                            return Err(Diagnostic::new(
+                                DiagStage::TypeCheck,
+                                Some(arm.pattern.span),
+                                format!("unit variant '{}::{variant}' takes no payload", en.name),
+                            ));
+                        }
+                    };
+                    MirPattern::Variant {
+                        enum_id: *eid,
+                        tag,
+                        binding: mir_binding,
+                    }
+                }
+                _ => {
+                    self.pop_scope();
+                    return Err(Diagnostic::new(
+                        DiagStage::TypeCheck,
+                        Some(arm.pattern.span),
+                        format!(
+                            "pattern does not match scrutinee type {}",
+                            scrut_ty.display(&self.tc.structs, &self.tc.enums)
+                        ),
+                    ));
+                }
+            };
+
+            let body_mir = self.check_expr(&arm.body, inferred_ty.as_ref(), mode)?;
+            let arm_ret = expr_always_returns(&body_mir);
+            self.pop_scope();
+
+            if !arm_ret {
+                if let Some(ref exp) = inferred_ty {
+                    self.expect_ty(&body_mir.ty, exp, arm.body.span, "match arm type mismatch")?;
+                } else {
+                    inferred_ty = Some(body_mir.ty.clone());
+                }
+            }
+
+            mir_arms.push(MirMatchArm {
+                pattern: mir_pat,
+                body: body_mir,
+                span: arm.span,
+            });
+        }
+
+        // Exhaustiveness check
+        match &scrut_ty {
+            Ty::Enum(eid) => {
+                if !has_wildcard {
+                    let missing: Vec<&str> = self.tc.enums[*eid]
+                        .variants
+                        .iter()
+                        .filter(|v| !covered_variants.contains(&v.tag))
+                        .map(|v| v.name.as_str())
+                        .collect();
+                    if !missing.is_empty() {
+                        return Err(Diagnostic::new(
+                            DiagStage::TypeCheck,
+                            Some(span),
+                            format!(
+                                "non-exhaustive match on enum '{}': missing variant(s): {}",
+                                self.tc.enums[*eid].name,
+                                missing.join(", ")
+                            ),
+                        ));
+                    }
+                }
+            }
+            Ty::Bool => {
+                if !has_wildcard && !(covered_true && covered_false) {
+                    return Err(Diagnostic::new(
+                        DiagStage::TypeCheck,
+                        Some(span),
+                        "non-exhaustive match on bool: cover both 'true' and 'false' or add '_'",
+                    ));
+                }
+            }
+            Ty::I64 | Ty::Usize => {
+                if !has_wildcard {
+                    return Err(Diagnostic::new(
+                        DiagStage::TypeCheck,
+                        Some(span),
+                        "non-exhaustive match on integer: a wildcard '_' arm is required",
+                    ));
+                }
+            }
+            other => {
+                return Err(Diagnostic::new(
+                    DiagStage::TypeCheck,
+                    Some(span),
+                    format!(
+                        "cannot match on type {} (supported: enum, bool, i64, usize)",
+                        other.display(&self.tc.structs, &self.tc.enums)
+                    ),
+                ));
+            }
+        }
+
+        Ok(MirExpr {
+            kind: MirExprKind::Match {
+                scrutinee: Box::new(scrut_mir),
+                arms: mir_arms,
+            },
+            ty: inferred_ty.unwrap_or(Ty::Unit),
+            span,
+        })
+    }
+
     fn check_subslice(
         &mut self,
         base: &Expr,
@@ -1513,7 +2511,6 @@ impl<'a> FnChecker<'a> {
         span: Span,
         mode: EvalMode,
     ) -> Result<MirExpr, Diagnostic> {
-        // Resolve base (may be local array place or slice expression)
         let (base_mir, elem_ty, is_base_mut) = match self.check_place(base, mode) {
             Ok((place, pmut)) => match &place.ty {
                 Ty::Array(et, arr_len) => {
@@ -1643,7 +2640,6 @@ impl<'a> FnChecker<'a> {
         };
 
         if l.ty != r.ty {
-            // In specification expressions, seamlessly widen usize/i64 comparisons/arithmetic into math ints (I64)
             if mode.is_spec() && l.ty.is_int() && r.ty.is_int() {
                 if l.ty == Ty::Usize {
                     let sp = l.span;
@@ -1675,8 +2671,8 @@ impl<'a> FnChecker<'a> {
                     Some(lhs.span.merge(rhs.span)),
                     format!(
                         "binary operand type mismatch: {} vs {}",
-                        l.ty.display(&self.tc.structs),
-                        r.ty.display(&self.tc.structs)
+                        l.ty.display(&self.tc.structs, &self.tc.enums),
+                        r.ty.display(&self.tc.structs, &self.tc.enums)
                     ),
                 ));
             }
@@ -1691,6 +2687,49 @@ impl<'a> FnChecker<'a> {
         span: Span,
         mode: EvalMode,
     ) -> Result<MirExpr, Diagnostic> {
+        // Check enum variant constructor: `EnumName::Variant(payload)`
+        if let Some((eid, tag)) = self.resolve_enum_variant_path(callee) {
+            let expected_payload = self.tc.enums[eid].variants[tag].payload.clone();
+            match expected_payload {
+                Some(pty) => {
+                    if args.len() != 1 {
+                        return Err(Diagnostic::new(
+                            DiagStage::TypeCheck,
+                            Some(span),
+                            format!(
+                                "enum variant '{callee}' expects 1 payload argument, found {}",
+                                args.len()
+                            ),
+                        ));
+                    }
+                    let arg_mir = self.check_expr(&args[0], Some(&pty), mode)?;
+                    let coerced = self.coerce_ref_mutability(arg_mir, &pty);
+                    self.expect_ty(
+                        &coerced.ty,
+                        &pty,
+                        args[0].span,
+                        &format!("payload mismatch for '{callee}'"),
+                    )?;
+                    return Ok(MirExpr {
+                        kind: MirExprKind::EnumLit {
+                            enum_id: eid,
+                            tag,
+                            payload: Some(Box::new(coerced)),
+                        },
+                        ty: Ty::Enum(eid),
+                        span,
+                    });
+                }
+                None => {
+                    return Err(Diagnostic::new(
+                        DiagStage::TypeCheck,
+                        Some(span),
+                        format!("unit enum variant '{callee}' takes no arguments"),
+                    ));
+                }
+            }
+        }
+
         // Builtin `len(x)`
         if callee == "len" {
             if args.len() != 1 {
@@ -1709,7 +2748,7 @@ impl<'a> FnChecker<'a> {
                     Some(args[0].span),
                     format!(
                         "len() expects array, slice, or str, found {}",
-                        arg.ty.display(&self.tc.structs)
+                        arg.ty.display(&self.tc.structs, &self.tc.enums)
                     ),
                 ));
             }
@@ -1720,8 +2759,8 @@ impl<'a> FnChecker<'a> {
             });
         }
 
-        // Builtin print functions
-        let builtin = match callee {
+        // Builtin print & test assertion intrinsics
+        let builtin_1 = match callee {
             "print_i64" => Some((Builtin::PrintI64, Ty::I64)),
             "println_i64" => Some((Builtin::PrintlnI64, Ty::I64)),
             "print_usize" => Some((Builtin::PrintUsize, Ty::Usize)),
@@ -1730,14 +2769,15 @@ impl<'a> FnChecker<'a> {
             "println_bool" => Some((Builtin::PrintlnBool, Ty::Bool)),
             "print_str" => Some((Builtin::PrintStr, Ty::Str)),
             "println_str" => Some((Builtin::PrintlnStr, Ty::Str)),
+            "runtime_assert" => Some((Builtin::RuntimeAssert, Ty::Bool)),
             _ => None,
         };
-        if let Some((b, exp_ty)) = builtin {
+        if let Some((b, exp_ty)) = builtin_1 {
             if mode.is_spec() {
                 return Err(Diagnostic::new(
                     DiagStage::TypeCheck,
                     Some(span),
-                    format!("cannot call I/O builtin '{callee}' inside a contract"),
+                    format!("cannot call runtime builtin '{callee}' inside a contract"),
                 ));
             }
             if args.len() != 1 {
@@ -1758,6 +2798,51 @@ impl<'a> FnChecker<'a> {
                 kind: MirExprKind::BuiltinCall {
                     builtin: b,
                     args: vec![arg],
+                },
+                ty: Ty::Unit,
+                span,
+            });
+        }
+
+        let builtin_2 = match callee {
+            "assert_eq_i64" => Some((Builtin::AssertEqI64, Ty::I64)),
+            "assert_eq_usize" => Some((Builtin::AssertEqUsize, Ty::Usize)),
+            "assert_eq_bool" => Some((Builtin::AssertEqBool, Ty::Bool)),
+            _ => None,
+        };
+        if let Some((b, exp_ty)) = builtin_2 {
+            if mode.is_spec() {
+                return Err(Diagnostic::new(
+                    DiagStage::TypeCheck,
+                    Some(span),
+                    format!("cannot call runtime builtin '{callee}' inside a contract"),
+                ));
+            }
+            if args.len() != 2 {
+                return Err(Diagnostic::new(
+                    DiagStage::TypeCheck,
+                    Some(span),
+                    format!("'{callee}' expects 2 arguments, found {}", args.len()),
+                ));
+            }
+            let a = self.check_expr(&args[0], Some(&exp_ty), mode)?;
+            let b_arg = self.check_expr(&args[1], Some(&exp_ty), mode)?;
+            self.expect_ty(
+                &a.ty,
+                &exp_ty,
+                args[0].span,
+                &format!("first arg to '{callee}'"),
+            )?;
+            self.expect_ty(
+                &b_arg.ty,
+                &exp_ty,
+                args[1].span,
+                &format!("second arg to '{callee}'"),
+            )?;
+            return Ok(MirExpr {
+                kind: MirExprKind::BuiltinCall {
+                    builtin: b,
+                    args: vec![a, b_arg],
                 },
                 ty: Ty::Unit,
                 span,
@@ -1802,7 +2887,6 @@ impl<'a> FnChecker<'a> {
         let mut mir_args = Vec::with_capacity(args.len());
         for (arg, (_, _, pty, _)) in args.iter().zip(&sig.params) {
             let me = self.check_expr(arg, Some(pty), mode)?;
-            // Allow passing `&mut T` / `&mut [T]` where `&T` / `&[T]` is expected
             let coerced = self.coerce_ref_mutability(me, pty);
             self.expect_ty(
                 &coerced.ty,
@@ -1834,15 +2918,17 @@ impl<'a> FnChecker<'a> {
         mode: EvalMode,
     ) -> Result<MirExpr, Diagnostic> {
         let recv_mir = self.check_expr(receiver, None, mode)?;
-        let struct_id = match &recv_mir.ty {
-            Ty::Struct(sid) => *sid,
+        let type_name = match &recv_mir.ty {
+            Ty::Struct(sid) => self.tc.structs[*sid].name.clone(),
+            Ty::Enum(eid) => self.tc.enums[*eid].name.clone(),
             Ty::Ref { inner, .. } => match inner.as_ref() {
-                Ty::Struct(sid) => *sid,
+                Ty::Struct(sid) => self.tc.structs[*sid].name.clone(),
+                Ty::Enum(eid) => self.tc.enums[*eid].name.clone(),
                 _ => {
                     return Err(Diagnostic::new(
                         DiagStage::TypeCheck,
                         Some(receiver.span),
-                        "method call on reference to non-struct",
+                        "method call on reference to non-struct/non-enum",
                     ));
                 }
             },
@@ -1852,19 +2938,18 @@ impl<'a> FnChecker<'a> {
                     Some(receiver.span),
                     format!(
                         "type {} has no method '{method}'",
-                        other.display(&self.tc.structs)
+                        other.display(&self.tc.structs, &self.tc.enums)
                     ),
                 ));
             }
         };
 
-        let sname = self.tc.structs[struct_id].name.clone();
-        let qname = format!("{sname}::{method}");
+        let qname = format!("{type_name}::{method}");
         let fid = *self.tc.fn_ids.get(&qname).ok_or_else(|| {
             Diagnostic::new(
                 DiagStage::TypeCheck,
                 Some(span),
-                format!("struct '{sname}' has no method '{method}'"),
+                format!("type '{type_name}' has no method '{method}'"),
             )
         })?;
         let sig = self.tc.fn_sigs[fid].clone();
@@ -1887,14 +2972,13 @@ impl<'a> FnChecker<'a> {
             ));
         }
 
-        // Adapt receiver to expected `self` parameter (`self`, `&self`, `&mut self`)
         let self_ty = &sig.params[0].2;
         let first_arg = match (self_ty, &recv_mir.ty) {
             (
                 Ty::Ref {
                     mutable: want_mut, ..
                 },
-                Ty::Struct(_),
+                Ty::Struct(_) | Ty::Enum(_),
             ) => {
                 let (place, is_mut) = self.check_place(receiver, mode)?;
                 if *want_mut && !is_mut {
@@ -1925,7 +3009,7 @@ impl<'a> FnChecker<'a> {
                 ty: self_ty.clone(),
                 span: recv_mir.span,
             },
-            (Ty::Struct(_), Ty::Ref { .. }) => MirExpr {
+            (Ty::Struct(_) | Ty::Enum(_), Ty::Ref { .. }) => MirExpr {
                 kind: MirExprKind::Deref(Box::new(recv_mir)),
                 ty: self_ty.clone(),
                 span: receiver.span,
@@ -1991,7 +3075,6 @@ impl<'a> FnChecker<'a> {
         }
     }
 
-    /// Prevents aliasing a mutable borrow with another borrow of the same local in a single call.
     fn check_call_borrow_aliasing(
         &self,
         args: &[MirExpr],
@@ -2072,6 +3155,9 @@ fn expr_always_returns(expr: &MirExpr) -> bool {
             else_expr: Some(eb),
             ..
         } => block_always_returns(then_block) && expr_always_returns(eb),
+        MirExprKind::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|a| expr_always_returns(&a.body))
+        }
         _ => false,
     }
 }

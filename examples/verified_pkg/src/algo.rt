@@ -1,0 +1,124 @@
+// Verified scoring and slice-processing algorithms for `verified_pkg`.
+// Demonstrates:
+// - Cross-module `pub const`, `pub enum` with `impl` methods, and `use std::*`
+// - Automatic verification of `for i in 0..len(scores)` loops (zero manual invariants)
+// - Universally quantified postconditions (`forall`) composed across stdlib calls
+// - Built-in `#[test]` unit tests
+
+use std::option::OptionI64;
+use std::math::clamp_i64;
+use std::slice::*;
+
+pub const WINDOW: usize = 6;
+
+pub enum Grade {
+    Fail,
+    Pass(i64),
+    Honors(i64),
+}
+
+impl Grade {
+    #[total]
+    pub fn points(&self) -> i64 {
+        match *self {
+            Grade::Fail => 0,
+            Grade::Pass(score) => score,
+            Grade::Honors(score) => score + 10,
+        }
+    }
+}
+
+#[total]
+pub fn classify_score(score: i64) -> Grade {
+    let clamped = clamp_i64(score, 0, 100);
+    if clamped < 60 {
+        Grade::Fail
+    } else if clamped < 90 {
+        Grade::Pass(clamped)
+    } else {
+        Grade::Honors(clamped)
+    }
+}
+
+#[total]
+pub fn normalize_and_sum(scores: &mut [i64]) -> i64 {
+    let mut total: i64 = 0;
+    for i in 0..len(scores) {
+        let clamped = clamp_i64(scores[i], 0, 100);
+        scores[i] = clamped;
+        total += clamped;
+    }
+    total
+}
+
+#[total]
+pub fn init_buffer(buf: &mut [i64], val: i64)
+    ensures { forall(k in 0..len(buf) => buf[k] == val) }
+{
+    fill_i64(buf, val);
+}
+
+#[total]
+pub fn safe_average(scores: &[i64]) -> OptionI64 {
+    let n = len(scores);
+    if n == 0 {
+        OptionI64::None
+    } else {
+        let total = sum_i64(scores);
+        OptionI64::Some(total / (n as i64))
+    }
+}
+
+#[test]
+fn test_classify_and_normalize() {
+    let g_fail = classify_score(-15);
+    let g_pass = classify_score(78);
+    let g_honors = classify_score(120);
+
+    assert_eq_i64(g_fail.points(), 0);
+    assert_eq_i64(g_pass.points(), 78);
+    assert_eq_i64(g_honors.points(), 110);
+
+    let mut scores: [i64; WINDOW] = [-10, 45, 78, 92, 130, 60];
+    let total = normalize_and_sum(&mut scores);
+    assert_eq_i64(total, 375);
+    assert_eq_i64(scores[0], 0);
+    assert_eq_i64(scores[4], 100);
+    runtime_assert(scores[0] >= 0 && scores[4] <= 100);
+
+    let avg = safe_average(&scores);
+    assert_eq_bool(avg.is_some(), true);
+    assert_eq_i64(avg.unwrap_or(-1), 62);
+
+    let empty = &scores[0..0];
+    let none_avg = safe_average(empty);
+    assert_eq_bool(none_avg.is_some(), false);
+    assert_eq_i64(none_avg.unwrap_or(-1), -1);
+}
+
+#[test]
+fn test_buffer_and_slice_algorithms() {
+    let mut buf: [i64; WINDOW] = [0; WINDOW];
+    init_buffer(&mut buf, 42);
+    assert { buf[0] == 42 && buf[5] == 42 };
+    assert_eq_i64(buf[0], 42);
+    assert_eq_i64(buf[5], 42);
+    assert_eq_bool(is_sorted_i64(&buf), true);
+
+    let mut sorted: [i64; 5] = [10, 20, 30, 40, 50];
+    assert_eq_bool(is_sorted_i64(&sorted), true);
+
+    let found = binary_search(&sorted, 40);
+    assert_eq_bool(found.is_some(), true);
+    assert_eq_usize(found.unwrap_or(99), 3);
+
+    let missing = binary_search(&sorted, 35);
+    assert_eq_bool(missing.is_some(), false);
+    assert_eq_usize(missing.unwrap_or(99), 99);
+
+    reverse_i64(&mut sorted);
+    assert_eq_bool(is_sorted_i64(&sorted), false);
+    assert_eq_i64(sorted[0], 50);
+    assert_eq_i64(sorted[4], 10);
+    runtime_assert(sorted[0] > sorted[4]);
+}

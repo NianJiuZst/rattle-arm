@@ -6,6 +6,7 @@ use crate::span::Span;
 pub type FnId = usize;
 pub type LocalId = usize;
 pub type StructId = usize;
+pub type EnumId = usize;
 pub type CheckId = usize;
 pub type BlockId = usize;
 
@@ -20,6 +21,7 @@ pub enum Ty {
     SliceRef { elem: Box<Ty>, mutable: bool },
     Ref { inner: Box<Ty>, mutable: bool },
     Struct(StructId),
+    Enum(EnumId),
 }
 
 impl Ty {
@@ -31,39 +33,41 @@ impl Ty {
         matches!(self, Ty::I64)
     }
 
-    pub fn slots(&self, structs: &[MirStruct]) -> usize {
+    pub fn slots(&self, structs: &[MirStruct], enums: &[MirEnum]) -> usize {
         match self {
             Ty::Unit => 0,
             Ty::I64 | Ty::Usize | Ty::Bool | Ty::Ref { .. } => 1,
             Ty::Str | Ty::SliceRef { .. } => 2,
-            Ty::Array(elem, len) => elem.slots(structs) * (*len),
+            Ty::Array(elem, len) => elem.slots(structs, enums) * (*len),
             Ty::Struct(id) => structs[*id].total_slots,
+            Ty::Enum(id) => enums[*id].total_slots,
         }
     }
 
-    pub fn display(&self, structs: &[MirStruct]) -> String {
+    pub fn display(&self, structs: &[MirStruct], enums: &[MirEnum]) -> String {
         match self {
             Ty::I64 => "i64".to_string(),
             Ty::Usize => "usize".to_string(),
             Ty::Bool => "bool".to_string(),
             Ty::Unit => "()".to_string(),
             Ty::Str => "str".to_string(),
-            Ty::Array(e, n) => format!("[{}; {}]", e.display(structs), n),
+            Ty::Array(e, n) => format!("[{}; {}]", e.display(structs, enums), n),
             Ty::SliceRef { elem, mutable } => {
                 if *mutable {
-                    format!("&mut [{}]", elem.display(structs))
+                    format!("&mut [{}]", elem.display(structs, enums))
                 } else {
-                    format!("&[{}]", elem.display(structs))
+                    format!("&[{}]", elem.display(structs, enums))
                 }
             }
             Ty::Ref { inner, mutable } => {
                 if *mutable {
-                    format!("&mut {}", inner.display(structs))
+                    format!("&mut {}", inner.display(structs, enums))
                 } else {
-                    format!("&{}", inner.display(structs))
+                    format!("&{}", inner.display(structs, enums))
                 }
             }
             Ty::Struct(id) => structs[*id].name.clone(),
+            Ty::Enum(id) => enums[*id].name.clone(),
         }
     }
 }
@@ -84,10 +88,27 @@ pub struct MirField {
 }
 
 #[derive(Debug, Clone)]
+pub struct MirEnum {
+    pub name: String,
+    pub variants: Vec<MirVariant>,
+    pub total_slots: usize,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct MirVariant {
+    pub name: String,
+    pub tag: usize,
+    pub payload: Option<Ty>,
+}
+
+#[derive(Debug, Clone)]
 pub struct MirProgram {
     pub structs: Vec<MirStruct>,
+    pub enums: Vec<MirEnum>,
     pub functions: Vec<MirFn>,
     pub main_fn: Option<FnId>,
+    pub test_fns: Vec<FnId>,
     pub next_check_id: CheckId,
 }
 
@@ -97,6 +118,7 @@ pub struct MirFn {
     pub name: String,
     pub symbol: String,
     pub is_total: bool,
+    pub is_test: bool,
     pub params: Vec<LocalId>,
     pub ret_ty: Ty,
     pub locals: Vec<LocalDecl>,
@@ -146,11 +168,18 @@ pub enum MirStmt {
         value: Option<MirExpr>,
         span: Span,
     },
+    Break {
+        span: Span,
+    },
+    Continue {
+        span: Span,
+    },
     While {
         cond: MirExpr,
         invariants: Vec<MirContract>,
         decreases: Vec<MirContract>,
         body: MirBlock,
+        step: Option<MirBlock>,
         span: Span,
     },
     Assert {
@@ -188,6 +217,26 @@ pub enum MirPlaceKind {
     },
 }
 
+#[derive(Debug, Clone)]
+pub struct MirMatchArm {
+    pub pattern: MirPattern,
+    pub body: MirExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum MirPattern {
+    Wildcard,
+    IntLit(i64),
+    UsizeLit(u64),
+    BoolLit(bool),
+    Variant {
+        enum_id: EnumId,
+        tag: usize,
+        binding: Option<LocalId>,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MirUnaryOp {
     Neg,
@@ -204,6 +253,10 @@ pub enum Builtin {
     PrintlnBool,
     PrintStr,
     PrintlnStr,
+    RuntimeAssert,
+    AssertEqI64,
+    AssertEqUsize,
+    AssertEqBool,
 }
 
 #[derive(Debug, Clone)]
@@ -275,6 +328,11 @@ pub enum MirExprKind {
         struct_id: StructId,
         fields: Vec<MirExpr>,
     },
+    EnumLit {
+        enum_id: EnumId,
+        tag: usize,
+        payload: Option<Box<MirExpr>>,
+    },
     Call {
         callee: FnId,
         args: Vec<MirExpr>,
@@ -288,13 +346,23 @@ pub enum MirExprKind {
         then_block: MirBlock,
         else_expr: Option<Box<MirExpr>>,
     },
+    Match {
+        scrutinee: Box<MirExpr>,
+        arms: Vec<MirMatchArm>,
+    },
     Block(MirBlock),
     ResultVal,
     Old(Box<MirExpr>),
+    Forall {
+        var: LocalId,
+        start: Box<MirExpr>,
+        end: Box<MirExpr>,
+        body: Box<MirExpr>,
+    },
 }
 
 // ============================================================================
-// Linear CFG MIR (consumed identically by ARM64 and x86-64 backends)
+// Linear CFG MIR (consumed identically by Optimizer, ARM64, and x86-64)
 // ============================================================================
 
 #[derive(Debug, Clone)]
@@ -322,7 +390,7 @@ pub struct CfgParam {
 }
 
 /// Slot address within the current function's stack frame (in 8-byte words).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SlotRef {
     pub offset: usize,
 }
@@ -426,6 +494,10 @@ pub enum CfgInst {
         divisor: SlotRef,
         line: usize,
     },
+    AssertTrap {
+        cond: SlotRef,
+        line: usize,
+    },
     Call {
         dst: Option<SlotRef>,
         callee_sym: String,
@@ -467,6 +539,13 @@ impl CfgProgram {
             out.push('\n');
         }
         out
+    }
+
+    pub fn inst_count(&self) -> usize {
+        self.functions
+            .iter()
+            .map(|f| f.blocks.iter().map(|b| b.insts.len()).sum::<usize>())
+            .sum()
     }
 }
 
@@ -571,6 +650,9 @@ fn fmt_inst(inst: &CfgInst) -> String {
         CfgInst::DivZeroCheck { divisor, line } => {
             format!("div_zero_check(s{} != 0, line={})", divisor.offset, line)
         }
+        CfgInst::AssertTrap { cond, line } => {
+            format!("runtime_assert(s{}, line={})", cond.offset, line)
+        }
         CfgInst::Call {
             dst,
             callee_sym,
@@ -624,13 +706,21 @@ impl fmt::Display for CfgProgram {
 // ============================================================================
 
 pub fn lower_to_cfg(program: &MirProgram, source: &str) -> CfgProgram {
+    lower_to_cfg_mode(program, source, false)
+}
+
+pub fn lower_to_cfg_test_runner(program: &MirProgram, source: &str) -> CfgProgram {
+    lower_to_cfg_mode(program, source, true)
+}
+
+fn lower_to_cfg_mode(program: &MirProgram, source: &str, test_mode: bool) -> CfgProgram {
     let mut strings = Vec::new();
     let mut cfg_fns = Vec::new();
     let mut main_symbol = None;
     let mut main_returns_i64 = false;
 
     for func in &program.functions {
-        if program.main_fn == Some(func.id) {
+        if !test_mode && program.main_fn == Some(func.id) {
             main_symbol = Some(func.symbol.clone());
             main_returns_i64 = func.ret_ty == Ty::I64;
         }
@@ -638,11 +728,103 @@ pub fn lower_to_cfg(program: &MirProgram, source: &str) -> CfgProgram {
         cfg_fns.push(lowerer.lower());
     }
 
+    if test_mode {
+        let harness = build_test_harness(program, &mut strings);
+        main_symbol = Some(harness.symbol.clone());
+        main_returns_i64 = false;
+        cfg_fns.push(harness);
+    }
+
     CfgProgram {
         strings,
         functions: cfg_fns,
         main_symbol,
         main_returns_i64,
+    }
+}
+
+fn build_test_harness(program: &MirProgram, strings: &mut Vec<String>) -> CfgFn {
+    let mut insts = Vec::new();
+    let mut intern = |s: &str| -> usize {
+        if let Some(pos) = strings.iter().position(|e| e == s) {
+            return pos;
+        }
+        let id = strings.len();
+        strings.push(s.to_string());
+        id
+    };
+
+    let header = format!("running {} test(s)\n", program.test_fns.len());
+    let hdr_id = intern(&header);
+    insts.push(CfgInst::ConstStr {
+        dst: SlotRef { offset: 0 },
+        str_id: hdr_id,
+        len: header.len(),
+    });
+    insts.push(CfgInst::Builtin {
+        builtin: Builtin::PrintStr,
+        args: vec![SlotRef { offset: 0 }],
+    });
+
+    let ok_str = "ok\n";
+    let ok_id = intern(ok_str);
+
+    for &fid in &program.test_fns {
+        let f = &program.functions[fid];
+        let prefix = format!("test {} ... ", f.name);
+        let pre_id = intern(&prefix);
+        insts.push(CfgInst::ConstStr {
+            dst: SlotRef { offset: 0 },
+            str_id: pre_id,
+            len: prefix.len(),
+        });
+        insts.push(CfgInst::Builtin {
+            builtin: Builtin::PrintStr,
+            args: vec![SlotRef { offset: 0 }],
+        });
+        insts.push(CfgInst::Call {
+            dst: None,
+            callee_sym: f.symbol.clone(),
+            args: Vec::new(),
+            ret_slots: 0,
+        });
+        insts.push(CfgInst::ConstStr {
+            dst: SlotRef { offset: 0 },
+            str_id: ok_id,
+            len: ok_str.len(),
+        });
+        insts.push(CfgInst::Builtin {
+            builtin: Builtin::PrintStr,
+            args: vec![SlotRef { offset: 0 }],
+        });
+    }
+
+    let summary = format!(
+        "\ntest result: ok. {} passed; 0 failed\n",
+        program.test_fns.len()
+    );
+    let sum_id = intern(&summary);
+    insts.push(CfgInst::ConstStr {
+        dst: SlotRef { offset: 0 },
+        str_id: sum_id,
+        len: summary.len(),
+    });
+    insts.push(CfgInst::Builtin {
+        builtin: Builtin::PrintStr,
+        args: vec![SlotRef { offset: 0 }],
+    });
+
+    CfgFn {
+        name: "__test_harness".to_string(),
+        symbol: "rt_test_harness".to_string(),
+        params: Vec::new(),
+        ret_slots: 0,
+        total_slots: 2,
+        blocks: vec![BasicBlock {
+            id: 0,
+            insts,
+            term: Terminator::Return(None),
+        }],
     }
 }
 
@@ -655,6 +837,8 @@ struct FnLowerer<'a> {
     next_slot: usize,
     blocks: Vec<BasicBlock>,
     cur_bb: BlockId,
+    /// `(continue_bb, break_bb)` stack for nested loops.
+    loop_stack: Vec<(BlockId, BlockId)>,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -667,7 +851,7 @@ impl<'a> FnLowerer<'a> {
         let mut local_slots = Vec::with_capacity(func.locals.len());
         let mut next_slot = 0usize;
         for decl in &func.locals {
-            let slots = decl.ty.slots(&program.structs);
+            let slots = decl.ty.slots(&program.structs, &program.enums);
             local_slots.push(SlotRef { offset: next_slot });
             next_slot += slots;
         }
@@ -685,7 +869,12 @@ impl<'a> FnLowerer<'a> {
             next_slot,
             blocks: vec![entry],
             cur_bb: 0,
+            loop_stack: Vec::new(),
         }
+    }
+
+    fn slots_of(&self, ty: &Ty) -> usize {
+        ty.slots(&self.program.structs, &self.program.enums)
     }
 
     fn alloc_temp(&mut self, slots: usize) -> SlotRef {
@@ -731,7 +920,7 @@ impl<'a> FnLowerer<'a> {
             .params
             .iter()
             .map(|&lid| {
-                let slots = self.func.locals[lid].ty.slots(&self.program.structs);
+                let slots = self.slots_of(&self.func.locals[lid].ty);
                 CfgParam {
                     slot_offset: self.local_slots[lid].offset,
                     slots,
@@ -739,7 +928,7 @@ impl<'a> FnLowerer<'a> {
             })
             .collect();
 
-        let ret_slots = self.func.ret_ty.slots(&self.program.structs);
+        let ret_slots = self.slots_of(&self.func.ret_ty);
         let (tail_slot, terminated) = self.lower_block(&self.func.body);
         if !terminated {
             if ret_slots > 0 {
@@ -763,7 +952,6 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    /// Returns `(optional result slot, whether current block already ended with Return)`.
     fn lower_block(&mut self, block: &MirBlock) -> (Option<SlotRef>, bool) {
         for stmt in &block.stmts {
             if self.lower_stmt(stmt) {
@@ -771,13 +959,11 @@ impl<'a> FnLowerer<'a> {
             }
         }
         if let Some(tail) = &block.tail {
-            let (slot, term) = self.lower_expr(tail);
-            return (slot, term);
+            return self.lower_expr(tail);
         }
         (None, false)
     }
 
-    /// Returns `true` if statement unconditionally terminated control flow (e.g., `return`).
     fn lower_stmt(&mut self, stmt: &MirStmt) -> bool {
         match stmt {
             MirStmt::Let { local, init, .. } => {
@@ -785,7 +971,7 @@ impl<'a> FnLowerer<'a> {
                 if term {
                     return true;
                 }
-                let slots = self.func.locals[*local].ty.slots(&self.program.structs);
+                let slots = self.slots_of(&self.func.locals[*local].ty);
                 if slots > 0 {
                     let src = val_slot.expect("non-unit let initializer");
                     let dst = self.local_slots[*local];
@@ -798,7 +984,7 @@ impl<'a> FnLowerer<'a> {
                 if term {
                     return true;
                 }
-                let slots = place.ty.slots(&self.program.structs);
+                let slots = self.slots_of(&place.ty);
                 let addr = self.lower_place_addr(place);
                 if slots > 0 {
                     let src = val_slot.expect("non-unit assign value");
@@ -812,7 +998,7 @@ impl<'a> FnLowerer<'a> {
                 false
             }
             MirStmt::Return { value, .. } => {
-                let ret_slots = self.func.ret_ty.slots(&self.program.structs);
+                let ret_slots = self.slots_of(&self.func.ret_ty);
                 if let Some(expr) = value {
                     let (val_slot, term) = self.lower_expr(expr);
                     if term {
@@ -831,9 +1017,26 @@ impl<'a> FnLowerer<'a> {
                 }
                 true
             }
-            MirStmt::While { cond, body, .. } => {
+            MirStmt::Break { .. } => {
+                let (_, break_bb) = *self.loop_stack.last().expect("break inside loop");
+                self.set_term(Terminator::Goto(break_bb));
+                true
+            }
+            MirStmt::Continue { .. } => {
+                let (continue_bb, _) = *self.loop_stack.last().expect("continue inside loop");
+                self.set_term(Terminator::Goto(continue_bb));
+                true
+            }
+            MirStmt::While {
+                cond, body, step, ..
+            } => {
                 let head_bb = self.new_block();
                 let body_bb = self.new_block();
+                let step_bb = if step.is_some() {
+                    self.new_block()
+                } else {
+                    head_bb
+                };
                 let exit_bb = self.new_block();
 
                 self.set_term(Terminator::Goto(head_bb));
@@ -847,19 +1050,26 @@ impl<'a> FnLowerer<'a> {
                     });
                 }
 
+                self.loop_stack.push((step_bb, exit_bb));
                 self.cur_bb = body_bb;
                 let (_, body_term) = self.lower_block(body);
                 if !body_term {
-                    self.set_term(Terminator::Goto(head_bb));
+                    self.set_term(Terminator::Goto(step_bb));
+                }
+                self.loop_stack.pop();
+
+                if let Some(step_block) = step {
+                    self.cur_bb = step_bb;
+                    let (_, step_term) = self.lower_block(step_block);
+                    if !step_term {
+                        self.set_term(Terminator::Goto(head_bb));
+                    }
                 }
 
                 self.cur_bb = exit_bb;
                 false
             }
-            MirStmt::Assert { .. } | MirStmt::Assume { .. } => {
-                // Static verification directives have zero runtime overhead.
-                false
-            }
+            MirStmt::Assert { .. } | MirStmt::Assume { .. } => false,
             MirStmt::Expr(expr) => {
                 let (_, term) = self.lower_expr(expr);
                 term
@@ -920,7 +1130,7 @@ impl<'a> FnLowerer<'a> {
             } => {
                 let (idx_slot, _) = self.lower_expr(index);
                 let idx_slot = idx_slot.expect("index value");
-                let elem_slots = place.ty.slots(&self.program.structs);
+                let elem_slots = self.slots_of(&place.ty);
                 let (base_ptr, len_slot) = self.lower_container_ptr_len_from_place(base);
                 if !*bounds_proved {
                     self.emit(CfgInst::BoundsCheck {
@@ -1085,11 +1295,10 @@ impl<'a> FnLowerer<'a> {
             }
             MirExprKind::Unit => (None, false),
             MirExprKind::Local(lid) => {
-                let slots = expr.ty.slots(&self.program.structs);
+                let slots = self.slots_of(&expr.ty);
                 if slots == 0 {
                     return (None, false);
                 }
-                // Copy to a fresh temp to preserve value semantics across mutations
                 let dst = self.alloc_temp(slots);
                 self.emit(CfgInst::Copy {
                     dst,
@@ -1105,7 +1314,6 @@ impl<'a> FnLowerer<'a> {
                 div_proved,
                 ..
             } => {
-                // Short-circuit `&&` and `||`
                 if *op == BinOp::And || *op == BinOp::Or {
                     let res = self.alloc_temp(1);
                     let (lhs_s, term) = self.lower_expr(lhs);
@@ -1192,16 +1400,13 @@ impl<'a> FnLowerer<'a> {
                 });
                 (Some(dst), false)
             }
-            MirExprKind::Cast { expr: inner, .. } => {
-                // i64 <-> usize <-> bool are all 64-bit word representations
-                self.lower_expr(inner)
-            }
+            MirExprKind::Cast { expr: inner, .. } => self.lower_expr(inner),
             MirExprKind::Deref(inner) => {
                 let (ptr, term) = self.lower_expr(inner);
                 if term {
                     return (None, true);
                 }
-                let slots = expr.ty.slots(&self.program.structs);
+                let slots = self.slots_of(&expr.ty);
                 if slots == 0 {
                     return (None, false);
                 }
@@ -1273,7 +1478,7 @@ impl<'a> FnLowerer<'a> {
                     });
                 }
                 let elem_slots = match &expr.ty {
-                    Ty::SliceRef { elem, .. } => elem.slots(&self.program.structs),
+                    Ty::SliceRef { elem, .. } => self.slots_of(elem),
                     _ => unreachable!(),
                 };
                 let new_ptr = self.alloc_temp(1);
@@ -1305,7 +1510,7 @@ impl<'a> FnLowerer<'a> {
                 field_slot_offset,
                 ..
             } => {
-                let slots = expr.ty.slots(&self.program.structs);
+                let slots = self.slots_of(&expr.ty);
                 if slots == 0 {
                     let (_, term) = self.lower_expr(base);
                     return (None, term);
@@ -1359,7 +1564,7 @@ impl<'a> FnLowerer<'a> {
                         line: self.line_of(expr.span),
                     });
                 }
-                let elem_slots = expr.ty.slots(&self.program.structs);
+                let elem_slots = self.slots_of(&expr.ty);
                 let addr = self.alloc_temp(1);
                 self.emit(CfgInst::IndexAddr {
                     dst: addr,
@@ -1416,7 +1621,7 @@ impl<'a> FnLowerer<'a> {
                 _ => unreachable!("len on non-container"),
             },
             MirExprKind::ArrayLit(elems) => {
-                let total = expr.ty.slots(&self.program.structs);
+                let total = self.slots_of(&expr.ty);
                 let dst = self.alloc_temp(total);
                 let mut cur = dst.offset;
                 for elem in elems {
@@ -1424,7 +1629,7 @@ impl<'a> FnLowerer<'a> {
                     if term {
                         return (None, true);
                     }
-                    let eslots = elem.ty.slots(&self.program.structs);
+                    let eslots = self.slots_of(&elem.ty);
                     if eslots > 0 {
                         self.emit(CfgInst::Copy {
                             dst: SlotRef { offset: cur },
@@ -1437,13 +1642,13 @@ impl<'a> FnLowerer<'a> {
                 (Some(dst), false)
             }
             MirExprKind::ArrayRepeat { elem, count } => {
-                let total = expr.ty.slots(&self.program.structs);
+                let total = self.slots_of(&expr.ty);
                 let dst = self.alloc_temp(total);
                 let (es, term) = self.lower_expr(elem);
                 if term {
                     return (None, true);
                 }
-                let eslots = elem.ty.slots(&self.program.structs);
+                let eslots = self.slots_of(&elem.ty);
                 if eslots > 0 {
                     let src = es.expect("repeat elem");
                     for i in 0..*count {
@@ -1466,7 +1671,7 @@ impl<'a> FnLowerer<'a> {
                     if term {
                         return (None, true);
                     }
-                    let fslots = st.fields[i].ty.slots(&self.program.structs);
+                    let fslots = self.slots_of(&st.fields[i].ty);
                     if fslots > 0 {
                         self.emit(CfgInst::Copy {
                             dst: SlotRef {
@@ -1479,6 +1684,45 @@ impl<'a> FnLowerer<'a> {
                 }
                 (if st.total_slots > 0 { Some(dst) } else { None }, false)
             }
+            MirExprKind::EnumLit {
+                enum_id,
+                tag,
+                payload,
+            } => {
+                let en = &self.program.enums[*enum_id];
+                let dst = self.alloc_temp(en.total_slots);
+                self.emit(CfgInst::ConstU64 {
+                    dst,
+                    val: *tag as u64,
+                });
+                if let Some(p) = payload {
+                    let (ps, term) = self.lower_expr(p);
+                    if term {
+                        return (None, true);
+                    }
+                    let pslots = self.slots_of(&p.ty);
+                    if pslots > 0 {
+                        self.emit(CfgInst::Copy {
+                            dst: SlotRef {
+                                offset: dst.offset + 1,
+                            },
+                            src: ps.expect("enum payload"),
+                            slots: pslots,
+                        });
+                    }
+                } else {
+                    // Zero-initialize unused payload slots for deterministic binary representation
+                    for w in 1..en.total_slots {
+                        self.emit(CfgInst::ConstU64 {
+                            dst: SlotRef {
+                                offset: dst.offset + w,
+                            },
+                            val: 0,
+                        });
+                    }
+                }
+                (Some(dst), false)
+            }
             MirExprKind::Call { callee, args } => {
                 let mut arg_slots = Vec::with_capacity(args.len());
                 for arg in args {
@@ -1486,13 +1730,13 @@ impl<'a> FnLowerer<'a> {
                     if term {
                         return (None, true);
                     }
-                    let n = arg.ty.slots(&self.program.structs);
+                    let n = self.slots_of(&arg.ty);
                     if n > 0 {
                         arg_slots.push((aslot.expect("arg"), n));
                     }
                 }
                 let callee_fn = &self.program.functions[*callee];
-                let ret_slots = callee_fn.ret_ty.slots(&self.program.structs);
+                let ret_slots = self.slots_of(&callee_fn.ret_ty);
                 let dst = if ret_slots > 0 {
                     Some(self.alloc_temp(ret_slots))
                 } else {
@@ -1515,10 +1759,34 @@ impl<'a> FnLowerer<'a> {
                     }
                     arg_slots.push(aslot.expect("builtin arg"));
                 }
-                self.emit(CfgInst::Builtin {
-                    builtin: *builtin,
-                    args: arg_slots,
-                });
+                match builtin {
+                    Builtin::RuntimeAssert => {
+                        self.emit(CfgInst::AssertTrap {
+                            cond: arg_slots[0],
+                            line: self.line_of(expr.span),
+                        });
+                    }
+                    Builtin::AssertEqI64 | Builtin::AssertEqUsize | Builtin::AssertEqBool => {
+                        let eq = self.alloc_temp(1);
+                        self.emit(CfgInst::Binary {
+                            dst: eq,
+                            op: BinOp::Eq,
+                            lhs: arg_slots[0],
+                            rhs: arg_slots[1],
+                            signed: *builtin == Builtin::AssertEqI64,
+                        });
+                        self.emit(CfgInst::AssertTrap {
+                            cond: eq,
+                            line: self.line_of(expr.span),
+                        });
+                    }
+                    _ => {
+                        self.emit(CfgInst::Builtin {
+                            builtin: *builtin,
+                            args: arg_slots,
+                        });
+                    }
+                }
                 (None, false)
             }
             MirExprKind::If {
@@ -1530,7 +1798,7 @@ impl<'a> FnLowerer<'a> {
                 if term {
                     return (None, true);
                 }
-                let res_slots = expr.ty.slots(&self.program.structs);
+                let res_slots = self.slots_of(&expr.ty);
                 let res_slot = if res_slots > 0 {
                     Some(self.alloc_temp(res_slots))
                 } else {
@@ -1586,8 +1854,152 @@ impl<'a> FnLowerer<'a> {
                     (res_slot, false)
                 }
             }
-            MirExprKind::Block(block) => self.lower_block(block),
-            MirExprKind::ResultVal | MirExprKind::Old(_) => {
+            MirExprKind::Match { scrutinee, arms } => {
+                let (scrut_s, sterm) = self.lower_expr(scrutinee);
+                if sterm {
+                    return (None, true);
+                }
+                let scrut_s = scrut_s.expect("match scrutinee");
+                let res_slots = self.slots_of(&expr.ty);
+                let res_slot = if res_slots > 0 {
+                    Some(self.alloc_temp(res_slots))
+                } else {
+                    None
+                };
+                let merge_bb = self.new_block();
+                let mut all_terminated = true;
+
+                for (idx, arm) in arms.iter().enumerate() {
+                    let is_last = idx + 1 == arms.len();
+                    let arm_bb = self.new_block();
+                    let next_bb = if is_last { arm_bb } else { self.new_block() };
+
+                    match &arm.pattern {
+                        MirPattern::Wildcard => {
+                            self.set_term(Terminator::Goto(arm_bb));
+                        }
+                        MirPattern::IntLit(v) => {
+                            let c = self.alloc_temp(1);
+                            let eq = self.alloc_temp(1);
+                            self.emit(CfgInst::ConstI64 { dst: c, val: *v });
+                            self.emit(CfgInst::Binary {
+                                dst: eq,
+                                op: BinOp::Eq,
+                                lhs: scrut_s,
+                                rhs: c,
+                                signed: true,
+                            });
+                            self.set_term(Terminator::Branch {
+                                cond: eq,
+                                then_bb: arm_bb,
+                                else_bb: next_bb,
+                            });
+                        }
+                        MirPattern::UsizeLit(v) => {
+                            let c = self.alloc_temp(1);
+                            let eq = self.alloc_temp(1);
+                            self.emit(CfgInst::ConstU64 { dst: c, val: *v });
+                            self.emit(CfgInst::Binary {
+                                dst: eq,
+                                op: BinOp::Eq,
+                                lhs: scrut_s,
+                                rhs: c,
+                                signed: false,
+                            });
+                            self.set_term(Terminator::Branch {
+                                cond: eq,
+                                then_bb: arm_bb,
+                                else_bb: next_bb,
+                            });
+                        }
+                        MirPattern::BoolLit(b) => {
+                            let c = self.alloc_temp(1);
+                            let eq = self.alloc_temp(1);
+                            self.emit(CfgInst::ConstBool { dst: c, val: *b });
+                            self.emit(CfgInst::Binary {
+                                dst: eq,
+                                op: BinOp::Eq,
+                                lhs: scrut_s,
+                                rhs: c,
+                                signed: false,
+                            });
+                            self.set_term(Terminator::Branch {
+                                cond: eq,
+                                then_bb: arm_bb,
+                                else_bb: next_bb,
+                            });
+                        }
+                        MirPattern::Variant { tag, .. } => {
+                            if is_last {
+                                // Exhaustiveness already guaranteed this arm matches
+                                self.set_term(Terminator::Goto(arm_bb));
+                            } else {
+                                let c = self.alloc_temp(1);
+                                let eq = self.alloc_temp(1);
+                                self.emit(CfgInst::ConstU64 {
+                                    dst: c,
+                                    val: *tag as u64,
+                                });
+                                self.emit(CfgInst::Binary {
+                                    dst: eq,
+                                    op: BinOp::Eq,
+                                    lhs: scrut_s, // slot 0 holds enum tag
+                                    rhs: c,
+                                    signed: false,
+                                });
+                                self.set_term(Terminator::Branch {
+                                    cond: eq,
+                                    then_bb: arm_bb,
+                                    else_bb: next_bb,
+                                });
+                            }
+                        }
+                    }
+
+                    self.cur_bb = arm_bb;
+                    if let MirPattern::Variant {
+                        binding: Some(lid), ..
+                    } = &arm.pattern
+                    {
+                        let pslots = self.slots_of(&self.func.locals[*lid].ty);
+                        if pslots > 0 {
+                            self.emit(CfgInst::Copy {
+                                dst: self.local_slots[*lid],
+                                src: SlotRef {
+                                    offset: scrut_s.offset + 1,
+                                },
+                                slots: pslots,
+                            });
+                        }
+                    }
+
+                    let (aval, aterm) = self.lower_expr(&arm.body);
+                    if !aterm {
+                        all_terminated = false;
+                        if let (Some(dst), Some(src)) = (res_slot, aval) {
+                            self.emit(CfgInst::Copy {
+                                dst,
+                                src,
+                                slots: res_slots,
+                            });
+                        }
+                        self.set_term(Terminator::Goto(merge_bb));
+                    }
+
+                    if !is_last {
+                        self.cur_bb = next_bb;
+                    }
+                }
+
+                if all_terminated {
+                    (None, true)
+                } else {
+                    self.cur_bb = merge_bb;
+                    (res_slot, false)
+                }
+            }
+            MirExprKind::Block(b) => self.lower_block(b),
+            MirExprKind::ResultVal | MirExprKind::Old(_) | MirExprKind::Forall { .. } => {
                 unreachable!("contract-only expression in executable code")
             }
         }

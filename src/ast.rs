@@ -7,13 +7,42 @@ pub struct Program {
 
 #[derive(Debug, Clone)]
 pub enum Item {
+    Mod(ModDecl),
+    Use(UseDecl),
+    Const(ConstDef),
     Struct(StructDef),
+    Enum(EnumDef),
     Impl(ImplBlock),
     Function(FnDef),
 }
 
 #[derive(Debug, Clone)]
+pub struct ModDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub inline_items: Option<Vec<Item>>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct UseDecl {
+    pub path: Vec<String>,
+    pub alias: Option<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConstDef {
+    pub is_pub: bool,
+    pub name: String,
+    pub ty: TypeExpr,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct StructDef {
+    pub is_pub: bool,
     pub name: String,
     pub fields: Vec<FieldDef>,
     pub span: Span,
@@ -21,8 +50,24 @@ pub struct StructDef {
 
 #[derive(Debug, Clone)]
 pub struct FieldDef {
+    pub is_pub: bool,
     pub name: String,
     pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumDef {
+    pub is_pub: bool,
+    pub name: String,
+    pub variants: Vec<VariantDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct VariantDef {
+    pub name: String,
+    pub payload: Option<TypeExpr>,
     pub span: Span,
 }
 
@@ -35,8 +80,10 @@ pub struct ImplBlock {
 
 #[derive(Debug, Clone)]
 pub struct FnDef {
+    pub is_pub: bool,
     pub name: String,
     pub is_total: bool,
+    pub is_test: bool,
     pub params: Vec<Param>,
     pub ret_ty: Option<TypeExpr>,
     pub contracts: FnContracts,
@@ -75,9 +122,15 @@ pub struct TypeExpr {
 pub enum TypeExprKind {
     Named(String),
     Unit,
-    Array(Box<TypeExpr>, usize),
+    Array(Box<TypeExpr>, ArrayLen),
     Ref { inner: Box<TypeExpr>, mutable: bool },
     SliceRef { elem: Box<TypeExpr>, mutable: bool },
+}
+
+#[derive(Debug, Clone)]
+pub enum ArrayLen {
+    Lit(usize),
+    Const(String),
 }
 
 #[derive(Debug, Clone)]
@@ -104,18 +157,53 @@ pub enum StmtKind {
     },
     Assign {
         target: Expr,
+        op: Option<BinOp>,
         value: Expr,
     },
     Return(Option<Expr>),
+    Break,
+    Continue,
     While {
         cond: Expr,
         invariants: Vec<ContractClause>,
         decreases: Vec<ContractClause>,
         body: Block,
     },
+    For {
+        var: String,
+        start: Expr,
+        end: Expr,
+        invariants: Vec<ContractClause>,
+        body: Block,
+    },
     Assert(Expr),
     Assume(Expr),
     Expr(Expr),
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum PatternKind {
+    Wildcard,
+    IntLit(i128),
+    BoolLit(bool),
+    Variant {
+        enum_name: Option<String>,
+        variant: String,
+        binding: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -169,7 +257,7 @@ pub enum ExprKind {
     ArrayLit(Vec<Expr>),
     ArrayRepeat {
         elem: Box<Expr>,
-        count: usize,
+        count: ArrayLen,
     },
     StructLit {
         name: String,
@@ -180,8 +268,18 @@ pub enum ExprKind {
         then_block: Block,
         else_branch: Option<Box<Expr>>,
     },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
     Block(Block),
     Old(Box<Expr>),
+    Forall {
+        var: String,
+        start: Box<Expr>,
+        end: Box<Expr>,
+        body: Box<Expr>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

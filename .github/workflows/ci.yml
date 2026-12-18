@@ -28,9 +28,15 @@ jobs:
       - name: Run end-to-end tests
         run: cargo test -- --nocapture
 
-      - name: Run verified examples natively
+      - name: Run standalone verified examples natively
         run: |
-          cargo run -- run --verbose examples/vec_at.rt
-          cargo run -- run --verbose examples/binary_search.rt
-          cargo run -- run --verbose examples/stats_slice.rt
-          cargo run -- run --verbose examples/fib_total.rt
+          cargo run -- run --verbose -O examples/vec_at.rt
+          cargo run -- run --verbose -O examples/binary_search.rt
+          cargo run -- run --verbose -O examples/stats_slice.rt
+          cargo run -- run --verbose -O examples/fib_total.rt
+
+      - name: Verify, test, and run multi-file package example
+        run: |
+          cargo build
+          (cd examples/verified_pkg && ../../target/debug/rattlec test --verbose)
+          (cd examples/verified_pkg && ../../target/debug/rattlec run --verbose)

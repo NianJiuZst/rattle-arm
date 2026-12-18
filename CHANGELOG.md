@@ -2,19 +2,30 @@
 
 All notable changes to **Rattle-ARM (`rattlec`)** are documented in this file.
 
+## [0.2.0] - 2026-12-19
+
+### Added
+- **Multi-File Module System & Embedded Verified Standard Library**:
+  - `mod`, `use` (item, module, glob `*`, alias `as`), `pub` visibility checking, and cycle detection (`src/module.rs`).
+  - Embedded verified `std::option`, `std::math`, `std::mem`, and `std::slice` modules (`src/stdlib.rs`).
+- **Expanded Language Expressiveness**:
+  - Tagged-union `enum` definitions with `impl` methods and **exhaustive `match`** expressions.
+  - Compile-time `const` items usable in `[T; CONST]` array lengths, code, and contracts.
+  - Auto-verified `for var in start..end` loops with automatic range invariants and `#[total]` termination proofs.
+  - `break`, `continue`, and compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`).
+  - Bounded universal quantifiers **`forall(k in lo..hi => P)`** in contracts, invariants, and assertions, proved via Skolemization and trigger instantiation in `src/solver.rs` and `src/verifier.rs`.
+- **CFG Optimizer (`-O` / `--opt` / `--release`)**:
+  - Intra-block constant folding, algebraic simplification, copy propagation, dead pure temporary elimination, and unreachable basic-block compaction (`src/opt.rs`).
+- **Complete Developer Toolchain**:
+  - `rattle.toml` project discovery and `rattlec new <name>` scaffolding (`src/project.rs`).
+  - Built-in native test runner `rattlec test` for `#[test]` functions, with `runtime_assert` and `assert_eq_{i64,usize,bool}` intrinsics (exit code 103 on failure across both ARM64 & x86-64).
+  - Canonical AST formatter `rattlec fmt [--check]` (`src/fmt.rs`).
+  - Zero-dependency stdio JSON-RPC Language Server `rattlec lsp` with live verification diagnostics, hover, and document symbols (`src/lsp.rs`).
+  - JSON verification certificate export via `--emit-cert <path.json>` (`src/cert.rs`).
+- **Examples & Documentation**:
+  - Multi-file verified package example (`examples/verified_pkg/`) and complete Language Guide (`docs/LANGUAGE_GUIDE.md`).
+
 ## [0.1.0] - 2026-12-19
 
 ### Added
-- **Frontend & Type System**: Lexer, recursive-descent/Pratt parser, and type checker supporting `i64`, `usize`, `bool`, `str`, `()`, structs, `impl` methods (`self`/`&self`/`&mut self`), fixed-size arrays, `&[T]`/`&mut [T]` slices, sub-slicing `&arr[lo..hi]`, `unsafe` blocks, and mutable borrow aliasing checks.
-- **MIR & CFG Lowering**: Structured MIR for Hoare-logic verification paired with a linear basic-block CFG representation shared identically by all backends (`rattlec emit-mir`).
-- **Static Formal Verifier & Built-in SMT Solver**:
-  - `requires`, `ensures` (with `result` and `old(...)`), `assert`, audited `unsafe { assume }`, `invariant`, `decreases`, and `#[total]` termination verification.
-  - Linear integer arithmetic solver with GCD tightening, unit equality elimination, McCarthy select-over-store array axioms, exact Euclidean division bounds, and counterexample reporting.
-  - Compile-time elimination of proved array/slice bounds checks and division-by-zero checks.
-- **Native ARM64 & x86-64 Backends**:
-  - Symmetric code generators for `aarch64-apple-darwin`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, and `x86_64-unknown-linux-gnu`.
-  - Support for large stack frames (> 4096 bytes), multi-word `sret` struct returns, stack overflow arguments (> 8 words on ARM64 / > 6 words on x86-64), and built-in pure-assembly I/O & panic stubs.
-- **CLI, Examples, and CI**:
-  - `rattlec` subcommands: `check`, `build`, `run`, `emit-mir`, `emit-asm`, and `targets`.
-  - Verified examples (`vec_at.rt`, `binary_search.rt`, `stats_slice.rt`, `fib_total.rt`) and negative counterexample (`fail_bounds.rt`).
-  - End-to-end native execution and 4-target cross-assembly test suite (`tests/e2e.rs`) plus GitHub Actions CI for macOS ARM64 and Linux x86-64.
+- Initial Rust compiler frontend, type/borrow checker, structured MIR & CFG lowering, linear integer/array SMT verifier, symmetric ARM64 & x86-64 backends (macOS & Linux), examples, bilingual docs, and E2E test suite.

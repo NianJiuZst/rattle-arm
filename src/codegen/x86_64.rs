@@ -47,6 +47,8 @@ pub fn emit(cfg: &CfgProgram, target: Target) -> String {
     emit_bytes_directive(&mut out, b"rattle panic: index out of bounds\n");
     let _ = writeln!(out, "{lpre}rt_panic_div_msg:");
     emit_bytes_directive(&mut out, b"rattle panic: division by zero\n");
+    let _ = writeln!(out, "{lpre}rt_panic_assert_msg:");
+    emit_bytes_directive(&mut out, b"rattle assertion failed\n");
 
     if target.os == Os::Linux {
         let _ = writeln!(out, "\n.section .note.GNU-stack,\"\",@progbits");
@@ -432,6 +434,15 @@ fn emit_inst(
             let _ = writeln!(out, "    call {}", target.sym("__rt_panic_divzero"));
             let _ = writeln!(out, "{ok_lbl}:");
         }
+        CfgInst::AssertTrap { cond, line } => {
+            let ok_lbl = format!("{fn_prefix}_as_ok_{bb_id}_{iidx}");
+            let c = slot_off(frame_bytes, *cond);
+            let _ = writeln!(out, "    cmpq $0, {c}(%rbp)");
+            let _ = writeln!(out, "    jne {ok_lbl}");
+            let _ = writeln!(out, "    movq ${line}, %rdi");
+            let _ = writeln!(out, "    call {}", target.sym("__rt_panic_assert"));
+            let _ = writeln!(out, "{ok_lbl}:");
+        }
         CfgInst::Call {
             dst,
             callee_sym,
@@ -564,6 +575,12 @@ fn emit_inst(
                 let nl = u64::from(*builtin == Builtin::PrintlnStr);
                 let _ = writeln!(out, "    movq ${nl}, %rdx");
                 let _ = writeln!(out, "    call {}", target.sym("__rt_write_str"));
+            }
+            Builtin::RuntimeAssert
+            | Builtin::AssertEqI64
+            | Builtin::AssertEqUsize
+            | Builtin::AssertEqBool => {
+                unreachable!("assert builtins lowered to AssertTrap before codegen")
             }
         },
     }
@@ -797,5 +814,17 @@ fn emit_runtime(out: &mut String, target: Target) {
     let _ = writeln!(out, "    movq $31, %rdx");
     let _ = writeln!(out, "    call {write_sym}");
     let _ = writeln!(out, "    movq $102, %rdi");
+    let _ = writeln!(out, "    call {exit_sym}");
+
+    // __rt_panic_assert(%rdi=line)
+    let pas = target.sym("__rt_panic_assert");
+    let _ = writeln!(out, "\n.p2align 4, 0x90\n{pas}:");
+    let _ = writeln!(out, "    pushq %rbp");
+    let _ = writeln!(out, "    movq %rsp, %rbp");
+    let _ = writeln!(out, "    movq $2, %rdi");
+    let _ = writeln!(out, "    leaq {lpre}rt_panic_assert_msg(%rip), %rsi");
+    let _ = writeln!(out, "    movq $24, %rdx");
+    let _ = writeln!(out, "    call {write_sym}");
+    let _ = writeln!(out, "    movq $103, %rdi");
     let _ = writeln!(out, "    call {exit_sym}");
 }

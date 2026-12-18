@@ -90,9 +90,15 @@ fn mark_stmt_proved(stmt: &mut MirStmt, proved: &HashSet<CheckId>) {
                 mark_expr_proved(v, proved);
             }
         }
-        MirStmt::While { cond, body, .. } => {
+        MirStmt::Break { .. } | MirStmt::Continue { .. } => {}
+        MirStmt::While {
+            cond, body, step, ..
+        } => {
             mark_expr_proved(cond, proved);
             mark_block_proved(body, proved);
+            if let Some(s) = step {
+                mark_block_proved(s, proved);
+            }
         }
         MirStmt::Assert { .. } | MirStmt::Assume { .. } => {}
         MirStmt::Expr(e) => mark_expr_proved(e, proved),
@@ -177,6 +183,11 @@ fn mark_expr_proved(expr: &mut MirExpr, proved: &HashSet<CheckId>) {
             }
         }
         MirExprKind::ArrayRepeat { elem, .. } => mark_expr_proved(elem, proved),
+        MirExprKind::EnumLit { payload, .. } => {
+            if let Some(p) = payload {
+                mark_expr_proved(p, proved);
+            }
+        }
         MirExprKind::Call { args, .. } | MirExprKind::BuiltinCall { args, .. } => {
             for a in args {
                 mark_expr_proved(a, proved);
@@ -193,6 +204,19 @@ fn mark_expr_proved(expr: &mut MirExpr, proved: &HashSet<CheckId>) {
                 mark_expr_proved(e, proved);
             }
         }
+        MirExprKind::Match { scrutinee, arms } => {
+            mark_expr_proved(scrutinee, proved);
+            for arm in arms {
+                mark_expr_proved(&mut arm.body, proved);
+            }
+        }
+        MirExprKind::Forall {
+            start, end, body, ..
+        } => {
+            mark_expr_proved(start, proved);
+            mark_expr_proved(end, proved);
+            mark_expr_proved(body, proved);
+        }
         MirExprKind::Block(b) => mark_block_proved(b, proved),
         MirExprKind::IntLit(_)
         | MirExprKind::UsizeLit(_)
@@ -205,7 +229,7 @@ fn mark_expr_proved(expr: &mut MirExpr, proved: &HashSet<CheckId>) {
 }
 
 /// Symbolic value tracked during Hoare-logic verification.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SymVal {
     Int(Term),
     Bool(Formula),
@@ -214,6 +238,11 @@ enum SymVal {
         len: Term,
     },
     Struct(Vec<SymVal>),
+    Enum {
+        enum_id: EnumId,
+        tag: Term,
+        payload: Box<SymVal>,
+    },
     /// Reference pointing to a known local, or an opaque reference parameter.
     RefLocal(LocalId),
     RefParam {
@@ -221,6 +250,23 @@ enum SymVal {
         target: Box<SymVal>,
     },
     Unit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Next,
+    Return,
+    Break,
+    Continue,
+}
+
+struct LoopVerifyCtx<'a> {
+    cond: &'a MirExpr,
+    invariants: &'a [MirContract],
+    decreases: &'a [MirContract],
+    step: Option<&'a MirBlock>,
+    measures_before: Vec<(Term, Span)>,
+    break_states: Vec<SymState>,
 }
 
 impl SymVal {
@@ -259,6 +305,7 @@ struct FnVerifier<'a> {
     fresh_counter: usize,
     entry_state: SymState,
     entry_decreases: Vec<Term>,
+    loop_stack: Vec<LoopVerifyCtx<'a>>,
 }
 
 impl<'a> FnVerifier<'a> {
@@ -279,6 +326,7 @@ impl<'a> FnVerifier<'a> {
                 path: Vec::new(),
             },
             entry_decreases: Vec::new(),
+            loop_stack: Vec::new(),
         }
     }
 
@@ -342,6 +390,48 @@ impl<'a> FnVerifier<'a> {
                 }
                 SymVal::Struct(fields)
             }
+            Ty::Enum(eid) => {
+                let en = self.program.enums[*eid].clone();
+                let tag = Term::var(format!("{base_name}.tag"));
+                path.push(Formula::ge(tag.clone(), Term::Const(0)));
+                path.push(Formula::lt(
+                    tag.clone(),
+                    Term::Const(en.variants.len() as i128),
+                ));
+
+                let payload_tys: Vec<&Ty> = en
+                    .variants
+                    .iter()
+                    .filter_map(|v| v.payload.as_ref())
+                    .collect();
+                let payload = if let Some(&first_ty) = payload_tys.first()
+                    && payload_tys.iter().all(|t| *t == first_ty)
+                {
+                    let mut p_invs = Vec::new();
+                    let pv =
+                        self.fresh_sym_val(&format!("{base_name}.payload"), first_ty, &mut p_invs);
+                    if !p_invs.is_empty() {
+                        let has_payload = Formula::or(
+                            en.variants
+                                .iter()
+                                .filter(|v| v.payload.is_some())
+                                .map(|v| Formula::Eq(tag.clone(), Term::Const(v.tag as i128)))
+                                .collect(),
+                        );
+                        path.push(Formula::implies(has_payload, Formula::and(p_invs)));
+                    }
+                    pv
+                } else if payload_tys.is_empty() {
+                    SymVal::Unit
+                } else {
+                    SymVal::Int(Term::var(format!("{base_name}.payload")))
+                };
+                SymVal::Enum {
+                    enum_id: *eid,
+                    tag,
+                    payload: Box::new(payload),
+                }
+            }
         }
     }
 
@@ -379,8 +469,8 @@ impl<'a> FnVerifier<'a> {
         }
 
         // Verify body
-        let (tail_val, terminated) = self.verify_block(&self.func.body, &mut state)?;
-        if !terminated {
+        let (tail_val, flow) = self.verify_block(&self.func.body, &mut state)?;
+        if flow == Flow::Next {
             self.verify_ensures(&state, tail_val.as_ref(), self.func.body.span)?;
         }
 
@@ -430,73 +520,148 @@ impl<'a> FnVerifier<'a> {
         Ok(())
     }
 
-    /// Returns `(optional tail value, whether path unconditionally returned)`.
+    /// Returns `(optional tail value, control flow)`.
     fn verify_block(
         &mut self,
-        block: &MirBlock,
+        block: &'a MirBlock,
         state: &mut SymState,
-    ) -> Result<(Option<SymVal>, bool), Diagnostic> {
+    ) -> Result<(Option<SymVal>, Flow), Diagnostic> {
         for stmt in &block.stmts {
-            if self.verify_stmt(stmt, state)? {
-                return Ok((None, true));
+            let flow = self.verify_stmt(stmt, state)?;
+            if flow != Flow::Next {
+                return Ok((None, flow));
             }
         }
         if let Some(tail) = &block.tail {
-            let (v, term) = self.verify_expr(tail, state)?;
-            return Ok((Some(v), term));
+            let (v, flow) = self.verify_expr(tail, state)?;
+            return Ok((Some(v), flow));
         }
-        Ok((Some(SymVal::Unit), false))
+        Ok((Some(SymVal::Unit), Flow::Next))
     }
 
-    fn verify_stmt(&mut self, stmt: &MirStmt, state: &mut SymState) -> Result<bool, Diagnostic> {
+    fn verify_loop_step_end(
+        &mut self,
+        cond: &'a MirExpr,
+        invariants: &'a [MirContract],
+        decreases: &'a [MirContract],
+        step: Option<&'a MirBlock>,
+        measures_before: &[(Term, Span)],
+        state: &mut SymState,
+    ) -> Result<(), Diagnostic> {
+        if is_contradictory(&state.path) {
+            return Ok(());
+        }
+        if let Some(step_block) = step {
+            let (_, step_flow) = self.verify_block(step_block, state)?;
+            if step_flow != Flow::Next || is_contradictory(&state.path) {
+                return Ok(());
+            }
+        }
+        for inv in invariants {
+            let f = self.eval_spec_bool(&inv.expr, state, None)?;
+            self.prove_obligation(
+                &state.path,
+                &f,
+                inv.span,
+                "loop invariant is not preserved by loop body",
+            )?;
+        }
+        if !decreases.is_empty() {
+            let cond_after = self.eval_spec_bool(cond, state, None)?;
+            for (dec, (m_before, _)) in decreases.iter().zip(measures_before) {
+                let m_after = self.eval_spec_int(&dec.expr, state, None)?;
+                self.prove_obligation(
+                    &state.path,
+                    &Formula::lt(m_after.clone(), m_before.clone()),
+                    dec.span,
+                    "loop decreases measure does not strictly decrease",
+                )?;
+                self.prove_obligation(
+                    &state.path,
+                    &Formula::implies(cond_after.clone(), Formula::ge(m_after, Term::Const(0))),
+                    dec.span,
+                    "loop decreases measure may become negative after iteration",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_stmt(&mut self, stmt: &'a MirStmt, state: &mut SymState) -> Result<Flow, Diagnostic> {
         match stmt {
             MirStmt::Let { local, init, .. } => {
-                let (val, term) = self.verify_expr(init, state)?;
-                if term {
-                    return Ok(true);
+                let (val, flow) = self.verify_expr(init, state)?;
+                if flow != Flow::Next {
+                    return Ok(flow);
                 }
                 self.inject_type_invariants(&val, &self.func.locals[*local].ty, &mut state.path);
                 state.locals.insert(*local, val);
-                Ok(false)
+                Ok(Flow::Next)
             }
             MirStmt::Assign { place, value, .. } => {
-                let (val, term) = self.verify_expr(value, state)?;
-                if term {
-                    return Ok(true);
+                let (val, flow) = self.verify_expr(value, state)?;
+                if flow != Flow::Next {
+                    return Ok(flow);
                 }
-                self.assign_place(place, val, state)?;
-                Ok(false)
+                self.assign_place(place, val, state)
             }
             MirStmt::Return { value, span } => {
                 let ret_val = if let Some(e) = value {
-                    let (v, term) = self.verify_expr(e, state)?;
-                    if term {
-                        return Ok(true);
+                    let (v, flow) = self.verify_expr(e, state)?;
+                    if flow != Flow::Next {
+                        return Ok(flow);
                     }
                     Some(v)
                 } else {
                     Some(SymVal::Unit)
                 };
                 self.verify_ensures(state, ret_val.as_ref(), *span)?;
-                Ok(true)
+                Ok(Flow::Return)
+            }
+            MirStmt::Break { .. } => {
+                if !is_contradictory(&state.path)
+                    && let Some(ctx) = self.loop_stack.last_mut()
+                {
+                    ctx.break_states.push(state.clone());
+                }
+                Ok(Flow::Break)
+            }
+            MirStmt::Continue { .. } => {
+                if let Some(ctx) = self.loop_stack.last() {
+                    let cond = ctx.cond;
+                    let invariants = ctx.invariants;
+                    let decreases = ctx.decreases;
+                    let step = ctx.step;
+                    let measures_before = ctx.measures_before.clone();
+                    self.verify_loop_step_end(
+                        cond,
+                        invariants,
+                        decreases,
+                        step,
+                        &measures_before,
+                        state,
+                    )?;
+                }
+                Ok(Flow::Continue)
             }
             MirStmt::Assert { cond, span } => {
                 let goal = self.eval_spec_bool(cond, state, None)?;
                 self.prove_obligation(&state.path, &goal, *span, "assertion could not be proved")?;
                 state.path.push(goal);
-                Ok(false)
+                Ok(Flow::Next)
             }
             MirStmt::Assume { cond, .. } => {
                 let f = self.eval_spec_bool(cond, state, None)?;
                 self.summary.trusted_assumptions.push(f.to_string());
                 state.path.push(f);
-                Ok(false)
+                Ok(Flow::Next)
             }
             MirStmt::While {
                 cond,
                 invariants,
                 decreases,
                 body,
+                step,
                 span,
             } => {
                 // 1. Base case: prove all invariants hold on loop entry
@@ -510,10 +675,13 @@ impl<'a> FnVerifier<'a> {
                     )?;
                 }
 
-                // 2. Collect variables modified inside the loop body (and condition)
+                // 2. Collect variables modified inside the loop condition, body, and step
                 let mut modified = BTreeSet::new();
                 collect_modified_locals_expr(cond, &mut modified);
                 collect_modified_locals_block(body, &mut modified);
+                if let Some(step_block) = step {
+                    collect_modified_locals_block(step_block, &mut modified);
+                }
                 // Follow any local mutable references whose pointee may be mutated through `*r`
                 let extra_targets: Vec<LocalId> = modified
                     .iter()
@@ -538,9 +706,12 @@ impl<'a> FnVerifier<'a> {
                 let mut exit_state = loop_state.clone();
 
                 // Evaluate loop condition under loop_state
-                let (cond_val, _) = self.verify_expr(cond, &mut loop_state)?;
+                let (cond_val, cond_flow) = self.verify_expr(cond, &mut loop_state)?;
+                if cond_flow != Flow::Next {
+                    return Ok(cond_flow);
+                }
                 let cond_f = cond_val.as_bool();
-                loop_state.path.push(cond_f.clone());
+                loop_state.path.push(cond_f);
 
                 // Termination measure before body
                 let mut measures_before = Vec::new();
@@ -555,47 +726,55 @@ impl<'a> FnVerifier<'a> {
                     measures_before.push((m, dec.span));
                 }
 
-                // Verify body
-                let (_, body_returned) = self.verify_block(body, &mut loop_state)?;
-                if !body_returned && !is_contradictory(&loop_state.path) {
-                    // Prove invariants are preserved
-                    for inv in invariants {
-                        let f = self.eval_spec_bool(&inv.expr, &loop_state, None)?;
-                        self.prove_obligation(
-                            &loop_state.path,
-                            &f,
-                            inv.span,
-                            "loop invariant is not preserved by loop body",
-                        )?;
-                    }
-                    // Prove decreases strictly drops while remaining >= 0
-                    for (dec, (m_before, _)) in decreases.iter().zip(&measures_before) {
-                        let m_after = self.eval_spec_int(&dec.expr, &loop_state, None)?;
-                        self.prove_obligation(
-                            &loop_state.path,
-                            &Formula::lt(m_after.clone(), m_before.clone()),
-                            dec.span,
-                            "loop decreases measure does not strictly decrease",
-                        )?;
-                        self.prove_obligation(
-                            &loop_state.path,
-                            &Formula::ge(m_after, Term::Const(0)),
-                            dec.span,
-                            "loop decreases measure may become negative after iteration",
-                        )?;
-                    }
+                // Verify body with active loop context for `break` and `continue`
+                self.loop_stack.push(LoopVerifyCtx {
+                    cond,
+                    invariants,
+                    decreases,
+                    step: step.as_ref(),
+                    measures_before: measures_before.clone(),
+                    break_states: Vec::new(),
+                });
+                let body_res = self.verify_block(body, &mut loop_state);
+                let ctx = self.loop_stack.pop().expect("loop context pushed");
+                let (_, body_flow) = body_res?;
+
+                if body_flow == Flow::Next {
+                    self.verify_loop_step_end(
+                        cond,
+                        invariants,
+                        decreases,
+                        step.as_ref(),
+                        &measures_before,
+                        &mut loop_state,
+                    )?;
                 }
 
-                // 4. Exit state: invariants && !cond
-                let exit_cond = self.eval_spec_bool(cond, &exit_state, None)?;
-                exit_state.path.push(Formula::not(exit_cond));
+                // 4. Exit state: if no reachable `break`, assume `!cond`; otherwise keep invariants
+                //    and havoc any local whose value differs on a `break` exit path.
+                if ctx.break_states.is_empty() {
+                    let exit_cond = self.eval_spec_bool(cond, &exit_state, None)?;
+                    exit_state.path.push(Formula::not(exit_cond));
+                } else {
+                    let mut differing = BTreeSet::new();
+                    for bs in &ctx.break_states {
+                        for (&lid, exit_val) in &exit_state.locals {
+                            if bs.locals.get(&lid) != Some(exit_val) {
+                                differing.insert(lid);
+                            }
+                        }
+                    }
+                    if !differing.is_empty() {
+                        self.havoc_locals(&differing, &mut exit_state);
+                    }
+                }
                 let _ = span;
                 *state = exit_state;
-                Ok(false)
+                Ok(Flow::Next)
             }
             MirStmt::Expr(e) => {
-                let (_, term) = self.verify_expr(e, state)?;
-                Ok(term)
+                let (_, flow) = self.verify_expr(e, state)?;
+                Ok(flow)
             }
         }
     }
@@ -638,25 +817,60 @@ impl<'a> FnVerifier<'a> {
     }
 
     fn inject_type_invariants(&self, val: &SymVal, ty: &Ty, path: &mut Vec<Formula>) {
-        if *ty == Ty::Usize {
-            path.push(Formula::ge(val.as_int(), Term::Const(0)));
+        match (val, ty) {
+            (_, Ty::Usize) => {
+                path.push(Formula::ge(val.as_int(), Term::Const(0)));
+            }
+            (SymVal::Enum { tag, .. }, Ty::Enum(eid)) => {
+                let n = self.program.enums[*eid].variants.len() as i128;
+                path.push(Formula::ge(tag.clone(), Term::Const(0)));
+                path.push(Formula::lt(tag.clone(), Term::Const(n)));
+            }
+            _ => {}
+        }
+    }
+
+    fn coerce_enum_payload(
+        &mut self,
+        payload: &SymVal,
+        ty: &Ty,
+        base_name: &str,
+        path: &mut Vec<Formula>,
+    ) -> SymVal {
+        match (payload, ty) {
+            (SymVal::Int(_), Ty::I64 | Ty::Usize)
+            | (SymVal::Bool(_), Ty::Bool)
+            | (SymVal::Container { .. }, Ty::Array(..) | Ty::SliceRef { .. } | Ty::Str)
+            | (SymVal::Struct(_), Ty::Struct(_))
+            | (SymVal::Enum { .. }, Ty::Enum(_))
+            | (SymVal::RefLocal(_) | SymVal::RefParam { .. }, Ty::Ref { .. })
+            | (SymVal::Unit, Ty::Unit) => payload.clone(),
+            (SymVal::Int(t), Ty::Bool) => SymVal::Bool(Formula::Ne(t.clone(), Term::Const(0))),
+            (SymVal::Bool(_), Ty::I64 | Ty::Usize) => SymVal::Int(payload.as_int()),
+            _ => {
+                let fresh = self.fresh_name(base_name);
+                self.fresh_sym_val(&fresh, ty, path)
+            }
         }
     }
 
     fn assign_place(
         &mut self,
-        place: &MirPlace,
+        place: &'a MirPlace,
         val: SymVal,
         state: &mut SymState,
-    ) -> Result<(), Diagnostic> {
+    ) -> Result<Flow, Diagnostic> {
         match &place.kind {
             MirPlaceKind::Local(lid) => {
                 self.inject_type_invariants(&val, &place.ty, &mut state.path);
                 state.locals.insert(*lid, val);
-                Ok(())
+                Ok(Flow::Next)
             }
             MirPlaceKind::Deref(ptr_expr) => {
-                let (ptr_val, _) = self.verify_expr(ptr_expr, state)?;
+                let (ptr_val, flow) = self.verify_expr(ptr_expr, state)?;
+                if flow != Flow::Next {
+                    return Ok(flow);
+                }
                 match ptr_val {
                     SymVal::RefLocal(target_lid) => {
                         state.locals.insert(target_lid, val);
@@ -675,12 +889,15 @@ impl<'a> FnVerifier<'a> {
                     }
                     _ => {}
                 }
-                Ok(())
+                Ok(Flow::Next)
             }
             MirPlaceKind::Field {
                 base, field_idx, ..
             } => {
-                let cur_base = self.read_place(base, state)?;
+                let (cur_base, flow) = self.read_place(base, state)?;
+                if flow != Flow::Next {
+                    return Ok(flow);
+                }
                 match cur_base {
                     SymVal::Struct(mut fields) => {
                         fields[*field_idx] = val;
@@ -693,23 +910,23 @@ impl<'a> FnVerifier<'a> {
                             fields[*field_idx] = val;
                             state.locals.insert(target_lid, SymVal::Struct(fields));
                         }
-                        Ok(())
+                        Ok(Flow::Next)
                     }
                     SymVal::RefParam { name, target } => {
                         if let SymVal::Struct(mut fields) = *target {
                             fields[*field_idx] = val;
-                            self.assign_place(
+                            return self.assign_place(
                                 base,
                                 SymVal::RefParam {
                                     name,
                                     target: Box::new(SymVal::Struct(fields)),
                                 },
                                 state,
-                            )?;
+                            );
                         }
-                        Ok(())
+                        Ok(Flow::Next)
                     }
-                    _ => Ok(()),
+                    _ => Ok(Flow::Next),
                 }
             }
             MirPlaceKind::Index {
@@ -718,9 +935,15 @@ impl<'a> FnVerifier<'a> {
                 check_id,
                 ..
             } => {
-                let (idx_val, _) = self.verify_expr(index, state)?;
+                let (idx_val, idx_flow) = self.verify_expr(index, state)?;
+                if idx_flow != Flow::Next {
+                    return Ok(idx_flow);
+                }
                 let idx_term = idx_val.as_int();
-                let container = self.read_place(base, state)?;
+                let (container, base_flow) = self.read_place(base, state)?;
+                if base_flow != Flow::Next {
+                    return Ok(base_flow);
+                }
                 let (arr_term, len_term) = self.extract_container(&container, state);
 
                 // Prove `0 <= idx < len`
@@ -747,28 +970,41 @@ impl<'a> FnVerifier<'a> {
         }
     }
 
-    fn read_place(&mut self, place: &MirPlace, state: &mut SymState) -> Result<SymVal, Diagnostic> {
+    fn read_place(
+        &mut self,
+        place: &'a MirPlace,
+        state: &mut SymState,
+    ) -> Result<(SymVal, Flow), Diagnostic> {
         match &place.kind {
-            MirPlaceKind::Local(lid) => Ok(state
-                .locals
-                .get(lid)
-                .cloned()
-                .unwrap_or_else(|| SymVal::Int(Term::var(&self.func.locals[*lid].name)))),
+            MirPlaceKind::Local(lid) => Ok((
+                state
+                    .locals
+                    .get(lid)
+                    .cloned()
+                    .unwrap_or_else(|| SymVal::Int(Term::var(&self.func.locals[*lid].name))),
+                Flow::Next,
+            )),
             MirPlaceKind::Deref(ptr_expr) => {
-                let (ptr_val, _) = self.verify_expr(ptr_expr, state)?;
-                Ok(self.deref_sym_val(&ptr_val, state))
+                let (ptr_val, flow) = self.verify_expr(ptr_expr, state)?;
+                if flow != Flow::Next {
+                    return Ok((SymVal::Unit, flow));
+                }
+                Ok((self.deref_sym_val(&ptr_val, state), Flow::Next))
             }
             MirPlaceKind::Field {
                 base, field_idx, ..
             } => {
-                let bv = self.read_place(base, state)?;
+                let (bv, flow) = self.read_place(base, state)?;
+                if flow != Flow::Next {
+                    return Ok((SymVal::Unit, flow));
+                }
                 let derefed = match bv {
                     SymVal::RefLocal(_) | SymVal::RefParam { .. } => self.deref_sym_val(&bv, state),
                     other => other,
                 };
                 match derefed {
-                    SymVal::Struct(fields) => Ok(fields[*field_idx].clone()),
-                    _ => Ok(SymVal::Int(Term::var("__field"))),
+                    SymVal::Struct(fields) => Ok((fields[*field_idx].clone(), Flow::Next)),
+                    _ => Ok((SymVal::Int(Term::var("__field")), Flow::Next)),
                 }
             }
             MirPlaceKind::Index {
@@ -777,8 +1013,14 @@ impl<'a> FnVerifier<'a> {
                 check_id,
                 ..
             } => {
-                let container = self.read_place(base, state)?;
-                let (idx_val, _) = self.verify_expr(index, state)?;
+                let (container, bflow) = self.read_place(base, state)?;
+                if bflow != Flow::Next {
+                    return Ok((SymVal::Unit, bflow));
+                }
+                let (idx_val, iflow) = self.verify_expr(index, state)?;
+                if iflow != Flow::Next {
+                    return Ok((SymVal::Unit, iflow));
+                }
                 let idx_term = idx_val.as_int();
                 let (arr_term, len_term) = self.extract_container(&container, state);
                 self.prove_bounds(
@@ -790,7 +1032,7 @@ impl<'a> FnVerifier<'a> {
                     "array/slice index out of bounds",
                 )?;
                 let sel = Term::Select(Box::new(arr_term), Box::new(idx_term));
-                Ok(self.term_to_symval(sel, &place.ty))
+                Ok((self.term_to_symval(sel, &place.ty), Flow::Next))
             }
         }
     }
@@ -848,31 +1090,31 @@ impl<'a> FnVerifier<'a> {
 
     fn verify_expr(
         &mut self,
-        expr: &MirExpr,
+        expr: &'a MirExpr,
         state: &mut SymState,
-    ) -> Result<(SymVal, bool), Diagnostic> {
+    ) -> Result<(SymVal, Flow), Diagnostic> {
         match &expr.kind {
-            MirExprKind::IntLit(v) => Ok((SymVal::Int(Term::Const(*v as i128)), false)),
-            MirExprKind::UsizeLit(v) => Ok((SymVal::Int(Term::Const(*v as i128)), false)),
+            MirExprKind::IntLit(v) => Ok((SymVal::Int(Term::Const(*v as i128)), Flow::Next)),
+            MirExprKind::UsizeLit(v) => Ok((SymVal::Int(Term::Const(*v as i128)), Flow::Next)),
             MirExprKind::BoolLit(b) => Ok((
                 SymVal::Bool(if *b { Formula::True } else { Formula::False }),
-                false,
+                Flow::Next,
             )),
             MirExprKind::StrLit(s) => Ok((
                 SymVal::Container {
                     arr: Term::var(format!("\"str_{}\"", s.len())),
                     len: Term::Const(s.len() as i128),
                 },
-                false,
+                Flow::Next,
             )),
-            MirExprKind::Unit => Ok((SymVal::Unit, false)),
+            MirExprKind::Unit => Ok((SymVal::Unit, Flow::Next)),
             MirExprKind::Local(lid) => {
                 let val = state
                     .locals
                     .get(lid)
                     .cloned()
                     .unwrap_or_else(|| SymVal::Int(Term::var(&self.func.locals[*lid].name)));
-                Ok((val, false))
+                Ok((val, Flow::Next))
             }
             MirExprKind::Binary {
                 op,
@@ -882,35 +1124,41 @@ impl<'a> FnVerifier<'a> {
                 ..
             } => {
                 if *op == BinOp::And {
-                    let (lv, lterm) = self.verify_expr(lhs, state)?;
-                    if lterm {
-                        return Ok((SymVal::Unit, true));
+                    let (lv, lflow) = self.verify_expr(lhs, state)?;
+                    if lflow != Flow::Next {
+                        return Ok((SymVal::Unit, lflow));
                     }
                     let lf = lv.as_bool();
                     let mut rhs_state = state.clone();
                     rhs_state.path.push(lf.clone());
                     let (rv, _) = self.verify_expr(rhs, &mut rhs_state)?;
-                    return Ok((SymVal::Bool(Formula::and(vec![lf, rv.as_bool()])), false));
+                    return Ok((
+                        SymVal::Bool(Formula::and(vec![lf, rv.as_bool()])),
+                        Flow::Next,
+                    ));
                 }
                 if *op == BinOp::Or {
-                    let (lv, lterm) = self.verify_expr(lhs, state)?;
-                    if lterm {
-                        return Ok((SymVal::Unit, true));
+                    let (lv, lflow) = self.verify_expr(lhs, state)?;
+                    if lflow != Flow::Next {
+                        return Ok((SymVal::Unit, lflow));
                     }
                     let lf = lv.as_bool();
                     let mut rhs_state = state.clone();
                     rhs_state.path.push(Formula::not(lf.clone()));
                     let (rv, _) = self.verify_expr(rhs, &mut rhs_state)?;
-                    return Ok((SymVal::Bool(Formula::or(vec![lf, rv.as_bool()])), false));
+                    return Ok((
+                        SymVal::Bool(Formula::or(vec![lf, rv.as_bool()])),
+                        Flow::Next,
+                    ));
                 }
 
-                let (lv, lterm) = self.verify_expr(lhs, state)?;
-                if lterm {
-                    return Ok((SymVal::Unit, true));
+                let (lv, lflow) = self.verify_expr(lhs, state)?;
+                if lflow != Flow::Next {
+                    return Ok((SymVal::Unit, lflow));
                 }
-                let (rv, rterm) = self.verify_expr(rhs, state)?;
-                if rterm {
-                    return Ok((SymVal::Unit, true));
+                let (rv, rflow) = self.verify_expr(rhs, state)?;
+                if rflow != Flow::Next {
+                    return Ok((SymVal::Unit, rflow));
                 }
 
                 if matches!(op, BinOp::Div | BinOp::Rem) {
@@ -928,27 +1176,27 @@ impl<'a> FnVerifier<'a> {
                     }
                 }
 
-                Ok((self.combine_binary(*op, lv, rv), false))
+                Ok((self.combine_binary(*op, lv, rv), Flow::Next))
             }
             MirExprKind::Unary { op, expr: inner } => {
-                let (v, term) = self.verify_expr(inner, state)?;
-                if term {
-                    return Ok((SymVal::Unit, true));
+                let (v, flow) = self.verify_expr(inner, state)?;
+                if flow != Flow::Next {
+                    return Ok((SymVal::Unit, flow));
                 }
                 let res = match op {
                     MirUnaryOp::Neg => SymVal::Int(Term::neg(v.as_int())),
                     MirUnaryOp::Not => SymVal::Bool(Formula::not(v.as_bool())),
                 };
-                Ok((res, false))
+                Ok((res, Flow::Next))
             }
             MirExprKind::Cast {
                 expr: inner,
                 from,
                 to,
             } => {
-                let (v, term) = self.verify_expr(inner, state)?;
-                if term {
-                    return Ok((SymVal::Unit, true));
+                let (v, flow) = self.verify_expr(inner, state)?;
+                if flow != Flow::Next {
+                    return Ok((SymVal::Unit, flow));
                 }
                 let t = v.as_int();
                 if *from == Ty::I64 && *to == Ty::Usize {
@@ -959,38 +1207,44 @@ impl<'a> FnVerifier<'a> {
                         "cast from i64 to usize requires a provably non-negative value",
                     )?;
                 }
-                Ok((SymVal::Int(t), false))
+                Ok((SymVal::Int(t), Flow::Next))
             }
             MirExprKind::Deref(inner) => {
-                let (v, term) = self.verify_expr(inner, state)?;
-                if term {
-                    return Ok((SymVal::Unit, true));
+                let (v, flow) = self.verify_expr(inner, state)?;
+                if flow != Flow::Next {
+                    return Ok((SymVal::Unit, flow));
                 }
-                Ok((self.deref_sym_val(&v, state), false))
+                Ok((self.deref_sym_val(&v, state), Flow::Next))
             }
             MirExprKind::AddrOf { place, .. } => {
                 if let MirPlaceKind::Local(lid) = place.kind {
-                    Ok((SymVal::RefLocal(lid), false))
+                    Ok((SymVal::RefLocal(lid), Flow::Next))
                 } else {
-                    let v = self.read_place(place, state)?;
+                    let (v, flow) = self.read_place(place, state)?;
+                    if flow != Flow::Next {
+                        return Ok((SymVal::Unit, flow));
+                    }
                     Ok((
                         SymVal::RefParam {
                             name: self.fresh_name("ref"),
                             target: Box::new(v),
                         },
-                        false,
+                        Flow::Next,
                     ))
                 }
             }
             MirExprKind::ArrayToSlice { place, len, .. } => {
-                let v = self.read_place(place, state)?;
+                let (v, flow) = self.read_place(place, state)?;
+                if flow != Flow::Next {
+                    return Ok((SymVal::Unit, flow));
+                }
                 let (arr, _) = self.extract_container(&v, state);
                 Ok((
                     SymVal::Container {
                         arr,
                         len: Term::Const(*len as i128),
                     },
-                    false,
+                    Flow::Next,
                 ))
             }
             MirExprKind::SubSlice {
@@ -1000,17 +1254,17 @@ impl<'a> FnVerifier<'a> {
                 check_id,
                 ..
             } => {
-                let (bv, t1) = self.verify_expr(base, state)?;
-                if t1 {
-                    return Ok((SymVal::Unit, true));
+                let (bv, f1) = self.verify_expr(base, state)?;
+                if f1 != Flow::Next {
+                    return Ok((SymVal::Unit, f1));
                 }
-                let (sv, t2) = self.verify_expr(start, state)?;
-                if t2 {
-                    return Ok((SymVal::Unit, true));
+                let (sv, f2) = self.verify_expr(start, state)?;
+                if f2 != Flow::Next {
+                    return Ok((SymVal::Unit, f2));
                 }
-                let (ev, t3) = self.verify_expr(end, state)?;
-                if t3 {
-                    return Ok((SymVal::Unit, true));
+                let (ev, f3) = self.verify_expr(end, state)?;
+                if f3 != Flow::Next {
+                    return Ok((SymVal::Unit, f3));
                 }
                 let (arr_t, len_t) = self.extract_container(&bv, state);
                 let s_t = sv.as_int();
@@ -1035,23 +1289,23 @@ impl<'a> FnVerifier<'a> {
                         arr: sub_arr,
                         len: Term::sub(e_t, s_t),
                     },
-                    false,
+                    Flow::Next,
                 ))
             }
             MirExprKind::Field {
                 base, field_idx, ..
             } => {
-                let (bv, term) = self.verify_expr(base, state)?;
-                if term {
-                    return Ok((SymVal::Unit, true));
+                let (bv, flow) = self.verify_expr(base, state)?;
+                if flow != Flow::Next {
+                    return Ok((SymVal::Unit, flow));
                 }
                 let derefed = match bv {
                     SymVal::RefLocal(_) | SymVal::RefParam { .. } => self.deref_sym_val(&bv, state),
                     other => other,
                 };
                 match derefed {
-                    SymVal::Struct(fields) => Ok((fields[*field_idx].clone(), false)),
-                    _ => Ok((SymVal::Int(Term::var(self.fresh_name("field"))), false)),
+                    SymVal::Struct(fields) => Ok((fields[*field_idx].clone(), Flow::Next)),
+                    _ => Ok((SymVal::Int(Term::var(self.fresh_name("field"))), Flow::Next)),
                 }
             }
             MirExprKind::Index {
@@ -1060,13 +1314,13 @@ impl<'a> FnVerifier<'a> {
                 check_id,
                 ..
             } => {
-                let (bv, t1) = self.verify_expr(base, state)?;
-                if t1 {
-                    return Ok((SymVal::Unit, true));
+                let (bv, f1) = self.verify_expr(base, state)?;
+                if f1 != Flow::Next {
+                    return Ok((SymVal::Unit, f1));
                 }
-                let (iv, t2) = self.verify_expr(index, state)?;
-                if t2 {
-                    return Ok((SymVal::Unit, true));
+                let (iv, f2) = self.verify_expr(index, state)?;
+                if f2 != Flow::Next {
+                    return Ok((SymVal::Unit, f2));
                 }
                 let (arr_t, len_t) = self.extract_container(&bv, state);
                 let idx_t = iv.as_int();
@@ -1079,22 +1333,22 @@ impl<'a> FnVerifier<'a> {
                     "array/slice index out of bounds",
                 )?;
                 let sel = Term::Select(Box::new(arr_t), Box::new(idx_t));
-                Ok((self.term_to_symval(sel, &expr.ty), false))
+                Ok((self.term_to_symval(sel, &expr.ty), Flow::Next))
             }
             MirExprKind::Len(inner) => {
-                let (v, term) = self.verify_expr(inner, state)?;
-                if term {
-                    return Ok((SymVal::Unit, true));
+                let (v, flow) = self.verify_expr(inner, state)?;
+                if flow != Flow::Next {
+                    return Ok((SymVal::Unit, flow));
                 }
                 let (_, len_t) = self.extract_container(&v, state);
-                Ok((SymVal::Int(len_t), false))
+                Ok((SymVal::Int(len_t), Flow::Next))
             }
             MirExprKind::ArrayLit(elems) => {
                 let mut arr = Term::var(self.fresh_name("arr_lit"));
                 for (i, e) in elems.iter().enumerate() {
-                    let (v, term) = self.verify_expr(e, state)?;
-                    if term {
-                        return Ok((SymVal::Unit, true));
+                    let (v, flow) = self.verify_expr(e, state)?;
+                    if flow != Flow::Next {
+                        return Ok((SymVal::Unit, flow));
                     }
                     arr = Term::Store(
                         Box::new(arr),
@@ -1107,13 +1361,13 @@ impl<'a> FnVerifier<'a> {
                         arr,
                         len: Term::Const(elems.len() as i128),
                     },
-                    false,
+                    Flow::Next,
                 ))
             }
             MirExprKind::ArrayRepeat { elem, count } => {
-                let (v, term) = self.verify_expr(elem, state)?;
-                if term {
-                    return Ok((SymVal::Unit, true));
+                let (v, flow) = self.verify_expr(elem, state)?;
+                if flow != Flow::Next {
+                    return Ok((SymVal::Unit, flow));
                 }
                 let mut arr = Term::var(self.fresh_name("arr_rep"));
                 if *count <= 16 {
@@ -1131,26 +1385,49 @@ impl<'a> FnVerifier<'a> {
                         arr,
                         len: Term::Const(*count as i128),
                     },
-                    false,
+                    Flow::Next,
                 ))
             }
             MirExprKind::StructLit { fields, .. } => {
                 let mut vals = Vec::with_capacity(fields.len());
                 for f in fields {
-                    let (v, term) = self.verify_expr(f, state)?;
-                    if term {
-                        return Ok((SymVal::Unit, true));
+                    let (v, flow) = self.verify_expr(f, state)?;
+                    if flow != Flow::Next {
+                        return Ok((SymVal::Unit, flow));
                     }
                     vals.push(v);
                 }
-                Ok((SymVal::Struct(vals), false))
+                Ok((SymVal::Struct(vals), Flow::Next))
+            }
+            MirExprKind::EnumLit {
+                enum_id,
+                tag,
+                payload,
+            } => {
+                let payload_val = if let Some(p) = payload {
+                    let (pv, flow) = self.verify_expr(p, state)?;
+                    if flow != Flow::Next {
+                        return Ok((SymVal::Unit, flow));
+                    }
+                    pv
+                } else {
+                    SymVal::Unit
+                };
+                Ok((
+                    SymVal::Enum {
+                        enum_id: *enum_id,
+                        tag: Term::Const(*tag as i128),
+                        payload: Box::new(payload_val),
+                    },
+                    Flow::Next,
+                ))
             }
             MirExprKind::Call { callee, args } => {
                 let mut arg_vals = Vec::with_capacity(args.len());
                 for a in args {
-                    let (v, term) = self.verify_expr(a, state)?;
-                    if term {
-                        return Ok((SymVal::Unit, true));
+                    let (v, flow) = self.verify_expr(a, state)?;
+                    if flow != Flow::Next {
+                        return Ok((SymVal::Unit, flow));
                     }
                     arg_vals.push(v);
                 }
@@ -1243,7 +1520,7 @@ impl<'a> FnVerifier<'a> {
                             let new_target = self.fresh_sym_val(&tag, inner, &mut state.path);
                             match &arg_expr.kind {
                                 MirExprKind::AddrOf { place, .. } => {
-                                    self.assign_place(place, new_target.clone(), state)?;
+                                    let _ = self.assign_place(place, new_target.clone(), state)?;
                                 }
                                 MirExprKind::Local(lid) => match arg_val {
                                     SymVal::RefLocal(target_lid) => {
@@ -1329,25 +1606,25 @@ impl<'a> FnVerifier<'a> {
                     state.path.push(ens_f);
                 }
 
-                Ok((ret_val, false))
+                Ok((ret_val, Flow::Next))
             }
             MirExprKind::BuiltinCall { args, .. } => {
                 for a in args {
-                    let (_, term) = self.verify_expr(a, state)?;
-                    if term {
-                        return Ok((SymVal::Unit, true));
+                    let (_, flow) = self.verify_expr(a, state)?;
+                    if flow != Flow::Next {
+                        return Ok((SymVal::Unit, flow));
                     }
                 }
-                Ok((SymVal::Unit, false))
+                Ok((SymVal::Unit, Flow::Next))
             }
             MirExprKind::If {
                 cond,
                 then_block,
                 else_expr,
             } => {
-                let (cv, cterm) = self.verify_expr(cond, state)?;
-                if cterm {
-                    return Ok((SymVal::Unit, true));
+                let (cv, cflow) = self.verify_expr(cond, state)?;
+                if cflow != Flow::Next {
+                    return Ok((SymVal::Unit, cflow));
                 }
                 let cf = cv.as_bool();
 
@@ -1356,37 +1633,28 @@ impl<'a> FnVerifier<'a> {
                 let mut then_state = state.clone();
                 then_state.path.push(cf.clone());
                 let then_reachable = !is_contradictory(&then_state.path);
-                let (then_val, then_term) = if then_reachable {
+                let (then_val, then_flow) = if then_reachable {
                     self.verify_block(then_block, &mut then_state)?
                 } else {
-                    (Some(SymVal::Unit), true)
+                    (Some(SymVal::Unit), Flow::Return)
                 };
 
                 let mut else_state = state.clone();
                 else_state.path.push(Formula::not(cf.clone()));
                 let else_reachable = !is_contradictory(&else_state.path);
-                let (else_val, else_term) = if else_reachable {
+                let (else_val, else_flow) = if else_reachable {
                     if let Some(eb) = else_expr {
-                        let (v, t) = self.verify_expr(eb, &mut else_state)?;
-                        (Some(v), t)
+                        let (v, f) = self.verify_expr(eb, &mut else_state)?;
+                        (Some(v), f)
                     } else {
-                        (Some(SymVal::Unit), false)
+                        (Some(SymVal::Unit), Flow::Next)
                     }
                 } else {
-                    (Some(SymVal::Unit), true)
+                    (Some(SymVal::Unit), Flow::Return)
                 };
 
-                match (then_term, else_term) {
-                    (true, true) => Ok((SymVal::Unit, true)),
-                    (true, false) => {
-                        *state = else_state;
-                        Ok((else_val.unwrap_or(SymVal::Unit), false))
-                    }
-                    (false, true) => {
-                        *state = then_state;
-                        Ok((then_val.unwrap_or(SymVal::Unit), false))
-                    }
-                    (false, false) => {
+                match (then_flow, else_flow) {
+                    (Flow::Next, Flow::Next) => {
                         // Guard any new facts learned inside each branch by the branch condition
                         if then_state.path.len() > base_path_len + 1 {
                             let new_then =
@@ -1419,15 +1687,141 @@ impl<'a> FnVerifier<'a> {
                             (Some(tv), Some(ev)) => merge_sym_val(&cf, &tv, &ev),
                             _ => SymVal::Unit,
                         };
-                        Ok((merged_res, false))
+                        Ok((merged_res, Flow::Next))
+                    }
+                    (_, Flow::Next) => {
+                        *state = else_state;
+                        Ok((else_val.unwrap_or(SymVal::Unit), Flow::Next))
+                    }
+                    (Flow::Next, _) => {
+                        *state = then_state;
+                        Ok((then_val.unwrap_or(SymVal::Unit), Flow::Next))
+                    }
+                    (tf, ef) => {
+                        let combined = if tf == ef { tf } else { Flow::Return };
+                        Ok((SymVal::Unit, combined))
                     }
                 }
             }
-            MirExprKind::Block(b) => {
-                let (v, term) = self.verify_block(b, state)?;
-                Ok((v.unwrap_or(SymVal::Unit), term))
+            MirExprKind::Match { scrutinee, arms } => {
+                let (scrut_val, sflow) = self.verify_expr(scrutinee, state)?;
+                if sflow != Flow::Next {
+                    return Ok((SymVal::Unit, sflow));
+                }
+
+                let mut prior_negations: Vec<Formula> = Vec::new();
+                let mut live_arms: Vec<(Formula, SymVal, SymState, usize)> = Vec::new();
+                let mut exit_flows: Vec<Flow> = Vec::new();
+
+                for arm in arms {
+                    let pat_cond = pattern_match_formula(&arm.pattern, &scrut_val);
+                    let mut cond_parts = prior_negations.clone();
+                    if pat_cond != Formula::True {
+                        cond_parts.push(pat_cond.clone());
+                    }
+                    let arm_cond = Formula::and(cond_parts);
+                    prior_negations.push(Formula::not(pat_cond));
+
+                    let mut arm_state = state.clone();
+                    arm_state.path.push(arm_cond.clone());
+                    if is_contradictory(&arm_state.path) {
+                        continue;
+                    }
+                    let arm_path_start = arm_state.path.len();
+
+                    if let MirPattern::Variant {
+                        binding: Some(lid), ..
+                    } = arm.pattern
+                    {
+                        let decl = self.func.locals[lid].clone();
+                        let bound_val = match &scrut_val {
+                            SymVal::Enum { payload, .. } => self.coerce_enum_payload(
+                                payload,
+                                &decl.ty,
+                                &decl.name,
+                                &mut arm_state.path,
+                            ),
+                            _ => {
+                                let fresh = self.fresh_name(&decl.name);
+                                self.fresh_sym_val(&fresh, &decl.ty, &mut arm_state.path)
+                            }
+                        };
+                        self.inject_type_invariants(&bound_val, &decl.ty, &mut arm_state.path);
+                        arm_state.locals.insert(lid, bound_val);
+                    }
+
+                    let (arm_val, arm_flow) = self.verify_expr(&arm.body, &mut arm_state)?;
+                    if arm_flow == Flow::Next {
+                        live_arms.push((arm_cond, arm_val, arm_state, arm_path_start));
+                    } else {
+                        exit_flows.push(arm_flow);
+                    }
+                }
+
+                if live_arms.is_empty() {
+                    let flow = if let Some(&first) = exit_flows.first()
+                        && exit_flows.iter().all(|&f| f == first)
+                    {
+                        first
+                    } else {
+                        Flow::Return
+                    };
+                    return Ok((SymVal::Unit, flow));
+                }
+
+                if live_arms.len() == 1 {
+                    let (_, val, arm_state, _) = live_arms.into_iter().next().unwrap();
+                    *state = arm_state;
+                    return Ok((val, Flow::Next));
+                }
+
+                if live_arms.len() < arms.len() {
+                    let live_cond =
+                        Formula::or(live_arms.iter().map(|(c, _, _, _)| c.clone()).collect());
+                    if live_cond != Formula::True {
+                        state.path.push(live_cond);
+                    }
+                }
+
+                for (arm_cond, _, arm_state, path_start) in &live_arms {
+                    if arm_state.path.len() > *path_start {
+                        let learned = Formula::and(arm_state.path[*path_start..].to_vec());
+                        if learned != Formula::True {
+                            state.path.push(Formula::implies(arm_cond.clone(), learned));
+                        }
+                    }
+                }
+
+                let common_keys: Vec<LocalId> = state
+                    .locals
+                    .keys()
+                    .copied()
+                    .filter(|lid| {
+                        live_arms
+                            .iter()
+                            .all(|(_, _, st, _)| st.locals.contains_key(lid))
+                    })
+                    .collect();
+                for lid in common_keys {
+                    let mut merged = live_arms.last().unwrap().2.locals[&lid].clone();
+                    for (arm_cond, _, arm_state, _) in live_arms[..live_arms.len() - 1].iter().rev()
+                    {
+                        merged = merge_sym_val(arm_cond, &arm_state.locals[&lid], &merged);
+                    }
+                    state.locals.insert(lid, merged);
+                }
+
+                let mut merged_val = live_arms.last().unwrap().1.clone();
+                for (arm_cond, arm_val, _, _) in live_arms[..live_arms.len() - 1].iter().rev() {
+                    merged_val = merge_sym_val(arm_cond, arm_val, &merged_val);
+                }
+                Ok((merged_val, Flow::Next))
             }
-            MirExprKind::ResultVal | MirExprKind::Old(_) => {
+            MirExprKind::Block(b) => {
+                let (v, flow) = self.verify_block(b, state)?;
+                Ok((v.unwrap_or(SymVal::Unit), flow))
+            }
+            MirExprKind::ResultVal | MirExprKind::Old(_) | MirExprKind::Forall { .. } => {
                 unreachable!("contract-only node in executable expr")
             }
         }
@@ -1571,8 +1965,20 @@ fn eval_spec_val(
                 BinOp::Mul => SymVal::Int(Term::mul(lv.as_int(), rv.as_int())),
                 BinOp::Div => SymVal::Int(Term::div(lv.as_int(), rv.as_int())),
                 BinOp::Rem => SymVal::Int(Term::rem(lv.as_int(), rv.as_int())),
-                BinOp::Eq => SymVal::Bool(Formula::Eq(lv.as_int(), rv.as_int())),
-                BinOp::Ne => SymVal::Bool(Formula::Ne(lv.as_int(), rv.as_int())),
+                BinOp::Eq => match (&lv, &rv) {
+                    (SymVal::Bool(a), SymVal::Bool(b)) => SymVal::Bool(Formula::or(vec![
+                        Formula::and(vec![a.clone(), b.clone()]),
+                        Formula::and(vec![Formula::not(a.clone()), Formula::not(b.clone())]),
+                    ])),
+                    _ => SymVal::Bool(Formula::Eq(lv.as_int(), rv.as_int())),
+                },
+                BinOp::Ne => match (&lv, &rv) {
+                    (SymVal::Bool(a), SymVal::Bool(b)) => SymVal::Bool(Formula::or(vec![
+                        Formula::and(vec![a.clone(), Formula::not(b.clone())]),
+                        Formula::and(vec![Formula::not(a.clone()), b.clone()]),
+                    ])),
+                    _ => SymVal::Bool(Formula::Ne(lv.as_int(), rv.as_int())),
+                },
                 BinOp::Lt => SymVal::Bool(Formula::lt(lv.as_int(), rv.as_int())),
                 BinOp::Le => SymVal::Bool(Formula::Le(lv.as_int(), rv.as_int())),
                 BinOp::Gt => SymVal::Bool(Formula::gt(lv.as_int(), rv.as_int())),
@@ -1649,6 +2055,85 @@ fn eval_spec_val(
                 SymVal::Unit
             };
             Ok(merge_sym_val(&c, &tv, &ev))
+        }
+        MirExprKind::EnumLit {
+            enum_id,
+            tag,
+            payload,
+        } => {
+            let pv = if let Some(p) = payload {
+                eval_spec_val(program, func, p, state, entry_state, ret_val)?
+            } else {
+                SymVal::Unit
+            };
+            Ok(SymVal::Enum {
+                enum_id: *enum_id,
+                tag: Term::Const(*tag as i128),
+                payload: Box::new(pv),
+            })
+        }
+        MirExprKind::Match { scrutinee, arms } => {
+            let sv = eval_spec_val(program, func, scrutinee, state, entry_state, ret_val)?;
+            let mut prior_neg = Vec::new();
+            let mut arm_vals = Vec::with_capacity(arms.len());
+            for arm in arms {
+                let pat_cond = pattern_match_formula(&arm.pattern, &sv);
+                let mut parts = prior_neg.clone();
+                if pat_cond != Formula::True {
+                    parts.push(pat_cond.clone());
+                }
+                let arm_cond = Formula::and(parts);
+                prior_neg.push(Formula::not(pat_cond));
+
+                let mut arm_state = state.clone();
+                if let MirPattern::Variant {
+                    binding: Some(lid), ..
+                } = arm.pattern
+                {
+                    let bound = match &sv {
+                        SymVal::Enum { payload, .. }
+                            if !matches!(payload.as_ref(), SymVal::Unit) =>
+                        {
+                            (**payload).clone()
+                        }
+                        _ => SymVal::Int(Term::var(&func.locals[lid].name)),
+                    };
+                    arm_state.locals.insert(lid, bound);
+                }
+                let av = eval_spec_val(program, func, &arm.body, &arm_state, entry_state, ret_val)?;
+                arm_vals.push((arm_cond, av));
+            }
+            if arm_vals.is_empty() {
+                return Ok(SymVal::Unit);
+            }
+            let mut merged = arm_vals.last().unwrap().1.clone();
+            for (cond_i, val_i) in arm_vals[..arm_vals.len() - 1].iter().rev() {
+                merged = merge_sym_val(cond_i, val_i, &merged);
+            }
+            Ok(merged)
+        }
+        MirExprKind::Forall {
+            var,
+            start,
+            end,
+            body,
+        } => {
+            let lo = eval_spec_val(program, func, start, state, entry_state, ret_val)?.as_int();
+            let hi = eval_spec_val(program, func, end, state, entry_state, ret_val)?.as_int();
+            let qname = format!("{}_q{}", func.locals[*var].name, var);
+            let qvar = SymVal::Int(Term::var(qname.clone()));
+            let mut inner_state = state.clone();
+            inner_state.locals.insert(*var, qvar.clone());
+            let mut inner_entry = entry_state.clone();
+            inner_entry.locals.insert(*var, qvar);
+            let body_f =
+                eval_spec_bool_with_fn(program, func, body, &inner_state, &inner_entry, ret_val)?;
+            Ok(SymVal::Bool(Formula::Forall {
+                var: qname,
+                lo,
+                hi,
+                body: Box::new(body_f),
+            }))
         }
         MirExprKind::Block(b) => {
             if let Some(t) = &b.tail {
@@ -1751,7 +2236,56 @@ fn merge_sym_val(cond: &Formula, then_v: &SymVal, else_v: &SymVal) -> SymVal {
                 .map(|(a, b)| merge_sym_val(cond, a, b))
                 .collect(),
         ),
+        (
+            SymVal::Enum {
+                enum_id: e1,
+                tag: t1,
+                payload: p1,
+            },
+            SymVal::Enum {
+                enum_id: e2,
+                tag: t2,
+                payload: p2,
+            },
+        ) if e1 == e2 => SymVal::Enum {
+            enum_id: *e1,
+            tag: if t1 == t2 {
+                t1.clone()
+            } else {
+                Term::Ite(
+                    Box::new(cond.clone()),
+                    Box::new(t1.clone()),
+                    Box::new(t2.clone()),
+                )
+            },
+            payload: Box::new(match (p1.as_ref(), p2.as_ref()) {
+                (SymVal::Unit, other) | (other, SymVal::Unit) => other.clone(),
+                (a, b) => merge_sym_val(cond, a, b),
+            }),
+        },
         _ => then_v.clone(),
+    }
+}
+
+fn pattern_match_formula(pattern: &MirPattern, scrut: &SymVal) -> Formula {
+    match pattern {
+        MirPattern::Wildcard => Formula::True,
+        MirPattern::IntLit(v) => Formula::Eq(scrut.as_int(), Term::Const(*v as i128)),
+        MirPattern::UsizeLit(v) => Formula::Eq(scrut.as_int(), Term::Const(*v as i128)),
+        MirPattern::BoolLit(b) => {
+            if *b {
+                scrut.as_bool()
+            } else {
+                Formula::not(scrut.as_bool())
+            }
+        }
+        MirPattern::Variant { tag, .. } => {
+            let tag_term = match scrut {
+                SymVal::Enum { tag: t, .. } => t.clone(),
+                _ => scrut.as_int(),
+            };
+            Formula::Eq(tag_term, Term::Const(*tag as i128))
+        }
     }
 }
 
@@ -1767,9 +2301,14 @@ fn collect_modified_locals_block(block: &MirBlock, out: &mut BTreeSet<LocalId>) 
                 collect_modified_locals_place(place, out);
                 collect_modified_locals_expr(value, out);
             }
-            MirStmt::While { cond, body, .. } => {
+            MirStmt::While {
+                cond, body, step, ..
+            } => {
                 collect_modified_locals_expr(cond, out);
                 collect_modified_locals_block(body, out);
+                if let Some(s) = step {
+                    collect_modified_locals_block(s, out);
+                }
             }
             MirStmt::Return { value, .. } => {
                 if let Some(v) = value {
@@ -1777,7 +2316,10 @@ fn collect_modified_locals_block(block: &MirBlock, out: &mut BTreeSet<LocalId>) 
                 }
             }
             MirStmt::Expr(e) => collect_modified_locals_expr(e, out),
-            MirStmt::Assert { .. } | MirStmt::Assume { .. } => {}
+            MirStmt::Break { .. }
+            | MirStmt::Continue { .. }
+            | MirStmt::Assert { .. }
+            | MirStmt::Assume { .. } => {}
         }
     }
     if let Some(t) = &block.tail {
@@ -1831,6 +2373,30 @@ fn collect_modified_locals_expr(expr: &MirExpr, out: &mut BTreeSet<LocalId>) {
             for f in fields {
                 collect_modified_locals_expr(f, out);
             }
+        }
+        MirExprKind::EnumLit { payload, .. } => {
+            if let Some(p) = payload {
+                collect_modified_locals_expr(p, out);
+            }
+        }
+        MirExprKind::Match { scrutinee, arms } => {
+            collect_modified_locals_expr(scrutinee, out);
+            for arm in arms {
+                if let MirPattern::Variant {
+                    binding: Some(lid), ..
+                } = arm.pattern
+                {
+                    out.insert(lid);
+                }
+                collect_modified_locals_expr(&arm.body, out);
+            }
+        }
+        MirExprKind::Forall {
+            start, end, body, ..
+        } => {
+            collect_modified_locals_expr(start, out);
+            collect_modified_locals_expr(end, out);
+            collect_modified_locals_expr(body, out);
         }
         MirExprKind::Binary { lhs, rhs, .. } => {
             collect_modified_locals_expr(lhs, out);

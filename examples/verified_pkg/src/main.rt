@@ -1,0 +1,109 @@
+// Entry point for the `verified_pkg` multi-file Rattle-ARM package.
+// Run with:
+//   rattlec check examples/verified_pkg
+//   rattlec test  examples/verified_pkg
+//   rattlec run   examples/verified_pkg
+
+mod algo;
+
+use algo::*;
+use std::option::OptionUsize;
+use std::slice::*;
+
+fn print_grade(label: str, g: Grade) {
+    print_str(label);
+    match g {
+        Grade::Fail => {
+            print_str("Fail (points=");
+            print_i64(g.points());
+            println_str(")");
+        }
+        Grade::Pass(s) => {
+            print_str("Pass(");
+            print_i64(s);
+            print_str(") (points=");
+            print_i64(g.points());
+            println_str(")");
+        }
+        Grade::Honors(s) => {
+            print_str("Honors(");
+            print_i64(s);
+            print_str(") (points=");
+            print_i64(g.points());
+            println_str(")");
+        }
+    }
+}
+
+fn main() {
+    let mut buf: [i64; WINDOW] = [0; WINDOW];
+    init_buffer(&mut buf, 7);
+    assert { buf[0] == 7 && buf[5] == 7 };
+    print_str("init_buffer sum = ");
+    println_i64(sum_i64(&buf));
+
+    let mut scores: [i64; WINDOW] = [-5, 58, 74, 88, 95, 112];
+    let total = normalize_and_sum(&mut scores);
+    print_str("normalized total = ");
+    println_i64(total);
+
+    let g1 = classify_score(scores[1]);
+    let g2 = classify_score(scores[2]);
+    let g5 = classify_score(scores[5]);
+    print_grade("grade[1]: ", g1);
+    print_grade("grade[2]: ", g2);
+    print_grade("grade[5]: ", g5);
+
+    let hit = binary_search(&scores, 88);
+    match hit {
+        OptionUsize::Some(idx) => {
+            print_str("found 88 at index ");
+            println_usize(idx);
+        }
+        OptionUsize::None => {
+            println_str("88 not found");
+        }
+    }
+
+    let miss = binary_search(&scores, 42);
+    match miss {
+        OptionUsize::Some(idx) => {
+            print_str("found 42 at index ");
+            println_usize(idx);
+        }
+        OptionUsize::None => {
+            println_str("42 not found");
+        }
+    }
+}
+
+#[test]
+fn test_end_to_end_pipeline() {
+    let mut buf: [i64; WINDOW] = [0; WINDOW];
+    init_buffer(&mut buf, 7);
+    assert { buf[0] == 7 && buf[5] == 7 };
+    assert_eq_i64(sum_i64(&buf), 42);
+
+    let mut scores: [i64; WINDOW] = [-5, 58, 74, 88, 95, 112];
+    let total = normalize_and_sum(&mut scores);
+    assert_eq_i64(total, 415);
+    assert_eq_bool(is_sorted_i64(&scores), true);
+
+    let g1 = classify_score(scores[1]);
+    let g2 = classify_score(scores[2]);
+    let g5 = classify_score(scores[5]);
+    assert_eq_i64(g1.points(), 0);
+    assert_eq_i64(g2.points(), 74);
+    assert_eq_i64(g5.points(), 110);
+
+    let hit = binary_search(&scores, 88);
+    let idx: usize = match hit {
+        OptionUsize::Some(i) => i,
+        OptionUsize::None => 999,
+    };
+    assert_eq_usize(idx, 3);
+
+    let miss = binary_search(&scores, 42);
+    assert_eq_bool(miss.is_some(), false);
+    runtime_assert(total == sum_i64(&scores));
+}

@@ -1,19 +1,26 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use rattle_arm::target::Target;
-use rattle_arm::{CompileOptions, build_executable, check_source, compile_source};
+use rattle_arm::{
+    CompileOptions, build_executable, build_test_executable, cert, check_source_with_dir,
+    compile_source, fmt, lsp, project,
+};
 
 fn usage() -> &'static str {
-    "rattlec — Rattle-ARM Verified Systems Language Compiler (ARM64 & x86-64)\n\
+    "rattlec — Rattle-ARM Verified Systems Language Compiler & Toolchain (ARM64 & x86-64)\n\
 \n\
 USAGE:\n\
-  rattlec check <file.rt> [--unproved]\n\
-  rattlec build <file.rt> [-o <out>] [--target <triple>] [--obj] [--unproved]\n\
-  rattlec run   <file.rt> [--unproved] [--verbose]\n\
-  rattlec emit-mir <file.rt> [--unproved]\n\
-  rattlec emit-asm <file.rt> [--target <triple>] [--unproved]\n\
-  rattlec targets\n\
+  rattlec new   <name>                                         Scaffold a new Rattle-ARM project\n\
+  rattlec check [<file.rt>] [--unproved] [--emit-cert <json>]  Verify contracts and types\n\
+  rattlec build [<file.rt>] [-o <out>] [--target <triple>] [--obj] [-O|--opt|--release] [--unproved] [--emit-cert <json>]\n\
+  rattlec run   [<file.rt>] [-O|--opt|--release] [--unproved] [--verbose]\n\
+  rattlec test  [<file.rt>] [-O|--opt|--release] [--unproved] [--verbose]\n\
+  rattlec fmt   [<files.rt>...] [--check]                      Format .rt source files\n\
+  rattlec lsp                                                  Start Language Server (stdio JSON-RPC)\n\
+  rattlec emit-mir [<file.rt>] [-O|--opt] [--unproved]         Print CFG MIR\n\
+  rattlec emit-asm [<file.rt>] [--target <triple>] [-O|--opt] [--unproved]\n\
+  rattlec targets                                              List supported target triples\n\
 \n\
 TARGETS:\n\
   aarch64-apple-darwin         macOS ARM64 (Apple Silicon)\n\
@@ -38,22 +45,55 @@ fn run_cli() -> Result<ExitCode, String> {
         print!("{}", usage());
         return Ok(ExitCode::SUCCESS);
     }
+    if matches!(args[0].as_str(), "-V" | "--version" | "version") {
+        println!("rattlec {}", env!("CARGO_PKG_VERSION"));
+        return Ok(ExitCode::SUCCESS);
+    }
 
     let cmd = args[0].as_str();
-    if cmd == "targets" {
-        let host = Target::host().map(|t| t.triple()).unwrap_or("unknown");
-        println!("Host target: {host}");
-        println!("Supported targets:");
-        for t in Target::ALL {
-            println!("  - {}", t.triple());
+    match cmd {
+        "targets" => {
+            let host = Target::host().map(|t| t.triple()).unwrap_or("unknown");
+            println!("Host target: {host}");
+            println!("Supported targets:");
+            for t in Target::ALL {
+                println!("  - {}", t.triple());
+            }
+            return Ok(ExitCode::SUCCESS);
         }
-        return Ok(ExitCode::SUCCESS);
+        "lsp" => {
+            lsp::run_lsp()?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        "new" => {
+            let name = args
+                .get(1)
+                .ok_or_else(|| "missing project name: usage `rattlec new <name>`".to_string())?;
+            let cwd = std::env::current_dir().map_err(|e| format!("failed to read cwd: {e}"))?;
+            let created = project::scaffold_new_project(&cwd, name)?;
+            println!(
+                "Created Rattle-ARM project '{}' at {}",
+                name,
+                created.display()
+            );
+            println!("Next steps:");
+            println!("  cd {name}");
+            println!("  rattlec test");
+            println!("  rattlec run");
+            return Ok(ExitCode::SUCCESS);
+        }
+        "fmt" => {
+            return run_fmt(&args[1..]);
+        }
+        _ => {}
     }
 
     let mut file: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
     let mut target_arg: Option<String> = None;
+    let mut cert_path: Option<PathBuf> = None;
     let mut unproved = false;
+    let mut optimize = false;
     let mut emit_obj = false;
     let mut verbose = false;
 
@@ -74,7 +114,15 @@ fn run_cli() -> Result<ExitCode, String> {
                 }
                 target_arg = Some(args[i].clone());
             }
+            "--emit-cert" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("missing value after --emit-cert".to_string());
+                }
+                cert_path = Some(PathBuf::from(&args[i]));
+            }
             "--unproved" => unproved = true,
+            "-O" | "--opt" | "--release" => optimize = true,
             "--obj" => emit_obj = true,
             "-v" | "--verbose" => verbose = true,
             flag if flag.starts_with('-') => {
@@ -90,23 +138,66 @@ fn run_cli() -> Result<ExitCode, String> {
         i += 1;
     }
 
-    let file = file.ok_or_else(|| format!("missing input .rt source file\n\n{}", usage()))?;
+    // Resolve input file: explicit `.rt` path, or discover `rattle.toml` in current/parent directory
+    let (file, project_cfg) = match file {
+        Some(f) => {
+            if f.is_dir() {
+                let manifest = f.join("rattle.toml");
+                let cfg = project::load_manifest(&manifest)?;
+                let entry = cfg.root_dir.join(&cfg.entry);
+                (entry, Some(cfg))
+            } else {
+                (f, None)
+            }
+        }
+        None => {
+            let cwd = std::env::current_dir().map_err(|e| format!("failed to read cwd: {e}"))?;
+            let cfg = project::discover_project(&cwd).ok_or_else(|| {
+                format!(
+                    "missing input .rt source file and no rattle.toml found\n\n{}",
+                    usage()
+                )
+            })?;
+            let entry = cfg.root_dir.join(&cfg.entry);
+            (entry, Some(cfg))
+        }
+    };
+
+    if let Some(ref pcfg) = project_cfg
+        && pcfg.opt
+    {
+        optimize = true;
+    }
+
     let source = std::fs::read_to_string(&file)
         .map_err(|e| format!("failed to read '{}': {e}", file.display()))?;
     let filename = file.to_string_lossy().to_string();
+    let base_dir = file.parent().map(Path::to_path_buf);
 
     let target = match target_arg {
         Some(t) => Target::parse(&t)?,
         None => Target::host()?,
     };
-    let opts = CompileOptions { target, unproved };
+    let opts = CompileOptions {
+        target,
+        unproved,
+        optimize,
+        base_dir: base_dir.clone(),
+    };
 
     match cmd {
         "check" => {
-            let (_, report) =
-                check_source(&source, unproved).map_err(|d| d.render(&filename, &source))?;
+            let (_, report) = check_source_with_dir(&source, base_dir.as_deref(), unproved)
+                .map_err(|d| d.render(&filename, &source))?;
             if let Some(rep) = report {
                 print!("{}", rep.render());
+                if let Some(cp) = cert_path {
+                    let json = cert::render_certificate_json(&filename, &source, target, &rep);
+                    std::fs::write(&cp, json).map_err(|e| {
+                        format!("failed to write certificate '{}': {e}", cp.display())
+                    })?;
+                    println!("Wrote verification certificate -> {}", cp.display());
+                }
             } else {
                 println!("Type-check succeeded (proofs skipped via --unproved).");
             }
@@ -126,7 +217,11 @@ fn run_cli() -> Result<ExitCode, String> {
         }
         "build" => {
             let out_path = output.unwrap_or_else(|| {
-                let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("a.out");
+                let stem = project_cfg
+                    .as_ref()
+                    .map(|p| p.name.as_str())
+                    .or_else(|| file.file_stem().and_then(|s| s.to_str()))
+                    .unwrap_or("a.out");
                 if emit_obj {
                     PathBuf::from(format!("{stem}.o"))
                 } else {
@@ -135,8 +230,15 @@ fn run_cli() -> Result<ExitCode, String> {
             });
             let artifact = build_executable(&source, &out_path, &opts, emit_obj)
                 .map_err(|d| d.render(&filename, &source))?;
-            if let Some(rep) = artifact.report {
+            if let Some(rep) = &artifact.report {
                 print!("{}", rep.render());
+                if let Some(cp) = cert_path {
+                    let json = cert::render_certificate_json(&filename, &source, target, rep);
+                    std::fs::write(&cp, json).map_err(|e| {
+                        format!("failed to write certificate '{}': {e}", cp.display())
+                    })?;
+                    println!("Wrote verification certificate -> {}", cp.display());
+                }
             }
             println!(
                 "Built {} for {} -> {}",
@@ -151,6 +253,8 @@ fn run_cli() -> Result<ExitCode, String> {
             let run_opts = CompileOptions {
                 target: host,
                 unproved,
+                optimize,
+                base_dir,
             };
             let exe_path = std::env::temp_dir().join(format!(
                 "rattle_run_{}_{}",
@@ -170,6 +274,103 @@ fn run_cli() -> Result<ExitCode, String> {
             let code = status.code().unwrap_or(1) as u8;
             Ok(ExitCode::from(code))
         }
+        "test" => {
+            let host = Target::host()?;
+            let test_opts = CompileOptions {
+                target: host,
+                unproved,
+                optimize,
+                base_dir,
+            };
+            let exe_path = std::env::temp_dir().join(format!(
+                "rattle_test_{}_{}",
+                std::process::id(),
+                file.file_stem().and_then(|s| s.to_str()).unwrap_or("suite")
+            ));
+            let artifact = build_test_executable(&source, &exe_path, &test_opts)
+                .map_err(|d| d.render(&filename, &source))?;
+            if verbose && let Some(rep) = artifact.report {
+                eprint!("{}", rep.render());
+            }
+            if artifact.mir.test_fns.is_empty() {
+                let _ = std::fs::remove_file(&exe_path);
+                println!("running 0 tests\n\ntest result: ok. 0 passed; 0 failed");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let status = Command::new(&exe_path).status().map_err(|e| {
+                let _ = std::fs::remove_file(&exe_path);
+                format!(
+                    "failed to execute test runner '{}': {e}",
+                    exe_path.display()
+                )
+            })?;
+            let _ = std::fs::remove_file(&exe_path);
+            let code = status.code().unwrap_or(1) as u8;
+            Ok(ExitCode::from(code))
+        }
         other => Err(format!("unknown subcommand '{other}'\n\n{}", usage())),
+    }
+}
+
+fn run_fmt(args: &[String]) -> Result<ExitCode, String> {
+    let mut check_only = false;
+    let mut files = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "--check" => check_only = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for 'rattlec fmt'"));
+            }
+            path => files.push(PathBuf::from(path)),
+        }
+    }
+
+    if files.is_empty() {
+        let cwd = std::env::current_dir().map_err(|e| format!("failed to read cwd: {e}"))?;
+        if let Some(pcfg) = project::discover_project(&cwd) {
+            collect_rt_files(&pcfg.root_dir.join("src"), &mut files);
+        } else {
+            return Err("no .rt files specified and no rattle.toml project found".to_string());
+        }
+    }
+
+    let mut unformatted = Vec::new();
+    for path in files {
+        let src = std::fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+        let fname = path.to_string_lossy().to_string();
+        let formatted = fmt::format_source(&src).map_err(|d| d.render(&fname, &src))?;
+        if formatted != src {
+            if check_only {
+                unformatted.push(path);
+            } else {
+                std::fs::write(&path, formatted)
+                    .map_err(|e| format!("failed to write '{}': {e}", path.display()))?;
+                println!("formatted {}", path.display());
+            }
+        }
+    }
+
+    if check_only && !unformatted.is_empty() {
+        for p in unformatted {
+            eprintln!("unformatted: {}", p.display());
+        }
+        return Ok(ExitCode::from(1));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn collect_rt_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
+        if p.is_dir() {
+            collect_rt_files(&p, out);
+        } else if p.extension().is_some_and(|e| e == "rt") {
+            out.push(p);
+        }
     }
 }
