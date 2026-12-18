@@ -1000,7 +1000,18 @@ impl Parser {
                 TokenKind::Assert => stmts.push(self.parse_assert_stmt()?),
                 TokenKind::Assume => stmts.push(self.parse_assume_stmt()?),
                 _ => {
-                    let expr = self.parse_expr()?;
+                    let lhs = self.parse_unary()?;
+                    let ended_with_rbrace =
+                        self.pos > 0 && self.tokens[self.pos - 1].kind == TokenKind::RBrace;
+                    let expr = if ended_with_rbrace
+                        && matches!(
+                            lhs.kind,
+                            ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Block(_)
+                        ) {
+                        lhs
+                    } else {
+                        self.parse_bp_with_lhs(lhs, 1)?
+                    };
                     if let Some(assign_op) = self.eat_assign_op() {
                         let value = self.parse_expr()?;
                         let semi = self.expect(&TokenKind::Semi, "';' after assignment")?.span;
@@ -1211,8 +1222,11 @@ impl Parser {
     }
 
     fn parse_bp(&mut self, min_bp: u8) -> Result<Expr, Diagnostic> {
-        let mut lhs = self.parse_unary()?;
+        let lhs = self.parse_unary()?;
+        self.parse_bp_with_lhs(lhs, min_bp)
+    }
 
+    fn parse_bp_with_lhs(&mut self, mut lhs: Expr, min_bp: u8) -> Result<Expr, Diagnostic> {
         loop {
             if self.check(&TokenKind::As) {
                 let l_bp = 17;

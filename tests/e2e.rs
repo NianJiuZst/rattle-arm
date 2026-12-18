@@ -2491,3 +2491,79 @@ fn main() {
         "expected div check eliminated after exit(7):\n{stdout}"
     );
 }
+
+#[test]
+fn block_ended_control_flow_terminates_stmt_before_deref_d9() {
+    let src = r#"
+fn break_then_deref(x: &mut i64, flag: bool)
+    requires { *x == 0 }
+{
+    let mut i: usize = 0;
+    while i < 1 {
+        *x = 1;
+        if flag {
+            break;
+        }
+        *x = 0;
+        i += 1;
+    }
+}
+
+fn if_then_tail_deref(flag: bool) -> i64 {
+    let a: i64 = 1;
+    let b: i64 = 2;
+    let mut r = &a;
+    if flag {
+        r = &b;
+    }
+    *r
+}
+
+fn if_then_tail_deref_same_line(flag: bool) -> i64 {
+    let a: i64 = 1;
+    let b: i64 = 2;
+    let mut r = &a;
+    if flag { r = &b; } *r
+}
+
+fn while_then_deref(x: &mut i64) {
+    let mut i: usize = 0;
+    while i < 2 { i += 1; } *x = 5;
+}
+
+fn match_then_deref(x: &mut i64, k: i64) {
+    match k {
+        0 => { *x = 1; },
+        _ => { *x = 2; },
+    } *x = 9;
+}
+
+fn expr_positions_still_work(c: bool) -> i64
+    ensures { c ==> result == 6 }
+    ensures { !c ==> result == 9 }
+{
+    let v = if c { 1 } else { 2 } + 3;
+    let w = (if c { 2 } else { 3 }) * 3;
+    if c { let _ = v; } (if c { 2 } else { 3 }) * 3 + (w - w)
+}
+
+fn main() {
+    let mut x: i64 = 0;
+    break_then_deref(&mut x, false);
+    assert_eq_i64(x, 0);
+    assert_eq_i64(if_then_tail_deref(true), 2);
+    assert_eq_i64(if_then_tail_deref(false), 1);
+    assert_eq_i64(if_then_tail_deref_same_line(true), 2);
+    while_then_deref(&mut x);
+    assert_eq_i64(x, 5);
+    match_then_deref(&mut x, 0);
+    assert_eq_i64(x, 9);
+    assert_eq_i64(expr_positions_still_work(true), 6);
+    assert_eq_i64(expr_positions_still_work(false), 9);
+}
+"#;
+    for opt in [false, true] {
+        let (code, _, stderr) = run_source_native("d9_stmt_boundary", src, false, opt);
+        assert_eq!(code, 0, "opt={opt}, stderr: {stderr}");
+    }
+}
