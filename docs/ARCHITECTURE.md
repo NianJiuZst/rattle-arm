@@ -169,7 +169,7 @@ Runtime responsibilities:
 - **Heap & Strings**: `__rt_alloc` (`calloc`, exits `104` on OOM), `__rt_realloc` (exits `104` on OOM), `__rt_free`, `__rt_memcpy` (`memmove`), `__rt_memcpy_at` (overflow-checked offset `memmove`), `__rt_str_eq`, `__rt_str_hash` (FNV-1a), `__rt_i64_format`.
 - **I/O & Floats**: `__rt_print_f64` (`%.6g`), `__rt_eprint_str`, `__rt_stdin_read_line` (handles `EINTR`, strips `\r\n`).
 - **Filesystem (`std::fs`)**: `__rt_fs_write`, `__rt_fs_append` (both `fflush` + `fsync` + `fclose`), `__rt_fs_read_alloc`, `__rt_fs_exists`, `__rt_fs_remove`, `__rt_fs_rename`.
-- **IPv4 TCP (`std::net`)**: `__rt_tcp_listen` (`SO_REUSEADDR`), `__rt_tcp_local_port`, `__rt_tcp_accept`, `__rt_tcp_connect`, `__rt_tcp_write`, `__rt_tcp_read`, `__rt_tcp_close` (uses `SO_NOSIGPIPE` on macOS and `MSG_NOSIGNAL` on Linux, retries on `EINTR`).
+- **IPv4 TCP (`std::net`)**: `__rt_tcp_listen` (`SO_REUSEADDR`, backlog `128`), `__rt_tcp_local_port`, `__rt_tcp_accept` / `__rt_tcp_accept_timeout` (`poll(2)`), `__rt_tcp_connect`, `__rt_tcp_write`, `__rt_tcp_read`, `__rt_tcp_close`, `__rt_tcp_set_timeout_ms` (`SO_RCVTIMEO`/`SO_SNDTIMEO`, uses `SO_NOSIGPIPE` on macOS and `MSG_NOSIGNAL` on Linux, retries on `EINTR`).
 
 ---
 

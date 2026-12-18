@@ -1285,15 +1285,17 @@ pub fn rename(from: str, to: str) -> bool {
 pub const STD_NET: &str = r#"
 use std::option::Option;
 use std::string::String;
+use std::vec::Vec;
 
 extern "C" {
     fn __rt_tcp_listen(host: HeapPtr<u8>, hlen: usize, port: i64) -> i64;
     fn __rt_tcp_local_port(fd: i64) -> i64;
-    fn __rt_tcp_accept(listener_fd: i64) -> i64;
+    fn __rt_tcp_accept_timeout(listener_fd: i64, timeout_ms: i64) -> i64;
     fn __rt_tcp_connect(host: HeapPtr<u8>, hlen: usize, port: i64) -> i64;
     fn __rt_tcp_write(fd: i64, buf: HeapPtr<u8>, len: usize) -> i64;
     fn __rt_tcp_read(fd: i64, buf: HeapPtr<u8>, cap: usize) -> i64;
     fn __rt_tcp_close(fd: i64) -> i64;
+    fn __rt_tcp_set_timeout_ms(fd: i64, is_send: i64, ms: i64) -> i64;
 }
 
 pub struct TcpStream {
@@ -1311,9 +1313,23 @@ impl TcpStream {
         }
     }
 
+    pub fn set_read_timeout_ms(&self, ms: i64) -> bool {
+        let rc = unsafe { __rt_tcp_set_timeout_ms(self.fd, 0, ms) };
+        rc != 0
+    }
+
+    pub fn set_write_timeout_ms(&self, ms: i64) -> bool {
+        let rc = unsafe { __rt_tcp_set_timeout_ms(self.fd, 1, ms) };
+        rc != 0
+    }
+
     pub fn write_str(&self, data: str) -> i64 {
         let dp = unsafe { str_ptr(data) };
         unsafe { __rt_tcp_write(self.fd, dp, len(data)) }
+    }
+
+    pub fn write_bytes(&self, data: &Vec<u8>) -> i64 {
+        unsafe { __rt_tcp_write(self.fd, data.as_ptr(), data.len()) }
     }
 
     pub fn read_string(&self, max_bytes: usize) -> String {
@@ -1330,6 +1346,31 @@ impl TcpStream {
         String::from_raw_parts(buf, got, max_bytes)
     }
 
+    pub fn read_bytes(&self, max_bytes: usize) -> Option<Vec<u8>> {
+        if self.fd < 0 {
+            return Option::<Vec<u8>>::None;
+        }
+        if max_bytes == 0 {
+            return Option::<Vec<u8>>::Some(Vec::<u8>::new());
+        }
+        let buf = unsafe { heap_alloc::<u8>(max_bytes) };
+        let n = unsafe { __rt_tcp_read(self.fd, buf, max_bytes) };
+        if n < 0 {
+            unsafe { heap_free::<u8>(buf); };
+            return Option::<Vec<u8>>::None;
+        }
+        if n == 0 {
+            unsafe { heap_free::<u8>(buf); };
+            return Option::<Vec<u8>>::Some(Vec::<u8>::new());
+        }
+        let got: usize = n as usize;
+        if got > max_bytes {
+            unsafe { heap_free::<u8>(buf); };
+            return Option::<Vec<u8>>::None;
+        }
+        Option::<Vec<u8>>::Some(Vec::<u8>::from_raw_parts(buf, got, max_bytes))
+    }
+
     pub fn close(&mut self) {
         if self.fd >= 0 {
             unsafe { __rt_tcp_close(self.fd); };
@@ -1340,6 +1381,7 @@ impl TcpStream {
 
 pub struct TcpListener {
     fd: i64,
+    accept_timeout_ms: i64,
 }
 
 impl TcpListener {
@@ -1349,7 +1391,7 @@ impl TcpListener {
         if fd < 0 {
             Option::<TcpListener>::None
         } else {
-            Option::<TcpListener>::Some(TcpListener { fd: fd })
+            Option::<TcpListener>::Some(TcpListener { fd: fd, accept_timeout_ms: 0 })
         }
     }
 
@@ -1357,8 +1399,16 @@ impl TcpListener {
         unsafe { __rt_tcp_local_port(self.fd) }
     }
 
+    pub fn set_accept_timeout_ms(&mut self, ms: i64) -> bool {
+        if self.fd < 0 || ms < 0 {
+            return false;
+        }
+        self.accept_timeout_ms = ms;
+        true
+    }
+
     pub fn accept(&self) -> Option<TcpStream> {
-        let fd = unsafe { __rt_tcp_accept(self.fd) };
+        let fd = unsafe { __rt_tcp_accept_timeout(self.fd, self.accept_timeout_ms) };
         if fd < 0 {
             Option::<TcpStream>::None
         } else {

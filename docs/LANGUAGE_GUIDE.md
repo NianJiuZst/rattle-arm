@@ -633,14 +633,17 @@ Durable POSIX file operations (`write_*` and `append_*` verify `fwrite`, `fflush
 #### `std::net`
 POSIX IPv4 TCP networking (`"localhost"` maps to `"127.0.0.1"`; `SO_NOSIGPIPE` on macOS / `MSG_NOSIGNAL` on Linux):
 - `pub struct TcpListener`:
-  - `TcpListener::bind(host: str, port: i64) -> Option<TcpListener>` (pass `port = 0` for an ephemeral port)
+  - `TcpListener::bind(host: str, port: i64) -> Option<TcpListener>` (pass `port = 0` for an ephemeral port; `listen` backlog `128`)
   - `local_port(&self) -> i64`
-  - `accept(&self) -> Option<TcpStream>`
+  - `set_accept_timeout_ms(&mut self, ms: i64) -> bool` (POSIX `poll(2)` before `accept`; `0` clears, `< 0` returns `false`)
+  - `accept(&self) -> Option<TcpStream>` (returns `None` on error or accept timeout)
   - `close(&mut self)` (idempotent)
 - `pub struct TcpStream`:
   - `TcpStream::connect(host: str, port: i64) -> Option<TcpStream>`
-  - `write_str(&self, data: str) -> i64` (bytes written, or `-1` on error)
+  - `set_read_timeout_ms(&self, ms: i64) -> bool` / `set_write_timeout_ms(&self, ms: i64) -> bool`
+  - `write_str(&self, data: str) -> i64` / `write_bytes(&self, data: &Vec<u8>) -> i64` (bytes written, or `-1` on error)
   - `read_string(&self, max_bytes: usize) -> String`
+  - `read_bytes(&self, max_bytes: usize) -> Option<Vec<u8>>` (`Some(empty Vec)` on clean EOF or `max_bytes == 0`; `None` on timeout or error)
   - `close(&mut self)` (idempotent)
 
 #### `std::process`

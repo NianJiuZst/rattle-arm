@@ -13,12 +13,14 @@ pub const RT_RUNTIME_C: &str = r#"#if !defined(__APPLE__) && !defined(_POSIX_C_S
 #include <inttypes.h>
 #include <limits.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -575,7 +577,7 @@ int64_t __rt_tcp_listen(const uint8_t *host, uint64_t hlen, int64_t port) {
         close(fd);
         return -1;
     }
-    if (listen(fd, 16) < 0) {
+    if (listen(fd, 128) < 0) {
         close(fd);
         return -1;
     }
@@ -598,9 +600,26 @@ int64_t __rt_tcp_local_port(int64_t fd) {
     return (int64_t)ntohs(addr.sin_port);
 }
 
-int64_t __rt_tcp_accept(int64_t listener_fd) {
+int64_t __rt_tcp_accept_timeout(int64_t listener_fd, int64_t timeout_ms) {
     if (listener_fd < 0 || listener_fd > (int64_t)INT_MAX) {
         return -1;
+    }
+    if (timeout_ms > 0) {
+        int wait_ms = (timeout_ms > (int64_t)INT_MAX) ? INT_MAX : (int)timeout_ms;
+        struct pollfd pfd;
+        pfd.fd = (int)listener_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        for (;;) {
+            int prc = poll(&pfd, 1, wait_ms);
+            if (prc < 0 && errno == EINTR) {
+                continue;
+            }
+            if (prc <= 0) {
+                return -1;
+            }
+            break;
+        }
     }
     int cfd;
     for (;;) {
@@ -620,6 +639,10 @@ int64_t __rt_tcp_accept(int64_t listener_fd) {
     }
 #endif
     return (int64_t)cfd;
+}
+
+int64_t __rt_tcp_accept(int64_t listener_fd) {
+    return __rt_tcp_accept_timeout(listener_fd, 0);
 }
 
 int64_t __rt_tcp_connect(const uint8_t *host, uint64_t hlen, int64_t port) {
@@ -706,5 +729,16 @@ int64_t __rt_tcp_close(int64_t fd) {
         return -1;
     }
     return close((int)fd) == 0 ? 0 : -1;
+}
+
+int64_t __rt_tcp_set_timeout_ms(int64_t fd, int64_t is_send, int64_t ms) {
+    if (fd < 0 || fd > (int64_t)INT_MAX || ms < 0) {
+        return 0;
+    }
+    struct timeval tv;
+    tv.tv_sec = (time_t)(ms / 1000);
+    tv.tv_usec = (suseconds_t)((ms % 1000) * 1000);
+    int opt = is_send ? SO_SNDTIMEO : SO_RCVTIMEO;
+    return setsockopt((int)fd, SOL_SOCKET, opt, &tv, (socklen_t)sizeof(tv)) == 0 ? 1 : 0;
 }
 "#;

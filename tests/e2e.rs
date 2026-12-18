@@ -2961,3 +2961,129 @@ fn main() {}
         );
     }
 }
+
+#[test]
+fn std_net_timeouts_binary_eof_and_disconnect() {
+    let src = r#"
+use std::net::{TcpListener, TcpStream};
+use std::option::Option;
+use std::vec::Vec;
+
+fn main() {
+    let lopt = TcpListener::bind("127.0.0.1", 0);
+    match lopt {
+        Option::<TcpListener>::Some(l) => {
+            let mut listener = l;
+            let port = listener.local_port();
+            assert_eq_bool(port > 0, true);
+            assert_eq_bool(listener.set_accept_timeout_ms(-1), false);
+            assert_eq_bool(listener.set_accept_timeout_ms(50), true);
+
+            // Accept timeout with no pending client returns None.
+            let no_client = listener.accept();
+            assert_eq_bool(no_client.is_none(), true);
+
+            // Connect and accept over loopback.
+            let copt = TcpStream::connect("127.0.0.1", port);
+            match copt {
+                Option::<TcpStream>::Some(c) => {
+                    let mut client = c;
+                    let sopt = listener.accept();
+                    match sopt {
+                        Option::<TcpStream>::Some(s) => {
+                            let mut server = s;
+                            assert_eq_bool(server.set_read_timeout_ms(-1), false);
+                            assert_eq_bool(server.set_read_timeout_ms(50), true);
+                            assert_eq_bool(server.set_write_timeout_ms(50), true);
+
+                            // Idle read times out -> None (distinct from EOF).
+                            let timed_out = server.read_bytes(16);
+                            assert_eq_bool(timed_out.is_none(), true);
+
+                            // Binary write/read with embedded NUL and 0xFF.
+                            let mut empty: Vec<u8> = Vec::new();
+                            assert_eq_i64(client.write_bytes(&empty), 0);
+                            empty.free();
+
+                            let mut payload: Vec<u8> = Vec::new();
+                            payload.push(0);
+                            payload.push(72);
+                            payload.push(255);
+                            assert_eq_i64(client.write_bytes(&payload), 3);
+                            payload.free();
+
+                            let zero_rd = server.read_bytes(0);
+                            match zero_rd {
+                                Option::<Vec<u8>>::Some(b) => {
+                                    let mut bv = b;
+                                    assert_eq_usize(bv.len(), 0);
+                                    bv.free();
+                                },
+                                Option::<Vec<u8>>::None => assert_eq_bool(true, false),
+                            }
+
+                            let got_opt = server.read_bytes(16);
+                            match got_opt {
+                                Option::<Vec<u8>>::Some(b) => {
+                                    let mut bv = b;
+                                    assert_eq_usize(bv.len(), 3);
+                                    if bv.len() == 3 {
+                                        assert_eq_i64(bv.at(0) as i64, 0);
+                                        assert_eq_i64(bv.at(1) as i64, 72);
+                                        assert_eq_i64(bv.at(2) as i64, 255);
+                                    }
+                                    bv.free();
+                                },
+                                Option::<Vec<u8>>::None => assert_eq_bool(true, false),
+                            }
+
+                            // Clean EOF after peer close -> Some(empty Vec).
+                            client.close();
+                            let eof_opt = server.read_bytes(16);
+                            match eof_opt {
+                                Option::<Vec<u8>>::Some(b) => {
+                                    let mut bv = b;
+                                    assert_eq_usize(bv.len(), 0);
+                                    bv.free();
+                                },
+                                Option::<Vec<u8>>::None => assert_eq_bool(true, false),
+                            }
+
+                            // Writing repeatedly after peer close returns -1 without SIGPIPE crash.
+                            let mut junk: Vec<u8> = Vec::new();
+                            let mut k: usize = 0;
+                            while k < 4096 {
+                                junk.push(65);
+                                k += 1;
+                            }
+                            let mut saw_err = false;
+                            let mut tries: usize = 0;
+                            while tries < 256 {
+                                let rc = server.write_bytes(&junk);
+                                if rc < 0 {
+                                    saw_err = true;
+                                    break;
+                                }
+                                tries += 1;
+                            }
+                            junk.free();
+                            assert_eq_bool(saw_err, true);
+                            server.close();
+                        },
+                        Option::<TcpStream>::None => assert_eq_bool(true, false),
+                    }
+                    client.close();
+                },
+                Option::<TcpStream>::None => assert_eq_bool(true, false),
+            }
+            listener.close();
+        },
+        Option::<TcpListener>::None => assert_eq_bool(true, false),
+    }
+}
+"#;
+    for opt in [false, true] {
+        let (code, _, stderr) = run_source_native("r4_net_timeouts", src, false, opt);
+        assert_eq!(code, 0, "opt={opt}, stderr: {stderr}");
+    }
+}
