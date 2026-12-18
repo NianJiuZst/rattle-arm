@@ -1745,6 +1745,11 @@ pub fn sleep_ms(ms: i64) {
 }
 "#;
 
+pub const STD_MODULE_NAMES: &[&str] = &[
+    "option", "math", "mem", "slice", "vec", "string", "map", "env", "io", "fs", "net", "process",
+    "time",
+];
+
 pub fn get_std_module(name: &str) -> Option<&'static str> {
     match name {
         "option" => Some(STD_OPTION),

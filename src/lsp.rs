@@ -1,10 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use crate::ast::{Item, Program};
+use crate::ast::{Block, Expr, ExprKind, Item, Program, StmtKind, TypeExpr, TypeExprKind};
 use crate::cert::escape_json_str;
 use crate::span::{Diagnostic, Span};
+use crate::stdlib::{STD_MODULE_NAMES, get_std_module};
 use crate::verifier::{FnVerifySummary, VerificationReport};
 
 /// Runs the Rattle-ARM Language Server over stdio using LSP JSON-RPC framing.
@@ -25,11 +26,23 @@ pub fn run_lsp_io<R: BufRead, W: Write>(mut reader: R, mut writer: W) -> Result<
     Ok(())
 }
 
+#[derive(Clone)]
+struct ExternalMod {
+    name: String,
+    path: PathBuf,
+    uri: String,
+    text: String,
+    ast: Program,
+}
+
 #[derive(Default)]
 struct DocState {
     text: String,
     ast: Option<Program>,
+    last_good_ast: Option<Program>,
     report: Option<VerificationReport>,
+    ext_mods: Vec<ExternalMod>,
+    last_good_ext_mods: Vec<ExternalMod>,
 }
 
 #[derive(Default)]
@@ -63,6 +76,14 @@ impl LspServer {
                             ("textDocumentSync", Json::Int(1)),
                             ("hoverProvider", Json::Bool(true)),
                             ("documentSymbolProvider", Json::Bool(true)),
+                            ("definitionProvider", Json::Bool(true)),
+                            (
+                                "completionProvider",
+                                Json::obj(vec![(
+                                    "triggerCharacters",
+                                    Json::Array(vec![Json::str("."), Json::str(":")]),
+                                )]),
+                            ),
                         ]),
                     ),
                     (
@@ -158,6 +179,22 @@ impl LspServer {
                     write_response(writer, req_id, Json::Array(symbols))?;
                 }
             }
+            "textDocument/definition" => {
+                let result = params
+                    .and_then(|p| self.compute_definition(p))
+                    .unwrap_or(Json::Null);
+                if let Some(req_id) = id {
+                    write_response(writer, req_id, result)?;
+                }
+            }
+            "textDocument/completion" => {
+                let items = params
+                    .and_then(|p| self.compute_completion(p))
+                    .unwrap_or_default();
+                if let Some(req_id) = id {
+                    write_response(writer, req_id, Json::Array(items))?;
+                }
+            }
             _ => {
                 if let Some(req_id) = id {
                     write_error_response(
@@ -181,14 +218,34 @@ impl LspServer {
     ) -> Result<(), String> {
         let base_dir = uri_to_base_dir(uri);
         let ast = crate::parser::parse(&text).ok();
+        let ext_mods = match (&ast, base_dir.as_deref()) {
+            (Some(prog), Some(dir)) => load_external_mods(prog, dir),
+            _ => Vec::new(),
+        };
+        let (last_good_ast, last_good_ext_mods) = if ast.is_some() {
+            (ast.clone(), ext_mods.clone())
+        } else if let Some(prev) = self.docs.get(uri) {
+            (prev.last_good_ast.clone(), prev.last_good_ext_mods.clone())
+        } else {
+            (None, Vec::new())
+        };
         let (report, diagnostics) =
             match crate::check_source_with_dir(&text, base_dir.as_deref(), false) {
                 Ok((_, report)) => (report, Vec::new()),
                 Err(diag) => (None, vec![diagnostic_to_json(&text, &diag)]),
             };
 
-        self.docs
-            .insert(uri.to_string(), DocState { text, ast, report });
+        self.docs.insert(
+            uri.to_string(),
+            DocState {
+                text,
+                ast,
+                last_good_ast,
+                report,
+                ext_mods,
+                last_good_ext_mods,
+            },
+        );
         publish_diagnostics(writer, uri, diagnostics)
     }
 
@@ -263,6 +320,859 @@ impl LspServer {
         let mut symbols = Vec::new();
         collect_item_symbols(&doc.text, &ast.items, &mut symbols);
         Some(symbols)
+    }
+
+    fn compute_definition(&self, params: &Json) -> Option<Json> {
+        let uri = params
+            .get("textDocument")
+            .and_then(|td| td.get("uri"))
+            .and_then(Json::as_str)?;
+        let pos = params.get("position")?;
+        let line = pos.get("line").and_then(Json::as_u32)?;
+        let character = pos.get("character").and_then(Json::as_u32)?;
+
+        let doc = self.docs.get(uri)?;
+        let ast = doc.ast.as_ref()?;
+        let (ident, qualified) = ident_at_position(&doc.text, line, character)?;
+
+        // Check `mod foo;` click pointing directly to external module file.
+        if qualified.is_none()
+            && let Some(em) = doc.ext_mods.iter().find(|m| m.name == ident)
+            && ast
+                .items
+                .iter()
+                .any(|it| matches!(it, Item::Mod(m) if m.name == ident && m.inline_items.is_none()))
+        {
+            return Some(location_json(&em.uri, range_json((0, 0), (0, 0))));
+        }
+
+        // Resolve `path::to::sym` first (e.g. `parser::analyze_csv`, `Pair::new`).
+        if let Some(q) = &qualified {
+            let segs: Vec<&str> = q.split("::").collect();
+            if segs.len() >= 2 {
+                let first = segs[0];
+                let last = *segs.last().unwrap();
+                if let Some(em) = doc.ext_mods.iter().find(|m| m.name == first) {
+                    let target_type = (segs.len() >= 3).then_some(segs[segs.len() - 2]);
+                    if let Some(loc) =
+                        find_def_in_items(&em.uri, &em.text, &em.ast.items, last, target_type)
+                    {
+                        return Some(loc);
+                    }
+                }
+                let type_hint = segs[segs.len() - 2];
+                if let Some(loc) =
+                    find_def_in_items(uri, &doc.text, &ast.items, last, Some(type_hint))
+                {
+                    return Some(loc);
+                }
+                for em in &doc.ext_mods {
+                    if let Some(loc) =
+                        find_def_in_items(&em.uri, &em.text, &em.ast.items, last, Some(type_hint))
+                    {
+                        return Some(loc);
+                    }
+                }
+            }
+        }
+
+        // Receiver-typed method resolution inside enclosing function (e.g. `stats.foo()`).
+        let cursor_off = lsp_pos_to_byte_offset(&doc.text, line, character);
+        let recv_type = receiver_before_dot(&doc.text, line, character)
+            .and_then(|recv| infer_local_type(ast, cursor_off, &recv));
+        if let Some(ty_name) = &recv_type {
+            if let Some(loc) =
+                find_def_in_items(uri, &doc.text, &ast.items, &ident, Some(ty_name.as_str()))
+            {
+                return Some(loc);
+            }
+            for em in &doc.ext_mods {
+                if let Some(loc) = find_def_in_items(
+                    &em.uri,
+                    &em.text,
+                    &em.ast.items,
+                    &ident,
+                    Some(ty_name.as_str()),
+                ) {
+                    return Some(loc);
+                }
+            }
+        }
+
+        // Check `use mod::{sym as alias}` / `use mod::sym` / `use mod::*;` imports.
+        let (exact_imports, glob_mods) = collect_use_targets(&ast.items);
+        if let Some((mod_path, orig_name)) = exact_imports.get(&ident)
+            && let Some(em) = find_ext_mod(&doc.ext_mods, mod_path)
+            && let Some(loc) = find_def_in_items(&em.uri, &em.text, &em.ast.items, orig_name, None)
+        {
+            return Some(loc);
+        }
+
+        // Search current file definitions (functions, structs, enums, consts, methods, inline mods).
+        if let Some(loc) = find_def_in_items(uri, &doc.text, &ast.items, &ident, None) {
+            return Some(loc);
+        }
+
+        // Search glob-imported modules, then all loaded external modules.
+        for gmod in &glob_mods {
+            if let Some(em) = find_ext_mod(&doc.ext_mods, gmod)
+                && let Some(loc) = find_def_in_items(&em.uri, &em.text, &em.ast.items, &ident, None)
+            {
+                return Some(loc);
+            }
+        }
+        for em in &doc.ext_mods {
+            if let Some(loc) = find_def_in_items(&em.uri, &em.text, &em.ast.items, &ident, None) {
+                return Some(loc);
+            }
+        }
+
+        None
+    }
+
+    fn compute_completion(&self, params: &Json) -> Option<Vec<Json>> {
+        let uri = params
+            .get("textDocument")
+            .and_then(|td| td.get("uri"))
+            .and_then(Json::as_str)?;
+        let pos = params.get("position")?;
+        let line = pos.get("line").and_then(Json::as_u32)?;
+        let character = pos.get("character").and_then(Json::as_u32)?;
+
+        let doc = self.docs.get(uri)?;
+        let prefix = line_prefix_at_utf16(&doc.text, line, character)?;
+        let comp_ast = doc.ast.as_ref().or(doc.last_good_ast.as_ref());
+        let comp_ext_mods = if doc.ast.is_some() {
+            &doc.ext_mods
+        } else {
+            &doc.last_good_ext_mods
+        };
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+
+        // 1. Path completion after `::` (e.g. `std::`, `std::string::`, `parser::`, `Option::`)
+        if let Some((path_prefix, partial)) = split_colon_completion(prefix) {
+            if path_prefix == "std" {
+                for &m in STD_MODULE_NAMES {
+                    push_completion(
+                        &mut items,
+                        &mut seen,
+                        m,
+                        9,
+                        Some(&format!("std::{m}")),
+                        partial,
+                    );
+                }
+                return Some(items);
+            }
+            if let Some(std_name) = path_prefix.strip_prefix("std::")
+                && let Some(std_src) = get_std_module(std_name)
+                && let Ok(std_ast) = crate::parser::parse(std_src)
+            {
+                collect_pub_path_completions(&std_ast.items, partial, &mut items, &mut seen);
+                return Some(items);
+            }
+            let last_seg = path_prefix.rsplit("::").next().unwrap_or(path_prefix);
+            if let Some(em) = comp_ext_mods.iter().find(|m| m.name == last_seg) {
+                collect_pub_path_completions(&em.ast.items, partial, &mut items, &mut seen);
+                return Some(items);
+            }
+            if let Some(ast) = comp_ast {
+                collect_type_path_completions(&ast.items, last_seg, partial, &mut items, &mut seen);
+            }
+            for em in comp_ext_mods {
+                collect_type_path_completions(
+                    &em.ast.items,
+                    last_seg,
+                    partial,
+                    &mut items,
+                    &mut seen,
+                );
+            }
+            if let Some(ast) = comp_ast {
+                for std_mod in imported_std_modules(&ast.items) {
+                    if let Some(src) = get_std_module(&std_mod)
+                        && let Ok(sast) = crate::parser::parse(src)
+                    {
+                        collect_type_path_completions(
+                            &sast.items,
+                            last_seg,
+                            partial,
+                            &mut items,
+                            &mut seen,
+                        );
+                    }
+                }
+            }
+            return Some(items);
+        }
+
+        // 2. Member completion after `.` (struct fields + `impl` methods)
+        if let Some((recv, partial)) = split_dot_completion(prefix) {
+            let cursor_off = lsp_pos_to_byte_offset(&doc.text, line, character);
+            let recv_ty = comp_ast.and_then(|ast| infer_local_type(ast, cursor_off, recv));
+            let mut matched_any = false;
+            if let Some(ty_name) = &recv_ty {
+                if let Some(ast) = comp_ast {
+                    matched_any |= collect_member_completions(
+                        &ast.items,
+                        Some(ty_name),
+                        partial,
+                        &mut items,
+                        &mut seen,
+                    );
+                }
+                for em in comp_ext_mods {
+                    matched_any |= collect_member_completions(
+                        &em.ast.items,
+                        Some(ty_name),
+                        partial,
+                        &mut items,
+                        &mut seen,
+                    );
+                }
+                if let Some(ast) = comp_ast {
+                    for std_mod in imported_std_modules(&ast.items) {
+                        if let Some(src) = get_std_module(&std_mod)
+                            && let Ok(sast) = crate::parser::parse(src)
+                        {
+                            matched_any |= collect_member_completions(
+                                &sast.items,
+                                Some(ty_name),
+                                partial,
+                                &mut items,
+                                &mut seen,
+                            );
+                        }
+                    }
+                }
+            }
+            if !matched_any {
+                if let Some(ast) = comp_ast {
+                    collect_member_completions(&ast.items, None, partial, &mut items, &mut seen);
+                }
+                for em in comp_ext_mods {
+                    collect_member_completions(&em.ast.items, None, partial, &mut items, &mut seen);
+                }
+            }
+            return Some(items);
+        }
+
+        // 3. General identifier, type, std, keyword, and in-scope item completion
+        let partial = trailing_ident_prefix(prefix);
+        for &kw in RATTLE_KEYWORDS {
+            push_completion(&mut items, &mut seen, kw, 14, Some("keyword"), partial);
+        }
+        push_completion(
+            &mut items,
+            &mut seen,
+            "std",
+            9,
+            Some("standard library"),
+            partial,
+        );
+        for &ty in RATTLE_PRIMITIVES {
+            push_completion(
+                &mut items,
+                &mut seen,
+                ty,
+                22,
+                Some("primitive type"),
+                partial,
+            );
+        }
+        for &bi in RATTLE_BUILTINS {
+            push_completion(&mut items, &mut seen, bi, 3, Some("builtin"), partial);
+        }
+        if let Some(ast) = comp_ast {
+            collect_scope_completions(&ast.items, partial, &mut items, &mut seen);
+            let (exact_imports, glob_mods) = collect_use_targets(&ast.items);
+            for alias in exact_imports.keys() {
+                push_completion(&mut items, &mut seen, alias, 6, Some("imported"), partial);
+            }
+            for gmod in &glob_mods {
+                if let Some(em) = find_ext_mod(comp_ext_mods, gmod) {
+                    collect_pub_path_completions(&em.ast.items, partial, &mut items, &mut seen);
+                } else if let Some(std_name) = gmod.strip_prefix("std::")
+                    && let Some(src) = get_std_module(std_name)
+                    && let Ok(sast) = crate::parser::parse(src)
+                {
+                    collect_pub_path_completions(&sast.items, partial, &mut items, &mut seen);
+                }
+            }
+        }
+        for em in comp_ext_mods {
+            push_completion(&mut items, &mut seen, &em.name, 9, Some("module"), partial);
+        }
+        Some(items)
+    }
+}
+
+const RATTLE_KEYWORDS: &[&str] = &[
+    "fn",
+    "pub",
+    "mod",
+    "use",
+    "const",
+    "struct",
+    "enum",
+    "impl",
+    "extern",
+    "let",
+    "mut",
+    "if",
+    "else",
+    "match",
+    "while",
+    "for",
+    "in",
+    "break",
+    "continue",
+    "return",
+    "true",
+    "false",
+    "as",
+    "unsafe",
+    "requires",
+    "ensures",
+    "invariant",
+    "decreases",
+    "assert",
+    "assume",
+    "old",
+    "forall",
+];
+
+const RATTLE_PRIMITIVES: &[&str] = &[
+    "i64", "i32", "u32", "u8", "usize", "f64", "bool", "str", "HeapPtr",
+];
+
+const RATTLE_BUILTINS: &[&str] = &[
+    "len",
+    "print_i64",
+    "println_i64",
+    "print_usize",
+    "println_usize",
+    "print_f64",
+    "println_f64",
+    "print_bool",
+    "println_bool",
+    "print_str",
+    "println_str",
+    "assert_approx_f64",
+];
+
+fn load_external_mods(ast: &Program, base_dir: &Path) -> Vec<ExternalMod> {
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    load_external_mods_rec(&ast.items, base_dir, &mut visited, &mut out);
+    out
+}
+
+fn load_external_mods_rec(
+    items: &[Item],
+    base_dir: &Path,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<ExternalMod>,
+) {
+    for item in items {
+        let Item::Mod(m) = item else {
+            continue;
+        };
+        if let Some(inline) = &m.inline_items {
+            load_external_mods_rec(inline, base_dir, visited, out);
+            continue;
+        }
+        let file1 = base_dir.join(format!("{}.rt", m.name));
+        let file2 = base_dir.join(&m.name).join("mod.rt");
+        let (path, next_dir) = if file1.exists() {
+            (file1, base_dir.to_path_buf())
+        } else if file2.exists() {
+            (file2, base_dir.join(&m.name))
+        } else {
+            continue;
+        };
+        let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !visited.insert(key) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(child_ast) = crate::parser::parse(&text) else {
+            continue;
+        };
+        let uri = path_to_uri(&path);
+        load_external_mods_rec(&child_ast.items, &next_dir, visited, out);
+        out.push(ExternalMod {
+            name: m.name.clone(),
+            path,
+            uri,
+            text,
+            ast: child_ast,
+        });
+    }
+}
+
+fn find_ext_mod<'a>(mods: &'a [ExternalMod], mod_path: &str) -> Option<&'a ExternalMod> {
+    let tail = mod_path.rsplit("::").next().unwrap_or(mod_path);
+    mods.iter()
+        .find(|m| m.name == mod_path || m.name == tail)
+        .or_else(|| {
+            mods.iter()
+                .find(|m| m.path.file_stem().and_then(|s| s.to_str()) == Some(tail))
+        })
+}
+
+fn collect_use_targets(items: &[Item]) -> (HashMap<String, (String, String)>, Vec<String>) {
+    let mut exact = HashMap::new();
+    let mut globs = Vec::new();
+    for item in items {
+        let Item::Use(u) = item else {
+            continue;
+        };
+        if !u.group.is_empty() {
+            let prefix = u.path.join("::");
+            for g in &u.group {
+                if g.name == "*" {
+                    globs.push(prefix.clone());
+                } else {
+                    let alias = g.alias.as_deref().unwrap_or(&g.name);
+                    exact.insert(alias.to_string(), (prefix.clone(), g.name.clone()));
+                }
+            }
+        } else if u.path.last().is_some_and(|s| s == "*") && u.path.len() >= 2 {
+            globs.push(u.path[..u.path.len() - 1].join("::"));
+        } else if u.path.len() >= 2 {
+            let prefix = u.path[..u.path.len() - 1].join("::");
+            let orig = u.path.last().unwrap().clone();
+            let alias = u.alias.clone().unwrap_or_else(|| orig.clone());
+            exact.insert(alias, (prefix, orig));
+        }
+    }
+    (exact, globs)
+}
+
+fn imported_std_modules(items: &[Item]) -> Vec<String> {
+    let mut mods = Vec::new();
+    for item in items {
+        let Item::Use(u) = item else {
+            continue;
+        };
+        if u.path.first().map(String::as_str) != Some("std") {
+            continue;
+        }
+        if let Some(m) = u.path.get(1) {
+            if !mods.contains(m) {
+                mods.push(m.clone());
+            }
+        } else {
+            for g in &u.group {
+                if g.name != "*" && !mods.contains(&g.name) {
+                    mods.push(g.name.clone());
+                }
+            }
+        }
+    }
+    mods
+}
+
+fn find_def_in_items(
+    uri: &str,
+    source: &str,
+    items: &[Item],
+    name: &str,
+    target_type: Option<&str>,
+) -> Option<Json> {
+    for item in items {
+        match item {
+            Item::Impl(imp) if target_type.is_none_or(|t| t == imp.target) => {
+                for method in &imp.methods {
+                    if method.name == name {
+                        let sel =
+                            find_name_span_in(source, method.span, name).unwrap_or(method.span);
+                        return Some(location_json(uri, span_to_lsp_range(source, sel)));
+                    }
+                }
+            }
+            Item::Function(f) if target_type.is_none() && f.name == name => {
+                let sel = find_name_span_in(source, f.span, name).unwrap_or(f.span);
+                return Some(location_json(uri, span_to_lsp_range(source, sel)));
+            }
+            Item::Struct(s) if target_type.is_none() && s.name == name => {
+                let sel = find_name_span_in(source, s.span, name).unwrap_or(s.span);
+                return Some(location_json(uri, span_to_lsp_range(source, sel)));
+            }
+            Item::Enum(e) if e.name == name && target_type.is_none() => {
+                let sel = find_name_span_in(source, e.span, name).unwrap_or(e.span);
+                return Some(location_json(uri, span_to_lsp_range(source, sel)));
+            }
+            Item::Enum(e) if target_type.is_some_and(|t| t == e.name) => {
+                for v in &e.variants {
+                    if v.name == name {
+                        let sel = find_name_span_in(source, v.span, name).unwrap_or(v.span);
+                        return Some(location_json(uri, span_to_lsp_range(source, sel)));
+                    }
+                }
+            }
+            Item::Const(c) if target_type.is_none() && c.name == name => {
+                let sel = find_name_span_in(source, c.span, name).unwrap_or(c.span);
+                return Some(location_json(uri, span_to_lsp_range(source, sel)));
+            }
+            Item::ExternBlock(eb) if target_type.is_none() => {
+                for f in &eb.fns {
+                    if f.name == name {
+                        let sel = find_name_span_in(source, f.span, name).unwrap_or(f.span);
+                        return Some(location_json(uri, span_to_lsp_range(source, sel)));
+                    }
+                }
+            }
+            Item::Mod(m) => {
+                if target_type.is_none() && m.name == name {
+                    let sel = find_name_span_in(source, m.span, name).unwrap_or(m.span);
+                    return Some(location_json(uri, span_to_lsp_range(source, sel)));
+                }
+                if let Some(inline) = &m.inline_items
+                    && let Some(loc) = find_def_in_items(uri, source, inline, name, target_type)
+                {
+                    return Some(loc);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn location_json(uri: &str, range: Json) -> Json {
+    Json::obj(vec![("uri", Json::str(uri)), ("range", range)])
+}
+
+fn push_completion(
+    items: &mut Vec<Json>,
+    seen: &mut HashSet<String>,
+    label: &str,
+    kind: i64,
+    detail: Option<&str>,
+    partial: &str,
+) {
+    if !partial.is_empty() && !label.starts_with(partial) {
+        return;
+    }
+    if !seen.insert(label.to_string()) {
+        return;
+    }
+    let mut fields = vec![("label", Json::str(label)), ("kind", Json::Int(kind))];
+    if let Some(d) = detail {
+        fields.push(("detail", Json::str(d)));
+    }
+    items.push(Json::obj(fields));
+}
+
+fn collect_pub_path_completions(
+    ast_items: &[Item],
+    partial: &str,
+    out: &mut Vec<Json>,
+    seen: &mut HashSet<String>,
+) {
+    for item in ast_items {
+        match item {
+            Item::Function(f) if f.is_pub => {
+                push_completion(out, seen, &f.name, 3, Some("fn"), partial);
+            }
+            Item::Struct(s) if s.is_pub => {
+                push_completion(out, seen, &s.name, 22, Some("struct"), partial);
+            }
+            Item::Enum(e) if e.is_pub => {
+                push_completion(out, seen, &e.name, 13, Some("enum"), partial);
+            }
+            Item::Const(c) if c.is_pub => {
+                push_completion(out, seen, &c.name, 21, Some("const"), partial);
+            }
+            Item::ExternBlock(eb) => {
+                for f in &eb.fns {
+                    if f.is_pub {
+                        push_completion(out, seen, &f.name, 3, Some("extern fn"), partial);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_type_path_completions(
+    ast_items: &[Item],
+    type_name: &str,
+    partial: &str,
+    out: &mut Vec<Json>,
+    seen: &mut HashSet<String>,
+) {
+    for item in ast_items {
+        match item {
+            Item::Enum(e) if e.name == type_name => {
+                for v in &e.variants {
+                    push_completion(out, seen, &v.name, 20, Some(type_name), partial);
+                }
+            }
+            Item::Impl(imp) if imp.target == type_name => {
+                for m in &imp.methods {
+                    push_completion(out, seen, &m.name, 2, Some(type_name), partial);
+                }
+            }
+            Item::Mod(m) => {
+                if let Some(inline) = &m.inline_items {
+                    collect_type_path_completions(inline, type_name, partial, out, seen);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_member_completions(
+    ast_items: &[Item],
+    type_filter: Option<&str>,
+    partial: &str,
+    out: &mut Vec<Json>,
+    seen: &mut HashSet<String>,
+) -> bool {
+    let mut matched = false;
+    for item in ast_items {
+        match item {
+            Item::Struct(s) if type_filter.is_none_or(|t| t == s.name) => {
+                matched = true;
+                for f in &s.fields {
+                    let detail = format_type_brief(&f.ty);
+                    push_completion(out, seen, &f.name, 5, Some(&detail), partial);
+                }
+            }
+            Item::Impl(imp) if type_filter.is_none_or(|t| t == imp.target) => {
+                matched = true;
+                for m in &imp.methods {
+                    if m.params.first().is_some_and(|p| p.name == "self") {
+                        push_completion(out, seen, &m.name, 2, Some(&imp.target), partial);
+                    }
+                }
+            }
+            Item::Mod(m) => {
+                if let Some(inline) = &m.inline_items {
+                    matched |= collect_member_completions(inline, type_filter, partial, out, seen);
+                }
+            }
+            _ => {}
+        }
+    }
+    matched
+}
+
+fn collect_scope_completions(
+    ast_items: &[Item],
+    partial: &str,
+    out: &mut Vec<Json>,
+    seen: &mut HashSet<String>,
+) {
+    for item in ast_items {
+        match item {
+            Item::Function(f) => push_completion(out, seen, &f.name, 3, Some("fn"), partial),
+            Item::Struct(s) => push_completion(out, seen, &s.name, 22, Some("struct"), partial),
+            Item::Enum(e) => push_completion(out, seen, &e.name, 13, Some("enum"), partial),
+            Item::Const(c) => push_completion(out, seen, &c.name, 21, Some("const"), partial),
+            Item::Mod(m) => push_completion(out, seen, &m.name, 9, Some("mod"), partial),
+            Item::ExternBlock(eb) => {
+                for f in &eb.fns {
+                    push_completion(out, seen, &f.name, 3, Some("extern fn"), partial);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn type_base_name(ty: &TypeExpr) -> Option<String> {
+    match &ty.kind {
+        TypeExprKind::Named(n) | TypeExprKind::Generic(n, _) => {
+            Some(n.rsplit("::").next().unwrap_or(n).to_string())
+        }
+        TypeExprKind::Ref { inner, .. } => type_base_name(inner),
+        _ => None,
+    }
+}
+
+fn expr_type_name(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::StructLit { name, .. } => {
+            Some(name.rsplit("::").next().unwrap_or(name).to_string())
+        }
+        ExprKind::AssocCall { type_name, .. } => Some(
+            type_name
+                .rsplit("::")
+                .next()
+                .unwrap_or(type_name)
+                .to_string(),
+        ),
+        ExprKind::Call { callee, .. } => {
+            let (base, _) = callee.rsplit_once("::")?;
+            Some(base.rsplit("::").next().unwrap_or(base).to_string())
+        }
+        _ => None,
+    }
+}
+
+fn infer_local_type_in_block(block: &Block, cursor: usize, var: &str) -> Option<String> {
+    let mut found = None;
+    for stmt in &block.stmts {
+        if stmt.span.start > cursor {
+            break;
+        }
+        if let StmtKind::Let { name, ty, init, .. } = &stmt.kind
+            && name == var
+        {
+            found = ty
+                .as_ref()
+                .and_then(type_base_name)
+                .or_else(|| expr_type_name(init));
+        }
+    }
+    found
+}
+
+fn infer_local_type(ast: &Program, cursor: usize, var: &str) -> Option<String> {
+    for item in &ast.items {
+        match item {
+            Item::Function(f) if f.span.start <= cursor && cursor <= f.span.end => {
+                if let Some(p) = f.params.iter().find(|p| p.name == var) {
+                    return type_base_name(&p.ty);
+                }
+                return infer_local_type_in_block(&f.body, cursor, var);
+            }
+            Item::Impl(imp) => {
+                for m in &imp.methods {
+                    if m.span.start <= cursor && cursor <= m.span.end {
+                        if var == "self" {
+                            return Some(imp.target.clone());
+                        }
+                        if let Some(p) = m.params.iter().find(|p| p.name == var) {
+                            return type_base_name(&p.ty);
+                        }
+                        return infer_local_type_in_block(&m.body, cursor, var);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn line_prefix_at_utf16(source: &str, target_line: u32, target_char: u32) -> Option<&str> {
+    let line_str = source.split('\n').nth(target_line as usize)?;
+    let line_str = line_str.strip_suffix('\r').unwrap_or(line_str);
+    let mut utf16 = 0u32;
+    let mut byte_idx = line_str.len();
+    for (idx, ch) in line_str.char_indices() {
+        if utf16 >= target_char {
+            byte_idx = idx;
+            break;
+        }
+        utf16 += ch.len_utf16() as u32;
+    }
+    Some(&line_str[..byte_idx])
+}
+
+fn lsp_pos_to_byte_offset(source: &str, target_line: u32, target_char: u32) -> usize {
+    let mut cur_line = 0u32;
+    let mut line_start = 0usize;
+    for (idx, &b) in source.as_bytes().iter().enumerate() {
+        if cur_line == target_line {
+            break;
+        }
+        if b == b'\n' {
+            cur_line += 1;
+            line_start = idx + 1;
+        }
+    }
+    let rest = &source[line_start..];
+    let line_end = rest.find('\n').map_or(rest.len(), |i| i);
+    let line_str = rest[..line_end]
+        .strip_suffix('\r')
+        .unwrap_or(&rest[..line_end]);
+    let mut utf16 = 0u32;
+    for (idx, ch) in line_str.char_indices() {
+        if utf16 >= target_char {
+            return line_start + idx;
+        }
+        utf16 += ch.len_utf16() as u32;
+    }
+    line_start + line_str.len()
+}
+
+fn trailing_ident_prefix(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && is_ident_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    &s[start..]
+}
+
+fn split_colon_completion(prefix: &str) -> Option<(&str, &str)> {
+    let partial = trailing_ident_prefix(prefix);
+    let before_partial = &prefix[..prefix.len() - partial.len()];
+    let before_colons = before_partial.strip_suffix("::")?;
+    let bytes = before_colons.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && (is_ident_byte(bytes[start - 1]) || bytes[start - 1] == b':') {
+        start -= 1;
+    }
+    let path_prefix = before_colons[start..].trim_matches(':');
+    if path_prefix.is_empty() {
+        return None;
+    }
+    Some((path_prefix, partial))
+}
+
+fn split_dot_completion(prefix: &str) -> Option<(&str, &str)> {
+    let partial = trailing_ident_prefix(prefix);
+    let before_partial = &prefix[..prefix.len() - partial.len()];
+    let before_dot = before_partial.strip_suffix('.')?;
+    let recv = trailing_ident_prefix(before_dot);
+    if recv.is_empty() {
+        return None;
+    }
+    Some((recv, partial))
+}
+
+fn receiver_before_dot(source: &str, target_line: u32, target_char: u32) -> Option<String> {
+    let line_str = source.split('\n').nth(target_line as usize)?;
+    let line_str = line_str.strip_suffix('\r').unwrap_or(line_str);
+    let mut utf16 = 0u32;
+    let mut byte_idx = line_str.len();
+    for (idx, ch) in line_str.char_indices() {
+        if utf16 >= target_char {
+            byte_idx = idx;
+            break;
+        }
+        utf16 += ch.len_utf16() as u32;
+    }
+    let bytes = line_str.as_bytes();
+    let mut start = byte_idx.min(bytes.len());
+    if start < bytes.len() && is_ident_byte(bytes[start]) {
+        while start > 0 && is_ident_byte(bytes[start - 1]) {
+            start -= 1;
+        }
+    } else if start > 0 && is_ident_byte(bytes[start - 1]) {
+        start -= 1;
+        while start > 0 && is_ident_byte(bytes[start - 1]) {
+            start -= 1;
+        }
+    }
+    let before = line_str[..start].strip_suffix('.')?;
+    let recv = trailing_ident_prefix(before);
+    if recv.is_empty() {
+        None
+    } else {
+        Some(recv.to_string())
     }
 }
 
@@ -619,6 +1529,21 @@ fn write_lsp_message<W: Write>(writer: &mut W, msg: &Json) -> Result<(), String>
     writer
         .flush()
         .map_err(|e| format!("failed to flush LSP stream: {e}"))
+}
+
+fn path_to_uri(path: &Path) -> String {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = abs.to_string_lossy();
+    let mut out = String::from("file://");
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(*b as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{b:02X}"));
+        }
+    }
+    out
 }
 
 fn uri_to_path(uri: &str) -> Option<PathBuf> {
