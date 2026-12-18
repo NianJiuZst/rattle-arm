@@ -7,7 +7,7 @@
 use std::string::{String, str_byte_at};
 use std::vec::Vec;
 
-pub const BYTE_NL: u8 = 10;
+pub const BYTE_NL: u8 = b'\n';
 pub const MAX_FILE_BYTES: usize = 16777216;
 pub const MAX_LINES: usize = 65536;
 

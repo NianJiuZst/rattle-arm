@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export PATH="/Users/maqianli/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"
+if ! command -v cargo >/dev/null 2>&1 && [[ -d "$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin" ]]; then
+    export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -15,7 +17,8 @@ if [[ ! -x "$RATTLEC" ]]; then
 fi
 
 echo "==> Running rattlec check"
-"$RATTLEC" check "$SCRIPT_DIR" | head -n 1
+CHECK_OUT="$("$RATTLEC" check "$SCRIPT_DIR")"
+printf '%s\n' "$CHECK_OUT" | head -n 1
 
 echo "==> Running rattlec built-in tests (default)"
 "$RATTLEC" test "$SCRIPT_DIR"
@@ -27,10 +30,12 @@ BIN_DEF="$BUILD_DIR/json_tool_default"
 BIN_OPT="$BUILD_DIR/json_tool_opt"
 
 echo "==> Building json_tool (default)"
-"$RATTLEC" build "$SCRIPT_DIR" -o "$BIN_DEF" | head -n 1
+BUILD_DEF_OUT="$("$RATTLEC" build "$SCRIPT_DIR" -o "$BIN_DEF")"
+printf '%s\n' "$BUILD_DEF_OUT" | head -n 1
 
 echo "==> Building json_tool (-O)"
-"$RATTLEC" build "$SCRIPT_DIR" -O -o "$BIN_OPT" | head -n 1
+BUILD_OPT_OUT="$("$RATTLEC" build "$SCRIPT_DIR" -O -o "$BIN_OPT")"
+printf '%s\n' "$BUILD_OPT_OUT" | head -n 1
 
 PASS=0
 FAIL=0

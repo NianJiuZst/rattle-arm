@@ -7,10 +7,10 @@
 use std::string::String;
 use std::vec::Vec;
 
-pub const BYTE_LF: u8 = 10;
-pub const BYTE_CR: u8 = 13;
-pub const BYTE_QUOTE: u8 = 34;
-pub const BYTE_COMMA: u8 = 44;
+pub const BYTE_LF: u8 = b'\n';
+pub const BYTE_CR: u8 = b'\r';
+pub const BYTE_QUOTE: u8 = b'"';
+pub const BYTE_COMMA: u8 = b',';
 
 pub enum AnomalyKind {
     WrongColumns,
@@ -119,13 +119,7 @@ fn skip_to_next_line(data: &String, cur: &mut Cursor) {
 // When `capture_headers` is true, each unescaped field value is pushed to `headers`.
 // When `capture_headers` is false, `row_empty` records `1` for empty fields and `0`
 // for non-empty fields without allocating per-cell strings.
-fn parse_record(
-    data: &String,
-    cur: &mut Cursor,
-    capture_headers: bool,
-    headers: &mut Vec<String>,
-    row_empty: &mut Vec<u8>,
-) -> u8 {
+fn parse_record(data: &String, cur: &mut Cursor, capture_headers: bool, headers: &mut Vec<String>, row_empty: &mut Vec<u8>) -> u8 {
     let n = data.len();
     let mut more_fields: bool = true;
     while more_fields {

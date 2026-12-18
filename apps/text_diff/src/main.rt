@@ -17,16 +17,13 @@ use lines::{MAX_FILE_BYTES, MAX_LINES, push_str_bytes, split_lines};
 use std::env::{arg_at, args_count};
 use std::fs::read_bytes;
 use std::io::{eprint_str, eprintln_str};
-use std::option::Option;
+use std::option::{Option, OptionUsize};
 use std::process::exit;
-use std::string::{String, str_byte_at};
+use std::string::{String, parse_usize};
 use std::vec::Vec;
 use unified::{collect_hunks, format_stats, format_unified_diff};
 
-const BYTE_ZERO: u8 = 48;
-const BYTE_NINE: u8 = 57;
-const BYTE_MINUS: u8 = 45;
-const MAX_CONTEXT: usize = 1000000000;
+const BYTE_MINUS: u8 = b'-';
 
 fn fail_usage()
     ensures { false }
@@ -41,34 +38,6 @@ fn fail_msg(prefix: str, detail: str)
     eprint_str(prefix);
     eprintln_str(detail);
     exit(2);
-}
-
-fn parse_context(s: str) -> i64 {
-    let n = len(s);
-    if n == 0 {
-        return -1;
-    }
-    let mut val: usize = 0;
-    let mut i: usize = 0;
-    while i < n
-        invariant { i <= n && val <= MAX_CONTEXT }
-        decreases { n - i }
-    {
-        let ch = str_byte_at(s, i);
-        if ch < BYTE_ZERO || ch > BYTE_NINE {
-            return -1;
-        }
-        let digit: usize = ch - BYTE_ZERO as usize;
-        if val < MAX_CONTEXT {
-            if val <= (MAX_CONTEXT - digit) / 10 {
-                val = val * 10 + digit;
-            } else {
-                val = MAX_CONTEXT;
-            }
-        }
-        i += 1;
-    }
-    val as i64
 }
 
 fn main() {
@@ -91,8 +60,18 @@ fn main() {
     {
         let mut arg = arg_at(idx);
         if expect_ctx {
-            let parsed = parse_context(arg.as_str());
-            if parsed < 0 {
+            let parsed = parse_usize(arg.as_str());
+            let mut ok_ctx: bool = false;
+            match parsed {
+                OptionUsize::Some(v) => {
+                    ctx = v;
+                    ok_ctx = true;
+                }
+                OptionUsize::None => {
+                    ok_ctx = false;
+                }
+            }
+            if !ok_ctx {
                 let mut bad = arg;
                 path_a.free();
                 path_b.free();
@@ -102,7 +81,6 @@ fn main() {
                 exit(2);
             }
             arg.free();
-            ctx = parsed as usize;
             expect_ctx = false;
         } else if !has_a && arg.eq_str("-U") {
             arg.free();
