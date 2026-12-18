@@ -1,0 +1,8 @@
+// Repro: grouped `use` syntax documented in docs/LANGUAGE_GUIDE.md:496 fails to parse.
+// Command: rattlec check apps/csv_stats/repros/grouped_use_syntax.rt
+// Expected: parses and checks cleanly per docs/LANGUAGE_GUIDE.md (`use std::option::{Option, Result};`).
+// Actual:   `error[parse]: expected path segment, found LBrace`.
+
+use std::option::{Option, Result};
+
+fn main() {}

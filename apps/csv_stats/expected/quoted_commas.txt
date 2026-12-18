@@ -1,0 +1,14 @@
+file: samples/quoted_commas.csv
+columns: 3
+headers:
+  [0] item,id
+  [1] desc "full"
+  [2] note
+total_rows: 4
+valid_rows: 4
+anomalous_rows: 0
+empty_counts:
+  [0] item,id: 1
+  [1] desc "full": 1
+  [2] note: 2
+anomalies: 0

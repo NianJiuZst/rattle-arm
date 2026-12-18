@@ -1,0 +1,34 @@
+// Repro: exiting a `while` loop via `break;` drops the loop invariant / post-call
+// facts on a `&mut` struct argument, causing `ensures` verification to fail even
+// though the identical loop using a boolean flag `stop` verifies cleanly.
+// Command: rattlec check apps/csv_stats/repros/break_drops_loop_invariant.rt
+// Expected: verification succeeds (`s.a.len == n && s.b.len == n` holds on exit).
+// Actual:   fails with `postcondition ('ensures') could not be proved`,
+//           `unproved goal: *s#7.a.len == *s#7.b.len`.
+
+use std::vec::Vec;
+
+struct S {
+    a: Vec<usize>,
+    b: Vec<usize>,
+}
+
+fn noop(x: &mut Vec<usize>)
+    ensures { x.len == old(x.len) }
+{}
+
+fn test_break(s: &mut S, n: usize, flag: bool)
+    requires { s.a.len == n && s.b.len == n }
+    ensures { s.a.len == s.b.len }
+{
+    let mut i: usize = 0;
+    while i < n
+        invariant { s.a.len == n && s.b.len == n }
+    {
+        noop(&mut s.a);
+        if flag {
+            break;
+        }
+        i += 1;
+    }
+}

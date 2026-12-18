@@ -1,0 +1,10 @@
+id,name,city
+1,Alice,Paris
+2,Bob
+3,Cara,Rome,Extra
+4,Da"ve,Madrid
+5,"Eve"oops,Oslo
+
+6,,Vienna
+7,"unclosed
+line2,still open

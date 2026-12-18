@@ -1,0 +1,14 @@
+file: samples/basic.csv
+columns: 3
+headers:
+  [0] id
+  [1] name
+  [2] city
+total_rows: 6
+valid_rows: 6
+anomalous_rows: 0
+empty_counts:
+  [0] id: 1
+  [1] name: 2
+  [2] city: 1
+anomalies: 0

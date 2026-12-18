@@ -1,0 +1,20 @@
+file: samples/anomalies.csv
+columns: 3
+headers:
+  [0] id
+  [1] name
+  [2] city
+total_rows: 8
+valid_rows: 2
+anomalous_rows: 6
+empty_counts:
+  [0] id: 0
+  [1] name: 1
+  [2] city: 0
+anomalies: 6
+  - record 2 (line 3): wrong column count (got 2, expected 3)
+  - record 3 (line 4): wrong column count (got 4, expected 3)
+  - record 4 (line 5): malformed_quote: unexpected quote in unquoted field
+  - record 5 (line 6): malformed_quote: unexpected character after closing quote
+  - record 6 (line 7): wrong column count (got 1, expected 3)
+  - record 8 (line 9): unclosed_quote: reached EOF inside quoted field

@@ -1,0 +1,14 @@
+file: samples/quoted_newlines.csv
+columns: 3
+headers:
+  [0] id
+  [1] bio
+  [2] city
+total_rows: 4
+valid_rows: 4
+anomalous_rows: 0
+empty_counts:
+  [0] id: 0
+  [1] bio: 1
+  [2] city: 1
+anomalies: 0

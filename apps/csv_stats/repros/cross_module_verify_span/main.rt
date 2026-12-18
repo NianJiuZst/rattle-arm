@@ -1,0 +1,11 @@
+// Repro: external module verification diagnostics report spans from main.rt
+// Command: rattlec check apps/csv_stats/repros/cross_module_verify_span/main.rt
+// Expected: error span points to helper.rt:1-4 (fn bad)
+// Actual:   error span points to main.rt:3:2 (fn main)
+
+mod helper;
+use helper::bad;
+
+fn main() {
+    let _y = bad(1);
+}

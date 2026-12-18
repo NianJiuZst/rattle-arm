@@ -1,0 +1,8 @@
+file: samples/empty.csv
+columns: 0
+headers:
+total_rows: 0
+valid_rows: 0
+anomalous_rows: 0
+empty_counts:
+anomalies: 0

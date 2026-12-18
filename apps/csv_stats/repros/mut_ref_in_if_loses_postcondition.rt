@@ -1,0 +1,28 @@
+// Repro: mutating a `&mut` receiver via a method/function call inside a one-sided
+// `if` branch within a loop causes the verifier to lose the callee's postcondition
+// (`b.len == old(b.len)`) after the `if` merge, even though `assert { b.len == n };`
+// passes inside the branch.
+// Command: rattlec check apps/csv_stats/repros/mut_ref_in_if_loses_postcondition.rt
+// Expected: verification succeeds (both branch paths preserve `b.len == n`).
+// Actual:   fails with `loop invariant is not preserved by loop body`,
+//           `unproved goal: (... && out_self#7.len == ret_std_vec_Vec__usize_len#0)`.
+
+use std::vec::Vec;
+
+fn bump_ones(a: &Vec<u8>, b: &mut Vec<usize>)
+    requires { a.len == b.len }
+    ensures { b.len == old(b.len) }
+{
+    let n = b.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant { i <= n && a.len == n && b.len == n }
+    {
+        if a.at(i) == 1 {
+            let prev = b.at(i);
+            b.set(i, prev + 1);
+            assert { b.len == n };
+        }
+        i += 1;
+    }
+}

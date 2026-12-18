@@ -1,0 +1,362 @@
+// Byte-level RFC-4180 CSV parser and statistics accumulator.
+//
+// Structural bytes (`,`, `"`, `\n`, `\r`) are all ASCII (< 0x80). Because UTF-8
+// is self-synchronizing, scanning raw bytes preserves multi-byte UTF-8 sequences
+// (e.g., Chinese headers and values) verbatim with zero risk of splitting them.
+
+use std::string::String;
+use std::vec::Vec;
+
+pub const BYTE_LF: u8 = 10;
+pub const BYTE_CR: u8 = 13;
+pub const BYTE_QUOTE: u8 = 34;
+pub const BYTE_COMMA: u8 = 44;
+
+pub enum AnomalyKind {
+    WrongColumns,
+    UnclosedQuote,
+    StrayQuote,
+    TrailingAfterQuote,
+}
+
+pub struct Anomaly {
+    pub record_num: usize,
+    pub start_line: usize,
+    pub kind: AnomalyKind,
+    pub got_cols: usize,
+    pub expected_cols: usize,
+}
+
+pub struct CsvStats {
+    pub headers: Vec<String>,
+    pub empty_counts: Vec<usize>,
+    pub anomalies: Vec<Anomaly>,
+    pub total_rows: usize,
+    pub valid_rows: usize,
+    pub anomalous_rows: usize,
+}
+
+impl CsvStats {
+    pub fn new() -> CsvStats
+        ensures { result.headers.len == 0 && result.empty_counts.len == 0 && result.anomalies.len == 0 }
+    {
+        CsvStats {
+            headers: Vec::<String>::new(),
+            empty_counts: Vec::<usize>::new(),
+            anomalies: Vec::<Anomaly>::new(),
+            total_rows: 0,
+            valid_rows: 0,
+            anomalous_rows: 0,
+        }
+    }
+
+    pub fn free_headers(&mut self)
+        ensures { self.headers.len == 0 && self.empty_counts.len == old(self.empty_counts.len) }
+    {
+        let hlen = self.headers.len();
+        let mut i: usize = 0;
+        while i < hlen
+            invariant { i <= hlen && self.headers.len == hlen }
+        {
+            let mut h = self.headers.at(i);
+            h.free();
+            i += 1;
+        }
+        self.headers.clear();
+    }
+
+    pub fn free(&mut self) {
+        self.free_headers();
+        self.headers.free();
+        self.empty_counts.free();
+        self.anomalies.free();
+    }
+}
+
+struct Cursor {
+    pos: usize,
+    line: usize,
+}
+
+// Parse outcome for a single record:
+//   0 = OK (end of record, more input may remain)
+//   1 = UnclosedQuote (reached EOF inside quoted field)
+//   2 = StrayQuote (unexpected `"` inside unquoted field)
+//   3 = TrailingAfterQuote (unexpected byte after closing `"`)
+const RECORD_OK: u8 = 0;
+const RECORD_UNCLOSED_QUOTE: u8 = 1;
+const RECORD_STRAY_QUOTE: u8 = 2;
+const RECORD_TRAILING_AFTER_QUOTE: u8 = 3;
+
+#[total]
+fn is_crlf(data: &String, pos: usize) -> bool {
+    let n = data.len();
+    if pos + 1 < n {
+        data.byte_at(pos) == BYTE_CR && data.byte_at(pos + 1) == BYTE_LF
+    } else {
+        false
+    }
+}
+
+fn skip_to_next_line(data: &String, cur: &mut Cursor) {
+    let n = data.len();
+    while cur.pos < n {
+        if is_crlf(data, cur.pos) {
+            cur.pos += 2;
+            cur.line += 1;
+            return;
+        }
+        if data.byte_at(cur.pos) == BYTE_LF {
+            cur.pos += 1;
+            cur.line += 1;
+            return;
+        }
+        cur.pos += 1;
+    }
+}
+
+// Parses one CSV record starting at `cur`.
+// When `capture_headers` is true, each unescaped field value is pushed to `headers`.
+// When `capture_headers` is false, `row_empty` records `1` for empty fields and `0`
+// for non-empty fields without allocating per-cell strings.
+fn parse_record(
+    data: &String,
+    cur: &mut Cursor,
+    capture_headers: bool,
+    headers: &mut Vec<String>,
+    row_empty: &mut Vec<u8>,
+) -> u8 {
+    let n = data.len();
+    let mut more_fields: bool = true;
+    while more_fields {
+        more_fields = false;
+        let mut field_buf = String::new();
+        let mut field_len: usize = 0;
+
+        if cur.pos < n && data.byte_at(cur.pos) == BYTE_QUOTE {
+            // Quoted field
+            cur.pos += 1;
+            let mut closed: bool = false;
+            while cur.pos < n {
+                let b = data.byte_at(cur.pos);
+                if b == BYTE_QUOTE {
+                    if cur.pos + 1 < n && data.byte_at(cur.pos + 1) == BYTE_QUOTE {
+                        // Escaped quote `""`
+                        if capture_headers {
+                            field_buf.push_byte(BYTE_QUOTE);
+                        }
+                        field_len += 1;
+                        cur.pos += 2;
+                    } else {
+                        // Closing quote
+                        cur.pos += 1;
+                        closed = true;
+                        break;
+                    }
+                } else if is_crlf(data, cur.pos) {
+                    if capture_headers {
+                        field_buf.push_byte(BYTE_CR);
+                        field_buf.push_byte(BYTE_LF);
+                    }
+                    field_len += 2;
+                    cur.pos += 2;
+                    cur.line += 1;
+                } else if b == BYTE_LF {
+                    if capture_headers {
+                        field_buf.push_byte(BYTE_LF);
+                    }
+                    field_len += 1;
+                    cur.pos += 1;
+                    cur.line += 1;
+                } else {
+                    if capture_headers {
+                        field_buf.push_byte(b);
+                    }
+                    field_len += 1;
+                    cur.pos += 1;
+                }
+            }
+
+            if !closed {
+                field_buf.free();
+                return RECORD_UNCLOSED_QUOTE;
+            }
+
+            if capture_headers {
+                headers.push(field_buf);
+            } else {
+                field_buf.free();
+                if field_len == 0 {
+                    row_empty.push(1);
+                } else {
+                    row_empty.push(0);
+                }
+            }
+
+            if cur.pos < n {
+                let next_b = data.byte_at(cur.pos);
+                if next_b == BYTE_COMMA {
+                    cur.pos += 1;
+                    more_fields = true;
+                } else if is_crlf(data, cur.pos) {
+                    cur.pos += 2;
+                    cur.line += 1;
+                } else if next_b == BYTE_LF {
+                    cur.pos += 1;
+                    cur.line += 1;
+                } else {
+                    skip_to_next_line(data, cur);
+                    return RECORD_TRAILING_AFTER_QUOTE;
+                }
+            }
+        } else {
+            // Unquoted field (possibly empty)
+            while cur.pos < n {
+                let b = data.byte_at(cur.pos);
+                if b == BYTE_COMMA {
+                    cur.pos += 1;
+                    more_fields = true;
+                    break;
+                } else if is_crlf(data, cur.pos) {
+                    cur.pos += 2;
+                    cur.line += 1;
+                    break;
+                } else if b == BYTE_LF {
+                    cur.pos += 1;
+                    cur.line += 1;
+                    break;
+                } else if b == BYTE_QUOTE {
+                    field_buf.free();
+                    skip_to_next_line(data, cur);
+                    return RECORD_STRAY_QUOTE;
+                } else {
+                    if capture_headers {
+                        field_buf.push_byte(b);
+                    }
+                    field_len += 1;
+                    cur.pos += 1;
+                }
+            }
+
+            if capture_headers {
+                headers.push(field_buf);
+            } else {
+                field_buf.free();
+                if field_len == 0 {
+                    row_empty.push(1);
+                } else {
+                    row_empty.push(0);
+                }
+            }
+        }
+    }
+    RECORD_OK
+}
+
+fn push_quote_anomaly(anomalies: &mut Vec<Anomaly>, record_num: usize, start_line: usize, status: u8) {
+    let kind = if status == RECORD_UNCLOSED_QUOTE {
+        AnomalyKind::UnclosedQuote
+    } else if status == RECORD_STRAY_QUOTE {
+        AnomalyKind::StrayQuote
+    } else {
+        AnomalyKind::TrailingAfterQuote
+    };
+    anomalies.push(Anomaly {
+        record_num: record_num,
+        start_line: start_line,
+        kind: kind,
+        got_cols: 0,
+        expected_cols: 0,
+    });
+}
+
+fn accumulate_row(row_empty: &Vec<u8>, empty_counts: &mut Vec<usize>, col_count: usize)
+    requires { row_empty.len == col_count && empty_counts.len == col_count }
+    ensures { empty_counts.len == col_count }
+{
+    let mut col: usize = 0;
+    while col < col_count
+        invariant { col <= col_count && row_empty.len == col_count && empty_counts.len == col_count }
+    {
+        let flag = row_empty.at(col);
+        let prev = empty_counts.at(col);
+        let next = if flag == 1 { prev + 1 } else { prev };
+        empty_counts.set(col, next);
+        col += 1;
+    }
+}
+
+pub fn analyze_csv(data: &String) -> CsvStats
+    ensures { result.empty_counts.len == result.headers.len }
+{
+    let mut stats = CsvStats::new();
+    let n = data.len();
+    if n == 0 {
+        return stats;
+    }
+
+    let mut cur = Cursor { pos: 0, line: 1 };
+    let mut row_empty = Vec::<u8>::new();
+
+    // Parse header record (record 0, starting at line 1)
+    let hdr_start_line = cur.line;
+    let hdr_status = parse_record(data, &mut cur, true, &mut stats.headers, &mut row_empty);
+    if hdr_status != RECORD_OK {
+        stats.free_headers();
+        push_quote_anomaly(&mut stats.anomalies, 0, hdr_start_line, hdr_status);
+        row_empty.free();
+        return stats;
+    }
+
+    let col_count = stats.headers.len();
+    let mut ci: usize = 0;
+    while ci < col_count
+        invariant { ci <= col_count && stats.empty_counts.len == ci && stats.headers.len == col_count }
+    {
+        stats.empty_counts.push(0);
+        ci += 1;
+    }
+
+    // Parse data records (1-indexed, excluding header).
+    // Note: pass a zero-allocation dummy Vec instead of `&mut stats.headers` so
+    // `stats.headers` is never borrowed mutably inside the data-row loop, keeping
+    // the verifier invariant `stats.headers.len == col_count` trivial.
+    let mut dummy_headers = Vec::<String>::new();
+    let mut record_num: usize = 0;
+    let mut hit_eof_error: bool = false;
+    while cur.pos < n && !hit_eof_error
+        invariant { stats.empty_counts.len == col_count && stats.headers.len == col_count }
+    {
+        record_num += 1;
+        stats.total_rows += 1;
+        row_empty.clear();
+        let start_line = cur.line;
+        let status = parse_record(data, &mut cur, false, &mut dummy_headers, &mut row_empty);
+        if status != RECORD_OK {
+            stats.anomalous_rows += 1;
+            push_quote_anomaly(&mut stats.anomalies, record_num, start_line, status);
+            if status == RECORD_UNCLOSED_QUOTE {
+                hit_eof_error = true;
+            }
+        } else {
+            let got_cols = row_empty.len();
+            if got_cols != col_count {
+                stats.anomalous_rows += 1;
+                stats.anomalies.push(Anomaly {
+                    record_num: record_num,
+                    start_line: start_line,
+                    kind: AnomalyKind::WrongColumns,
+                    got_cols: got_cols,
+                    expected_cols: col_count,
+                });
+            } else {
+                stats.valid_rows += 1;
+                accumulate_row(&row_empty, &mut stats.empty_counts, col_count);
+            }
+        }
+    }
+
+    dummy_headers.free();
+    row_empty.free();
+    stats
+}

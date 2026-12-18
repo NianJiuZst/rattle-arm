@@ -1,0 +1,17 @@
+// Repro: method calls like `s.len()` inside `requires` are silently accepted
+// by the parser and typechecker, but ignored/unconstrained by the verifier.
+// Command: rattlec check apps/csv_stats/repros/method_call_in_requires.rt
+// Expected: either verify using String::len's `ensures { result == self.len }`,
+//           or reject method calls in contract clauses at parse/typecheck time.
+// Actual:   fails verification with `unproved goal: (pos + 1) <= *s.len`,
+//           counterexample `*s.len >= 0, n >= 1, pos >= 0` (no constraint from `n <= s.len()`).
+// Related:  writing `s.len` (private field of std::string::String) works in contracts
+//           outside std::string, bypassing module field visibility.
+
+use std::string::String;
+
+fn peek(s: &String, n: usize, pos: usize) -> u8
+    requires { n <= s.len() && pos < n }
+{
+    s.byte_at(pos)
+}

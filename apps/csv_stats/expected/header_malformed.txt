@@ -1,0 +1,9 @@
+file: samples/header_malformed.csv
+columns: 0
+headers:
+total_rows: 0
+valid_rows: 0
+anomalous_rows: 0
+empty_counts:
+anomalies: 1
+  - record 0 (line 1): unclosed_quote: reached EOF inside quoted field

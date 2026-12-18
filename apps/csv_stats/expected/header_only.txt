@@ -1,0 +1,14 @@
+file: samples/header_only.csv
+columns: 3
+headers:
+  [0] id
+  [1] name
+  [2] city
+total_rows: 0
+valid_rows: 0
+anomalous_rows: 0
+empty_counts:
+  [0] id: 0
+  [1] name: 0
+  [2] city: 0
+anomalies: 0
