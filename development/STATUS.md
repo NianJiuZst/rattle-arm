@@ -1,7 +1,7 @@
 # Rattle-ARM Continuous Development Status
 
 - **Current Branch / HEAD**: `main` (base `d154f14` + Rounds 1–7 verified commits through `2acc2cb`, plus this status commit)
-- **Remote Push Status**: Synchronized to `origin/main` after every Coordinator-audited & independently verified round (Rounds 1–2 `dcdc367`, Round 3 `84ae587`, Round 4 `e538719`, Round 5 `eebc888` [CI Run `50377294616` 3-OS PASS], Rounds 6–7 pushing now; workers remain strictly local-only in isolated worktrees)
+- **Remote Push Status**: Synchronized to `origin/main` after every Coordinator-audited & independently verified round (Rounds 1–2 `dcdc367`, Round 3 `84ae587`, Round 4 `e538719`, Round 5 `eebc888` [CI Run `50377294616` 3-OS PASS], Rounds 6–7 `806484e` [CI Run `50384640037` 3-OS ALL-7-APPS PASS]; workers remain strictly local-only in isolated worktrees)
 - **Host Environment**: macOS ARM64 (`arm64-apple-darwin25.6.0`), `Apple clang 21.0.0`, `rustc 1.99.1`, `cargo 1.99.1`, `rustfmt 1.10.0`, `clippy 0.1.99`; Rosetta (`arch -x86_64`) confirmed unavailable locally — Linux x86-64 & Linux ARM64 native execution verified via GitHub Actions 3-OS CI (`ubuntu-latest`, `ubuntu-24.04-arm`, `macos-15`)
 - **Swarm Configuration**: Coordinator `Gemini 4 Neon (XHigh)`; Execution workers (`auditor`, `lang-dev`, `soundness-dev`, `apps-dev`) `Gemini Helium (XHigh)`; Stall monitor `Gemini 4 Neon (XHigh)`. (`codex` CLI `0.178.0` unauthenticated — manual line-by-line coordinator diff audit + independent red-team verification applied every round.)
 
@@ -55,9 +55,9 @@
 ## Platform Verification Matrix
 | Target | Assembly (`emit-asm`) | Object (`--obj`, def & `-O`) | Link & Native Run | Notes |
 | --- | --- | --- | --- | --- |
-| `aarch64-apple-darwin` | Verified | Verified (Mach-O arm64, incl. `--no-main` C link) | Verified locally (`2acc2cb`: 43/43 Cargo + all 7 apps 849/849) & GitHub Actions `macos-15` (Run `50377294616` PASS; live 7-app CI pending push) | Host + CI runner |
-| `x86_64-unknown-linux-gnu` | Verified (`idivq`, `__rt_exit`, `--no-main`, `std::time`) | Verified (ELF x86-64) | Verified via GitHub Actions `ubuntu-latest` (Run `50377294616` PASS; live 7-app CI pending push) | Native Linux x86-64 CI |
-| `aarch64-unknown-linux-gnu` | Verified | Verified (ELF aarch64) | Verified via GitHub Actions `ubuntu-24.04-arm` (Run `50377294616` PASS; live 7-app CI pending push) | Native Linux ARM64 CI |
+| `aarch64-apple-darwin` | Verified | Verified (Mach-O arm64, incl. `--no-main` C link) | Verified locally (`2acc2cb`: 43/43 Cargo + all 7 apps 849/849) & GitHub Actions `macos-15` (Run `50384640037` PASS in 2m27s, all 7 apps) | Host + CI runner |
+| `x86_64-unknown-linux-gnu` | Verified (`idivq`, `__rt_exit`, `--no-main`, `std::time`) | Verified (ELF x86-64) | Verified natively via GitHub Actions `ubuntu-latest` (Run `50384640037` PASS in 2m08s: 43/43 Cargo debug+release + all 7 apps 849/849) | Native Linux x86-64 CI |
+| `aarch64-unknown-linux-gnu` | Verified | Verified (ELF aarch64) | Verified natively via GitHub Actions `ubuntu-24.04-arm` (Run `50384640037` PASS in 1m47s: 43/43 Cargo debug+release + all 7 apps 849/849) | Native Linux ARM64 CI |
 | `x86_64-apple-darwin` | Verified (`idivq`, `___rt_exit`, `--no-main`) | Verified (Mach-O x86_64) | Not run (host has no Rosetta: `Bad CPU type in executable`; GitHub Actions macOS runner is ARM64) | Cross-assembled on ARM64 macOS |
 
 ---
