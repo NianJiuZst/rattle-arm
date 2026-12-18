@@ -5,6 +5,8 @@
 ## [未发布]
 
 ### 修复
+- **`rattlec fmt` 注释与空行保留（`src/fmt.rs`）**：
+  - 使用基于 `Span` 的 `TriviaCursor` 替代仅保留文件头注释的实现，幂等保留文件头、前置、行尾、契约/函数体之间、`else` 前、`match` 分支、嵌套 `/* ... */` 块注释、空块及文件末尾注释，并保留有意空行（连续 2 个及以上空行折叠为 1 个）（`#D6`）。
 - **短路 `&&` / `||` 右侧状态与控制流可靠性修复（`src/verifier.rs`）**：
   - 抽取 `verify_short_circuit`，按 `if lhs { rhs } else { false }` / `if lhs { true } else { rhs }` 精确守卫并保留右侧路径事实（修复 `if a < v.len() && b < v.len() { v.at(b) }`），通过穷尽式 `merge_sym_val` 合并右侧局部与引用修改（封堵 `if flag && set_one(p) {}` 虚假证明 `ensures { *p == 0 }` 的漏洞），跳过不可达右侧分支并正确处理右侧 `return`/`break`/`continue`（`#D13`）。
 - **Linux `fsync` 兼容性修复（`src/codegen/runtime_c.rs`）**：

@@ -1,28 +1,19 @@
 use std::fmt::Write as _;
 
 use crate::ast::*;
-use crate::span::Diagnostic;
+use crate::span::{Diagnostic, Span};
 
 const INDENT: &str = "    ";
 
 /// Formats a Rattle-ARM `.rt` source string into canonical 4-space-indented code.
-/// Preserves leading `//` comment lines at the top of the file and is idempotent.
+/// Preserves line/block comments and intentional blank lines (collapsing 2+ to 1) idempotently.
 pub fn format_source(source: &str) -> Result<String, Diagnostic> {
     let program = crate::parser::parse(source)?;
-    let leading_comments = extract_leading_comments(source);
+    let trivia = TriviaCursor::new(source);
 
-    let mut f = Formatter::new();
-    if !leading_comments.is_empty() {
-        for line in &leading_comments {
-            f.out.push_str(line);
-            f.out.push('\n');
-        }
-        if !program.items.is_empty() {
-            f.out.push('\n');
-        }
-    }
-
-    f.format_items(&program.items, 0);
+    let mut f = Formatter::with_trivia(trivia);
+    let last_end = f.format_items(&program.items, 0, None, source.len());
+    f.emit_before_close(source.len(), last_end, 0);
 
     if !f.out.is_empty() && !f.out.ends_with('\n') {
         f.out.push('\n');
@@ -58,38 +49,308 @@ pub(crate) fn format_const_def(c: &ConstDef) -> String {
     f.out
 }
 
-fn extract_leading_comments(source: &str) -> Vec<String> {
-    let mut comments = Vec::new();
-    let mut pending_blanks = 0usize;
+#[derive(Debug, Clone)]
+struct Comment {
+    start: usize,
+    end: usize,
+    line: usize,
+    text: String,
+    trailing: bool,
+}
 
-    for raw in source.lines() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            if !comments.is_empty() {
-                pending_blanks += 1;
+struct TriviaCursor<'a> {
+    source: &'a str,
+    line_starts: Vec<usize>,
+    comments: Vec<Comment>,
+    next: usize,
+}
+
+impl<'a> TriviaCursor<'a> {
+    fn new(source: &'a str) -> Self {
+        let mut line_starts = vec![0usize];
+        for (i, &b) in source.as_bytes().iter().enumerate() {
+            if b == b'\n' {
+                line_starts.push(i + 1);
             }
-            continue;
         }
-        if trimmed.starts_with("//") {
-            if pending_blanks > 0 {
-                comments.push(String::new());
-                pending_blanks = 0;
-            }
-            comments.push(raw.trim_end().to_string());
-        } else {
-            break;
+        let comments = scan_comments(source, &line_starts);
+        Self {
+            source,
+            line_starts,
+            comments,
+            next: 0,
         }
     }
+
+    fn line_of(&self, byte_offset: usize) -> usize {
+        let clamped = byte_offset.min(self.source.len());
+        self.line_starts
+            .partition_point(|&s| s <= clamped)
+            .saturating_sub(1)
+    }
+
+    fn has_blank_between(&self, prev_end: usize, next_start: usize) -> bool {
+        if next_start <= prev_end {
+            return false;
+        }
+        let len = self.source.len();
+        let bytes = &self.source.as_bytes()[prev_end.min(len)..next_start.min(len)];
+        let mut saw_nl = false;
+        for &b in bytes {
+            if b == b'\n' {
+                if saw_nl {
+                    return true;
+                }
+                saw_nl = true;
+            } else if b != b' ' && b != b'\t' && b != b'\r' {
+                saw_nl = false;
+            }
+        }
+        false
+    }
+
+    fn has_comment_between(&self, start: usize, end: usize) -> bool {
+        self.comments[self.next..]
+            .iter()
+            .any(|c| c.start >= start && c.start < end)
+    }
+
+    fn peek(&self) -> Option<&Comment> {
+        self.comments.get(self.next)
+    }
+}
+
+fn line_of_starts(line_starts: &[usize], offset: usize) -> usize {
+    line_starts
+        .partition_point(|&s| s <= offset)
+        .saturating_sub(1)
+}
+
+fn scan_comments(source: &str, line_starts: &[usize]) -> Vec<Comment> {
+    let bytes = source.as_bytes();
+    let mut pos = 0usize;
+    let mut seen_code_on_line = false;
+    let mut comments = Vec::new();
+
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b == b'\n' {
+            seen_code_on_line = false;
+            pos += 1;
+            continue;
+        }
+        if b == b' ' || b == b'\t' || b == b'\r' {
+            pos += 1;
+            continue;
+        }
+        if b == b'"' {
+            pos += 1;
+            while pos < bytes.len() {
+                if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
+                    pos += 2;
+                    continue;
+                }
+                if bytes[pos] == b'"' {
+                    pos += 1;
+                    break;
+                }
+                pos += 1;
+            }
+            seen_code_on_line = true;
+            continue;
+        }
+        if b == b'/' && pos + 1 < bytes.len() && bytes[pos + 1] == b'/' {
+            let start = pos;
+            pos += 2;
+            while pos < bytes.len() && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            let text = source[start..pos].trim_end().to_string();
+            comments.push(Comment {
+                start,
+                end: pos,
+                line: line_of_starts(line_starts, start),
+                text,
+                trailing: seen_code_on_line,
+            });
+            continue;
+        }
+        if b == b'/' && pos + 1 < bytes.len() && bytes[pos + 1] == b'*' {
+            let start = pos;
+            pos += 2;
+            let mut depth = 1usize;
+            while pos + 1 < bytes.len() && depth > 0 {
+                if bytes[pos] == b'/' && bytes[pos + 1] == b'*' {
+                    depth += 1;
+                    pos += 2;
+                } else if bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                    depth -= 1;
+                    pos += 2;
+                } else {
+                    pos += 1;
+                }
+            }
+            comments.push(Comment {
+                start,
+                end: pos,
+                line: line_of_starts(line_starts, start),
+                text: source[start..pos].to_string(),
+                trailing: seen_code_on_line,
+            });
+            seen_code_on_line = true;
+            continue;
+        }
+        seen_code_on_line = true;
+        pos += 1;
+    }
+
     comments
 }
 
-struct Formatter {
-    out: String,
+fn item_span(item: &Item) -> Span {
+    match item {
+        Item::Mod(m) => m.span,
+        Item::Use(u) => u.span,
+        Item::Const(c) => c.span,
+        Item::Struct(s) => s.span,
+        Item::Enum(e) => e.span,
+        Item::Impl(imp) => imp.span,
+        Item::Function(f) => f.span,
+        Item::ExternBlock(eb) => eb.span,
+    }
 }
 
-impl Formatter {
+struct Formatter<'a> {
+    out: String,
+    trivia: Option<TriviaCursor<'a>>,
+}
+
+impl<'a> Formatter<'a> {
     fn new() -> Self {
-        Self { out: String::new() }
+        Self {
+            out: String::new(),
+            trivia: None,
+        }
+    }
+
+    fn with_trivia(trivia: TriviaCursor<'a>) -> Self {
+        Self {
+            out: String::new(),
+            trivia: Some(trivia),
+        }
+    }
+
+    fn has_comment_between(&self, start: usize, end: usize) -> bool {
+        self.trivia
+            .as_ref()
+            .is_some_and(|t| t.has_comment_between(start, end))
+    }
+
+    fn emit_leading(
+        &mut self,
+        node_start: usize,
+        prev_end: Option<usize>,
+        indent: usize,
+        default_blank: bool,
+    ) {
+        let mut emitted_any = false;
+        let mut cursor_end = prev_end;
+        loop {
+            let next_c = {
+                let Some(t) = self.trivia.as_mut() else {
+                    break;
+                };
+                match t.peek() {
+                    Some(c) if c.start < node_start => {
+                        let need_blank = if let Some(pe) = cursor_end {
+                            t.has_blank_between(pe, c.start) || (!emitted_any && default_blank)
+                        } else {
+                            false
+                        };
+                        let c = c.clone();
+                        t.next += 1;
+                        Some((c, need_blank))
+                    }
+                    _ => None,
+                }
+            };
+            let Some((c, need_blank)) = next_c else {
+                break;
+            };
+            if need_blank {
+                self.out.push('\n');
+            }
+            self.write_indent(indent);
+            self.out.push_str(&c.text);
+            self.out.push('\n');
+            cursor_end = Some(c.end);
+            emitted_any = true;
+        }
+        if emitted_any {
+            if let Some(pe) = cursor_end
+                && self
+                    .trivia
+                    .as_ref()
+                    .is_some_and(|t| t.has_blank_between(pe, node_start))
+            {
+                self.out.push('\n');
+            }
+        } else if let Some(pe) = prev_end {
+            let src_blank = self
+                .trivia
+                .as_ref()
+                .is_some_and(|t| t.has_blank_between(pe, node_start));
+            if default_blank || src_blank {
+                self.out.push('\n');
+            }
+        }
+    }
+
+    fn emit_trailing(&mut self, node_end: usize) -> Option<usize> {
+        let t = self.trivia.as_mut()?;
+        let line = t.line_of(node_end.saturating_sub(1));
+        let c = t.peek()?;
+        if c.trailing && c.line == line {
+            let text = c.text.clone();
+            let end = c.end;
+            t.next += 1;
+            self.out.push(' ');
+            self.out.push_str(&text);
+            Some(end)
+        } else {
+            None
+        }
+    }
+
+    fn emit_before_close(&mut self, close_offset: usize, prev_end: Option<usize>, indent: usize) {
+        let mut cursor_end = prev_end;
+        loop {
+            let next_c = {
+                let Some(t) = self.trivia.as_mut() else {
+                    break;
+                };
+                match t.peek() {
+                    Some(c) if c.start < close_offset => {
+                        let need_blank =
+                            cursor_end.is_some_and(|pe| t.has_blank_between(pe, c.start));
+                        let c = c.clone();
+                        t.next += 1;
+                        Some((c, need_blank))
+                    }
+                    _ => None,
+                }
+            };
+            let Some((c, need_blank)) = next_c else {
+                break;
+            };
+            if need_blank {
+                self.out.push('\n');
+            }
+            self.write_indent(indent);
+            self.out.push_str(&c.text);
+            self.out.push('\n');
+            cursor_end = Some(c.end);
+        }
     }
 
     fn write_indent(&mut self, level: usize) {
@@ -98,11 +359,19 @@ impl Formatter {
         }
     }
 
-    fn format_items(&mut self, items: &[Item], indent: usize) {
+    fn format_items(
+        &mut self,
+        items: &[Item],
+        indent: usize,
+        initial_prev_end: Option<usize>,
+        _end_offset: usize,
+    ) -> Option<usize> {
+        let mut prev_end = initial_prev_end;
         for (i, item) in items.iter().enumerate() {
-            if i > 0 {
+            let sp = item_span(item);
+            let default_blank = if i > 0 {
                 let prev = &items[i - 1];
-                let tight = matches!(
+                !matches!(
                     (prev, item),
                     (
                         Item::Mod(ModDecl {
@@ -115,14 +384,17 @@ impl Formatter {
                         })
                     ) | (Item::Use(_), Item::Use(_))
                         | (Item::Const(_), Item::Const(_))
-                );
-                if !tight {
-                    self.out.push('\n');
-                }
-            }
+                )
+            } else {
+                false
+            };
+            self.emit_leading(sp.start, prev_end, indent, default_blank);
             self.format_item(item, indent);
+            let trail_end = self.emit_trailing(sp.end);
             self.out.push('\n');
+            prev_end = Some(trail_end.unwrap_or(sp.end));
         }
+        prev_end
     }
 
     fn format_item(&mut self, item: &Item, indent: usize) {
@@ -170,19 +442,22 @@ impl Formatter {
         self.write_indent(indent);
         self.out.push_str("extern ");
         self.format_str_lit(&eb.abi);
-        if eb.fns.is_empty() {
+        if eb.fns.is_empty() && !self.has_comment_between(eb.span.start, eb.span.end) {
             self.out.push_str(" {}");
             return;
         }
         self.out.push_str(" {\n");
+        let mut prev_end = None;
         for (i, func) in eb.fns.iter().enumerate() {
-            if i > 0 && (has_contracts(&eb.fns[i - 1].contracts) || has_contracts(&func.contracts))
-            {
-                self.out.push('\n');
-            }
+            let default_blank = i > 0
+                && (has_contracts(&eb.fns[i - 1].contracts) || has_contracts(&func.contracts));
+            self.emit_leading(func.span.start, prev_end, indent + 1, default_blank);
             self.format_extern_fn(func, indent + 1);
+            let trail_end = self.emit_trailing(func.span.end);
             self.out.push('\n');
+            prev_end = Some(trail_end.unwrap_or(func.span.end));
         }
+        self.emit_before_close(eb.span.end, prev_end, indent + 1);
         self.write_indent(indent);
         self.out.push('}');
     }
@@ -216,10 +491,15 @@ impl Formatter {
         let _ = write!(self.out, "mod {}", m.name);
         match &m.inline_items {
             None => self.out.push(';'),
-            Some(items) if items.is_empty() => self.out.push_str(" {}"),
+            Some(items)
+                if items.is_empty() && !self.has_comment_between(m.span.start, m.span.end) =>
+            {
+                self.out.push_str(" {}")
+            }
             Some(items) => {
                 self.out.push_str(" {\n");
-                self.format_items(items, indent + 1);
+                let last_end = self.format_items(items, indent + 1, None, m.span.end);
+                self.emit_before_close(m.span.end, last_end, indent + 1);
                 self.write_indent(indent);
                 self.out.push('}');
             }
@@ -267,20 +547,26 @@ impl Formatter {
         }
         let _ = write!(self.out, "struct {}", s.name);
         self.format_type_params(&s.type_params);
-        if s.fields.is_empty() {
+        if s.fields.is_empty() && !self.has_comment_between(s.span.start, s.span.end) {
             self.out.push_str(" {}");
             return;
         }
         self.out.push_str(" {\n");
+        let mut prev_end = None;
         for field in &s.fields {
+            self.emit_leading(field.span.start, prev_end, indent + 1, false);
             self.write_indent(indent + 1);
             if field.is_pub {
                 self.out.push_str("pub ");
             }
             let _ = write!(self.out, "{}: ", field.name);
             self.format_type(&field.ty);
-            self.out.push_str(",\n");
+            self.out.push(',');
+            let trail_end = self.emit_trailing(field.span.end);
+            self.out.push('\n');
+            prev_end = Some(trail_end.unwrap_or(field.span.end));
         }
+        self.emit_before_close(s.span.end, prev_end, indent + 1);
         self.write_indent(indent);
         self.out.push('}');
     }
@@ -292,12 +578,14 @@ impl Formatter {
         }
         let _ = write!(self.out, "enum {}", e.name);
         self.format_type_params(&e.type_params);
-        if e.variants.is_empty() {
+        if e.variants.is_empty() && !self.has_comment_between(e.span.start, e.span.end) {
             self.out.push_str(" {}");
             return;
         }
         self.out.push_str(" {\n");
+        let mut prev_end = None;
         for variant in &e.variants {
+            self.emit_leading(variant.span.start, prev_end, indent + 1, false);
             self.write_indent(indent + 1);
             self.out.push_str(&variant.name);
             if let Some(payload) = &variant.payload {
@@ -305,8 +593,12 @@ impl Formatter {
                 self.format_type(payload);
                 self.out.push(')');
             }
-            self.out.push_str(",\n");
+            self.out.push(',');
+            let trail_end = self.emit_trailing(variant.span.end);
+            self.out.push('\n');
+            prev_end = Some(trail_end.unwrap_or(variant.span.end));
         }
+        self.emit_before_close(e.span.end, prev_end, indent + 1);
         self.write_indent(indent);
         self.out.push('}');
     }
@@ -317,22 +609,24 @@ impl Formatter {
         self.format_type_params(&imp.type_params);
         let _ = write!(self.out, " {}", imp.target);
         self.format_type_args(&imp.type_args);
-        if imp.methods.is_empty() {
+        if imp.methods.is_empty() && !self.has_comment_between(imp.span.start, imp.span.end) {
             self.out.push_str(" {}");
             return;
         }
         self.out.push_str(" {\n");
+        let mut prev_end = None;
         for (i, method) in imp.methods.iter().enumerate() {
-            if i > 0 {
-                self.out.push('\n');
-            }
+            self.emit_leading(method.span.start, prev_end, indent + 1, i > 0);
             self.format_fn(
                 method,
                 Some((&imp.target, Some(&imp.type_args))),
                 indent + 1,
             );
+            let trail_end = self.emit_trailing(method.span.end);
             self.out.push('\n');
+            prev_end = Some(trail_end.unwrap_or(method.span.end));
         }
+        self.emit_before_close(imp.span.end, prev_end, indent + 1);
         self.write_indent(indent);
         self.out.push('}');
     }
@@ -344,8 +638,10 @@ impl Formatter {
         indent: usize,
     ) {
         let has_c = self.format_fn_signature_and_contracts(func, impl_target, indent);
-        if has_c {
+        let has_pre_body_comment = self.has_comment_between(func.span.start, func.body.span.start);
+        if has_c || has_pre_body_comment {
             self.out.push('\n');
+            self.emit_before_close(func.body.span.start, None, indent);
             self.write_indent(indent);
         } else {
             self.out.push(' ');
@@ -393,24 +689,36 @@ impl Formatter {
     fn format_contracts(&mut self, contracts: &FnContracts, indent: usize) {
         for clause in &contracts.requires {
             self.out.push('\n');
+            if self.has_comment_between(0, clause.span.start) {
+                self.emit_before_close(clause.span.start, None, indent + 1);
+            }
             self.write_indent(indent + 1);
             self.out.push_str("requires { ");
             self.format_expr(&clause.expr, indent + 1, false);
             self.out.push_str(" }");
+            self.emit_trailing(clause.span.end);
         }
         for clause in &contracts.ensures {
             self.out.push('\n');
+            if self.has_comment_between(0, clause.span.start) {
+                self.emit_before_close(clause.span.start, None, indent + 1);
+            }
             self.write_indent(indent + 1);
             self.out.push_str("ensures { ");
             self.format_expr(&clause.expr, indent + 1, false);
             self.out.push_str(" }");
+            self.emit_trailing(clause.span.end);
         }
         for clause in &contracts.decreases {
             self.out.push('\n');
+            if self.has_comment_between(0, clause.span.start) {
+                self.emit_before_close(clause.span.start, None, indent + 1);
+            }
             self.write_indent(indent + 1);
             self.out.push_str("decreases { ");
             self.format_expr(&clause.expr, indent + 1, false);
             self.out.push_str(" }");
+            self.emit_trailing(clause.span.end);
         }
     }
 
@@ -504,13 +812,22 @@ impl Formatter {
         if block.is_unsafe {
             self.out.push_str("unsafe ");
         }
-        if block.stmts.is_empty() && block.tail.is_none() {
+        if block.stmts.is_empty()
+            && block.tail.is_none()
+            && !self.has_comment_between(block.span.start, block.span.end)
+        {
             self.out.push_str("{}");
             return;
         }
-        self.out.push_str("{\n");
+        self.out.push('{');
+        let mut prev_end = Some(
+            self.emit_trailing(block.span.start + 1)
+                .unwrap_or(block.span.start),
+        );
+        self.out.push('\n');
         let last_idx = block.stmts.len().saturating_sub(1);
         for (i, stmt) in block.stmts.iter().enumerate() {
+            self.emit_leading(stmt.span.start, prev_end, indent + 1, false);
             let next_ambiguous = if i < last_idx {
                 stmt_starts_with_ambiguous_token(&block.stmts[i + 1])
             } else {
@@ -521,13 +838,19 @@ impl Formatter {
             };
             let force_semi = (i == last_idx && block.tail.is_none()) || next_ambiguous;
             self.format_stmt(stmt, indent + 1, force_semi);
+            let trail_end = self.emit_trailing(stmt.span.end);
             self.out.push('\n');
+            prev_end = Some(trail_end.unwrap_or(stmt.span.end));
         }
         if let Some(tail) = &block.tail {
+            self.emit_leading(tail.span.start, prev_end, indent + 1, false);
             self.write_indent(indent + 1);
             self.format_expr(tail, indent + 1, false);
+            let trail_end = self.emit_trailing(tail.span.end);
             self.out.push('\n');
+            prev_end = Some(trail_end.unwrap_or(tail.span.end));
         }
+        self.emit_before_close(block.span.end, prev_end, indent + 1);
         self.write_indent(indent);
         self.out.push('}');
     }
@@ -584,20 +907,30 @@ impl Formatter {
                 let has_clauses = !invariants.is_empty() || !decreases.is_empty();
                 for clause in invariants {
                     self.out.push('\n');
+                    if self.has_comment_between(0, clause.span.start) {
+                        self.emit_before_close(clause.span.start, None, indent + 1);
+                    }
                     self.write_indent(indent + 1);
                     self.out.push_str("invariant { ");
                     self.format_expr(&clause.expr, indent + 1, false);
                     self.out.push_str(" }");
+                    self.emit_trailing(clause.span.end);
                 }
                 for clause in decreases {
                     self.out.push('\n');
+                    if self.has_comment_between(0, clause.span.start) {
+                        self.emit_before_close(clause.span.start, None, indent + 1);
+                    }
                     self.write_indent(indent + 1);
                     self.out.push_str("decreases { ");
                     self.format_expr(&clause.expr, indent + 1, false);
                     self.out.push_str(" }");
+                    self.emit_trailing(clause.span.end);
                 }
-                if has_clauses {
+                let has_pre_body = self.has_comment_between(stmt.span.start, body.span.start);
+                if has_clauses || has_pre_body {
                     self.out.push('\n');
+                    self.emit_before_close(body.span.start, None, indent);
                     self.write_indent(indent);
                 } else {
                     self.out.push(' ');
@@ -617,13 +950,19 @@ impl Formatter {
                 self.format_expr(end, indent, true);
                 for clause in invariants {
                     self.out.push('\n');
+                    if self.has_comment_between(0, clause.span.start) {
+                        self.emit_before_close(clause.span.start, None, indent + 1);
+                    }
                     self.write_indent(indent + 1);
                     self.out.push_str("invariant { ");
                     self.format_expr(&clause.expr, indent + 1, false);
                     self.out.push_str(" }");
+                    self.emit_trailing(clause.span.end);
                 }
-                if !invariants.is_empty() {
+                let has_pre_body = self.has_comment_between(stmt.span.start, body.span.start);
+                if !invariants.is_empty() || has_pre_body {
                     self.out.push('\n');
+                    self.emit_before_close(body.span.start, None, indent);
                     self.write_indent(indent);
                 } else {
                     self.out.push(' ');
@@ -924,7 +1263,18 @@ impl Formatter {
                 self.out.push(' ');
                 self.format_block(then_block, indent);
                 if let Some(else_expr) = else_branch {
-                    self.out.push_str(" else ");
+                    if self.has_comment_between(then_block.span.end, else_expr.span.start) {
+                        self.out.push('\n');
+                        self.emit_before_close(
+                            else_expr.span.start,
+                            Some(then_block.span.end),
+                            indent,
+                        );
+                        self.write_indent(indent);
+                        self.out.push_str("else ");
+                    } else {
+                        self.out.push_str(" else ");
+                    }
                     match &else_expr.kind {
                         ExprKind::If { .. } => self.format_expr(else_expr, indent, false),
                         ExprKind::Block(b) => self.format_block(b, indent),
@@ -943,7 +1293,9 @@ impl Formatter {
                 self.out.push_str("match ");
                 self.format_expr(scrutinee, indent, true);
                 self.out.push_str(" {\n");
+                let mut prev_end = None;
                 for arm in arms {
+                    self.emit_leading(arm.span.start, prev_end, indent + 1, false);
                     self.write_indent(indent + 1);
                     self.format_pattern(&arm.pattern);
                     self.out.push_str(" => ");
@@ -954,8 +1306,11 @@ impl Formatter {
                     ) {
                         self.out.push(',');
                     }
+                    let trail_end = self.emit_trailing(arm.span.end);
                     self.out.push('\n');
+                    prev_end = Some(trail_end.unwrap_or(arm.span.end));
                 }
+                self.emit_before_close(expr.span.end, prev_end, indent + 1);
                 self.write_indent(indent);
                 self.out.push('}');
             }

@@ -5,6 +5,8 @@ All notable changes to **Rattle-ARM (`rattlec`)** are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- **Comment & Blank-Line Preservation in `rattlec fmt` (`src/fmt.rs`)**:
+  - Replaced leading-only comment stripping with a span-driven `TriviaCursor` preserving file-header, leading, trailing, contract/pre-body, pre-`else`, `match`-arm, nested `/* ... */` block, empty-block, and EOF comments plus intentional blank lines (collapsing 2+ blank lines to 1) idempotently (`#D6`).
 - **Short-Circuit `&&` / `||` RHS State & Flow Soundness (`src/verifier.rs`)**:
   - Factored `verify_short_circuit` so `lhs && rhs` and `lhs || rhs` preserve and guard RHS path facts (fixing `if a < v.len() && b < v.len() { v.at(b) }`), merge RHS local/reference mutations via exhaustive `merge_sym_val` (closing a soundness gap where `if flag && set_one(p) {}` falsely proved `ensures { *p == 0 }`), skip dead RHS branches, adopt `rhs_state` directly when short-circuiting is unreachable, and respect RHS `return`/`break`/`continue` (`#D13`).
 - **Linux `fsync` Portability (`src/codegen/runtime_c.rs`)**:

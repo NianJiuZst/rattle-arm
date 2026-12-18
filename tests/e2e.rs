@@ -3111,3 +3111,108 @@ fn cli_broken_pipe_exits_cleanly_d12() {
         out.status.code()
     );
 }
+
+#[test]
+fn formatter_preserves_comments_and_blank_lines_d6() {
+    let src = r#"// file header
+
+
+// constant doc
+const LIM: i64 = 10; // inline const
+
+// struct doc
+pub struct Pair {
+    // field a
+    pub a: i64, // trailing a
+
+    pub b: i64,
+}
+
+// enum doc
+pub enum Kind {
+    // variant one
+    One, // trailing one
+    Two(i64),
+}
+
+impl Pair {
+    // method doc
+    #[total]
+    pub fn sum(&self) -> i64
+        requires { self.a >= -1000 && self.a <= 1000 && self.b >= -1000 && self.b <= 1000 }
+        // between sig and ensures
+        ensures { result == self.a + self.b } // trailing ensures
+    // between ensures and body
+    { // open brace comment
+        /* block /* nested */ comment */
+        let s = self.a + self.b; // inline stmt
+
+        s
+        // before close
+    }
+}
+
+fn demo(x: i64) -> i64 {
+    if x > 0 {
+        return x;
+    }
+    // before else
+    else {
+        match x {
+            // zero arm
+            0 => 0, // trailing arm
+            _ => -1,
+        }
+    }
+}
+
+fn empty_with_comment() {
+    // keep me
+}
+
+fn main() {}
+// eof comment
+"#;
+    let f1 = rattle_arm::fmt::format_source(src).expect("format 1");
+    let f2 = rattle_arm::fmt::format_source(&f1).expect("format 2");
+    assert_eq!(f1, f2, "formatter must be idempotent:\n{f1}");
+    for needle in [
+        "// file header",
+        "// constant doc",
+        "// inline const",
+        "// struct doc",
+        "// field a",
+        "// trailing a",
+        "// enum doc",
+        "// variant one",
+        "// trailing one",
+        "// method doc",
+        "// between sig and ensures",
+        "// trailing ensures",
+        "// between ensures and body",
+        "// open brace comment",
+        "/* block /* nested */ comment */",
+        "// inline stmt",
+        "// before close",
+        "// before else",
+        "// zero arm",
+        "// trailing arm",
+        "// keep me",
+        "// eof comment",
+    ] {
+        assert!(f1.contains(needle), "missing comment '{needle}' in:\n{f1}");
+    }
+    assert!(
+        f1.contains("// method doc\n    #[total]\n    pub fn sum"),
+        "expected no spurious blank line between comment and #[total]:\n{f1}"
+    );
+    assert!(
+        !f1.contains("\n\n\n"),
+        "expected 2+ blank lines collapsed to 1:\n{f1}"
+    );
+    let (ok, _, stderr) = check_source_cli("d6_formatted", &f1);
+    assert!(
+        ok,
+        "formatted source with comments failed check: {stderr}\n{f1}"
+    );
+}
