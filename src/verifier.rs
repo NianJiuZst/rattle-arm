@@ -757,10 +757,27 @@ impl<'a> FnVerifier<'a> {
                 // Follow any `&mut` references (including those stored inside structs/enums or
                 // `RefSubPlace` wrappers) whose pointee may be mutated through `*r` or a call.
                 let mut ref_seeds = modified.clone();
-                self.collect_mut_ref_uses_expr(cond, &mut ref_seeds);
-                self.collect_mut_ref_uses_block(body, &mut ref_seeds);
+                let mut array_mut_roots = BTreeSet::new();
+                self.collect_mut_ref_uses_expr(cond, &mut ref_seeds, &mut array_mut_roots);
+                self.collect_mut_ref_uses_block(body, &mut ref_seeds, &mut array_mut_roots);
                 if let Some(step_block) = step {
-                    self.collect_mut_ref_uses_block(step_block, &mut ref_seeds);
+                    self.collect_mut_ref_uses_block(
+                        step_block,
+                        &mut ref_seeds,
+                        &mut array_mut_roots,
+                    );
+                }
+                for lid in array_mut_roots {
+                    if self
+                        .func
+                        .locals
+                        .get(lid)
+                        .is_some_and(|d| !self.ty_contains_mut_ref(&d.ty))
+                    {
+                        modified.insert(lid);
+                    } else {
+                        ref_seeds.insert(lid);
+                    }
                 }
                 let mut visited_refs = BTreeSet::new();
                 let mut worklist: Vec<LocalId> = ref_seeds.into_iter().collect();
@@ -1186,40 +1203,43 @@ impl<'a> FnVerifier<'a> {
         }
     }
 
-    fn collect_mut_ref_uses_block(&self, block: &MirBlock, out: &mut BTreeSet<LocalId>) {
+    fn collect_mut_ref_uses_block(
+        &self,
+        block: &MirBlock,
+        out: &mut BTreeSet<LocalId>,
+        array_mut_out: &mut BTreeSet<LocalId>,
+    ) {
         for stmt in &block.stmts {
             match stmt {
                 MirStmt::Let { init, .. } => {
                     if self.ty_contains_mut_ref(&init.ty) {
                         collect_referenced_locals_expr(init, out);
-                    } else {
-                        self.collect_mut_ref_uses_expr(init, out);
                     }
+                    self.collect_mut_ref_uses_expr(init, out, array_mut_out);
                 }
                 MirStmt::Assign { place, value, .. } => {
                     if let Some(deref_e) = outermost_deref_expr(&place.kind) {
                         collect_referenced_locals_expr(deref_e, out);
                     }
-                    self.collect_mut_ref_uses_place(place, out);
+                    self.collect_mut_ref_uses_place(place, out, array_mut_out);
                     if self.ty_contains_mut_ref(&value.ty) {
                         collect_referenced_locals_expr(value, out);
-                    } else {
-                        self.collect_mut_ref_uses_expr(value, out);
                     }
+                    self.collect_mut_ref_uses_expr(value, out, array_mut_out);
                 }
-                MirStmt::Expr(e) => self.collect_mut_ref_uses_expr(e, out),
+                MirStmt::Expr(e) => self.collect_mut_ref_uses_expr(e, out, array_mut_out),
                 MirStmt::Return { value, .. } => {
                     if let Some(v) = value {
-                        self.collect_mut_ref_uses_expr(v, out);
+                        self.collect_mut_ref_uses_expr(v, out, array_mut_out);
                     }
                 }
                 MirStmt::While {
                     cond, body, step, ..
                 } => {
-                    self.collect_mut_ref_uses_expr(cond, out);
-                    self.collect_mut_ref_uses_block(body, out);
+                    self.collect_mut_ref_uses_expr(cond, out, array_mut_out);
+                    self.collect_mut_ref_uses_block(body, out, array_mut_out);
                     if let Some(s) = step {
-                        self.collect_mut_ref_uses_block(s, out);
+                        self.collect_mut_ref_uses_block(s, out, array_mut_out);
                     }
                 }
                 MirStmt::Break { .. }
@@ -1229,31 +1249,42 @@ impl<'a> FnVerifier<'a> {
             }
         }
         if let Some(t) = &block.tail {
-            self.collect_mut_ref_uses_expr(t, out);
+            self.collect_mut_ref_uses_expr(t, out, array_mut_out);
         }
     }
 
-    fn collect_mut_ref_uses_place(&self, place: &MirPlace, out: &mut BTreeSet<LocalId>) {
+    fn collect_mut_ref_uses_place(
+        &self,
+        place: &MirPlace,
+        out: &mut BTreeSet<LocalId>,
+        array_mut_out: &mut BTreeSet<LocalId>,
+    ) {
         match &place.kind {
             MirPlaceKind::Local(_) => {}
-            MirPlaceKind::Deref(e) => self.collect_mut_ref_uses_expr(e, out),
-            MirPlaceKind::Field { base, .. } => self.collect_mut_ref_uses_place(base, out),
+            MirPlaceKind::Deref(e) => self.collect_mut_ref_uses_expr(e, out, array_mut_out),
+            MirPlaceKind::Field { base, .. } => {
+                self.collect_mut_ref_uses_place(base, out, array_mut_out);
+            }
             MirPlaceKind::Index { base, index, .. } => {
-                self.collect_mut_ref_uses_place(base, out);
-                self.collect_mut_ref_uses_expr(index, out);
+                self.collect_mut_ref_uses_place(base, out, array_mut_out);
+                self.collect_mut_ref_uses_expr(index, out, array_mut_out);
             }
         }
     }
 
-    fn collect_mut_ref_uses_expr(&self, expr: &MirExpr, out: &mut BTreeSet<LocalId>) {
+    fn collect_mut_ref_uses_expr(
+        &self,
+        expr: &MirExpr,
+        out: &mut BTreeSet<LocalId>,
+        array_mut_out: &mut BTreeSet<LocalId>,
+    ) {
         match &expr.kind {
             MirExprKind::Call { args, .. } | MirExprKind::ExternCall { args, .. } => {
                 for a in args {
                     if self.ty_contains_mut_ref(&a.ty) {
                         collect_referenced_locals_expr(a, out);
-                    } else {
-                        self.collect_mut_ref_uses_expr(a, out);
                     }
+                    self.collect_mut_ref_uses_expr(a, out, array_mut_out);
                 }
             }
             MirExprKind::If {
@@ -1261,26 +1292,28 @@ impl<'a> FnVerifier<'a> {
                 then_block,
                 else_expr,
             } => {
-                self.collect_mut_ref_uses_expr(cond, out);
-                self.collect_mut_ref_uses_block(then_block, out);
+                self.collect_mut_ref_uses_expr(cond, out, array_mut_out);
+                self.collect_mut_ref_uses_block(then_block, out, array_mut_out);
                 if let Some(e) = else_expr {
-                    self.collect_mut_ref_uses_expr(e, out);
+                    self.collect_mut_ref_uses_expr(e, out, array_mut_out);
                 }
             }
-            MirExprKind::Block(b) => self.collect_mut_ref_uses_block(b, out),
+            MirExprKind::Block(b) => self.collect_mut_ref_uses_block(b, out, array_mut_out),
             MirExprKind::Match { scrutinee, arms } => {
-                self.collect_mut_ref_uses_expr(scrutinee, out);
+                if self.ty_contains_mut_ref(&scrutinee.ty) {
+                    collect_referenced_locals_expr(scrutinee, out);
+                }
+                self.collect_mut_ref_uses_expr(scrutinee, out, array_mut_out);
                 for arm in arms {
-                    self.collect_mut_ref_uses_expr(&arm.body, out);
+                    self.collect_mut_ref_uses_expr(&arm.body, out, array_mut_out);
                 }
             }
             MirExprKind::StructLit { fields, .. } => {
                 for f in fields {
                     if self.ty_contains_mut_ref(&f.ty) {
                         collect_referenced_locals_expr(f, out);
-                    } else {
-                        self.collect_mut_ref_uses_expr(f, out);
                     }
+                    self.collect_mut_ref_uses_expr(f, out, array_mut_out);
                 }
             }
             MirExprKind::EnumLit {
@@ -1288,21 +1321,34 @@ impl<'a> FnVerifier<'a> {
             } => {
                 if self.ty_contains_mut_ref(&p.ty) {
                     collect_referenced_locals_expr(p, out);
-                } else {
-                    self.collect_mut_ref_uses_expr(p, out);
                 }
+                self.collect_mut_ref_uses_expr(p, out, array_mut_out);
             }
             MirExprKind::AddrOf { place, mutable } => {
-                if *mutable {
+                if *mutable || self.ty_contains_mut_ref(&place.ty) {
                     collect_referenced_locals_place(place, out);
                 } else {
-                    self.collect_mut_ref_uses_place(place, out);
+                    self.collect_mut_ref_uses_place(place, out, array_mut_out);
                 }
             }
-            MirExprKind::ArrayToSlice { place, .. } => self.collect_mut_ref_uses_place(place, out),
-            MirExprKind::BuiltinCall { args, .. } | MirExprKind::ArrayLit(args) => {
+            MirExprKind::ArrayToSlice { place, .. } => {
+                if self.ty_contains_mut_ref(&place.ty) {
+                    collect_referenced_locals_place(place, out);
+                } else {
+                    self.collect_mut_ref_uses_place(place, out, array_mut_out);
+                }
+            }
+            MirExprKind::BuiltinCall { args, .. } => {
                 for a in args {
-                    self.collect_mut_ref_uses_expr(a, out);
+                    self.collect_mut_ref_uses_expr(a, out, array_mut_out);
+                }
+            }
+            MirExprKind::ArrayLit(args) => {
+                for a in args {
+                    if self.ty_contains_mut_ref(&a.ty) {
+                        collect_referenced_locals_expr(a, array_mut_out);
+                    }
+                    self.collect_mut_ref_uses_expr(a, out, array_mut_out);
                 }
             }
             MirExprKind::Binary { lhs, rhs, .. }
@@ -1322,33 +1368,40 @@ impl<'a> FnVerifier<'a> {
                 ..
             }
             | MirExprKind::StrFromRaw { ptr: lhs, len: rhs } => {
-                self.collect_mut_ref_uses_expr(lhs, out);
-                self.collect_mut_ref_uses_expr(rhs, out);
+                self.collect_mut_ref_uses_expr(lhs, out, array_mut_out);
+                self.collect_mut_ref_uses_expr(rhs, out, array_mut_out);
+            }
+            MirExprKind::ArrayRepeat { elem: inner, .. } => {
+                if self.ty_contains_mut_ref(&inner.ty) {
+                    collect_referenced_locals_expr(inner, array_mut_out);
+                }
+                self.collect_mut_ref_uses_expr(inner, out, array_mut_out);
             }
             MirExprKind::Unary { expr: inner, .. }
             | MirExprKind::Cast { expr: inner, .. }
             | MirExprKind::Deref(inner)
             | MirExprKind::Field { base: inner, .. }
             | MirExprKind::Len(inner)
-            | MirExprKind::ArrayRepeat { elem: inner, .. }
             | MirExprKind::Old(inner)
             | MirExprKind::HeapAlloc { count: inner, .. }
             | MirExprKind::HeapFree { ptr: inner }
             | MirExprKind::HeapIsNull { ptr: inner }
-            | MirExprKind::StrPtr(inner) => self.collect_mut_ref_uses_expr(inner, out),
+            | MirExprKind::StrPtr(inner) => {
+                self.collect_mut_ref_uses_expr(inner, out, array_mut_out);
+            }
             MirExprKind::HeapWrite {
                 ptr, index, value, ..
             } => {
-                self.collect_mut_ref_uses_expr(ptr, out);
-                self.collect_mut_ref_uses_expr(index, out);
-                self.collect_mut_ref_uses_expr(value, out);
+                self.collect_mut_ref_uses_expr(ptr, out, array_mut_out);
+                self.collect_mut_ref_uses_expr(index, out, array_mut_out);
+                self.collect_mut_ref_uses_expr(value, out, array_mut_out);
             }
             MirExprKind::SubSlice {
                 base, start, end, ..
             } => {
-                self.collect_mut_ref_uses_expr(base, out);
-                self.collect_mut_ref_uses_expr(start, out);
-                self.collect_mut_ref_uses_expr(end, out);
+                self.collect_mut_ref_uses_expr(base, out, array_mut_out);
+                self.collect_mut_ref_uses_expr(start, out, array_mut_out);
+                self.collect_mut_ref_uses_expr(end, out, array_mut_out);
             }
             _ => {}
         }
@@ -1368,6 +1421,15 @@ impl<'a> FnVerifier<'a> {
     ) -> bool {
         match ty {
             Ty::Ref { mutable: true, .. } | Ty::SliceRef { mutable: true, .. } => true,
+            // An immutable ref/slice to a type containing `&mut` still permits writing through `*s.r`.
+            Ty::Ref {
+                inner,
+                mutable: false,
+            } => self.ty_contains_mut_ref_inner(inner, seen_structs, seen_enums),
+            Ty::SliceRef {
+                elem,
+                mutable: false,
+            } => self.ty_contains_mut_ref_inner(elem, seen_structs, seen_enums),
             Ty::Array(elem, _) => self.ty_contains_mut_ref_inner(elem, seen_structs, seen_enums),
             Ty::Struct(sid) => {
                 if !seen_structs.insert(*sid) {
@@ -1389,6 +1451,53 @@ impl<'a> FnVerifier<'a> {
                 })
             }
             _ => false,
+        }
+    }
+
+    fn havoc_nested_mut_targets_in_arg(
+        &mut self,
+        arg_expr: &MirExpr,
+        arg_val: &SymVal,
+        pty: &Ty,
+        state: &mut SymState,
+    ) {
+        if !self.ty_contains_mut_ref(pty) {
+            return;
+        }
+        let inspected = match pty {
+            Ty::Ref { .. } => self.deref_sym_val(arg_val, state),
+            _ => arg_val.clone(),
+        };
+        let mut to_havoc = BTreeSet::new();
+        let mut stack = Vec::new();
+        let mut has_nested_ref_param = false;
+        collect_reachable_ref_targets(&inspected, &mut stack, &mut has_nested_ref_param);
+        let mut visited_refs = BTreeSet::new();
+        while let Some(lid) = stack.pop() {
+            if !visited_refs.insert(lid) {
+                continue;
+            }
+            if let Some(target_val) = state.locals.get(&lid) {
+                collect_reachable_ref_targets(target_val, &mut stack, &mut has_nested_ref_param);
+            }
+            to_havoc.insert(lid);
+        }
+        if has_nested_ref_param {
+            let mut roots = BTreeSet::new();
+            collect_expr_root_local(arg_expr, &mut roots);
+            to_havoc.extend(roots);
+        }
+        if !to_havoc.is_empty() {
+            self.havoc_locals(&to_havoc, state);
+        }
+    }
+
+    fn bind_ref_for_aggregate(expr: &MirExpr, val: SymVal) -> SymVal {
+        match (&expr.kind, val) {
+            (MirExprKind::Local(lid), SymVal::RefParam { target, .. }) => {
+                SymVal::RefSubPlace { root: *lid, target }
+            }
+            (_, other) => other,
         }
     }
 
@@ -1511,16 +1620,14 @@ impl<'a> FnVerifier<'a> {
                         );
                     }
                     SymVal::RefParam { name, .. } => {
-                        // Update parameter's pointee inside state if directly named
-                        if let MirExprKind::Local(lid) = ptr_expr.kind {
-                            state.locals.insert(
-                                lid,
-                                SymVal::RefParam {
-                                    name,
-                                    target: Box::new(val),
-                                },
-                            );
-                        }
+                        Self::update_ref_target_in_expr(
+                            ptr_expr,
+                            SymVal::RefParam {
+                                name,
+                                target: Box::new(val),
+                            },
+                            state,
+                        );
                     }
                     _ => {}
                 }
@@ -2167,6 +2274,9 @@ impl<'a> FnVerifier<'a> {
                     if flow != Flow::Next {
                         return Ok((SymVal::Unit, flow));
                     }
+                    // Array containers cannot preserve per-element `RefLocal` identity, so
+                    // conservatively havoc any mutable-ref targets stored inside elements.
+                    self.havoc_nested_mut_targets_in_arg(e, &v, &e.ty, state);
                     arr = Term::Store(
                         Box::new(arr),
                         Box::new(Term::Const(i as i128)),
@@ -2186,6 +2296,7 @@ impl<'a> FnVerifier<'a> {
                 if flow != Flow::Next {
                     return Ok((SymVal::Unit, flow));
                 }
+                self.havoc_nested_mut_targets_in_arg(elem, &v, &elem.ty, state);
                 let mut arr = Term::var(self.fresh_name("arr_rep"));
                 if *count <= 16 {
                     let vt = v.as_int();
@@ -2212,7 +2323,7 @@ impl<'a> FnVerifier<'a> {
                     if flow != Flow::Next {
                         return Ok((SymVal::Unit, flow));
                     }
-                    vals.push(v);
+                    vals.push(Self::bind_ref_for_aggregate(f, v));
                 }
                 Ok((SymVal::Struct(vals), Flow::Next))
             }
@@ -2226,7 +2337,7 @@ impl<'a> FnVerifier<'a> {
                     if flow != Flow::Next {
                         return Ok((SymVal::Unit, flow));
                     }
-                    pv
+                    Self::bind_ref_for_aggregate(p, pv)
                 } else {
                     SymVal::Unit
                 };
@@ -2336,6 +2447,9 @@ impl<'a> FnVerifier<'a> {
                             inner,
                             mutable: true,
                         } => {
+                            if self.ty_contains_mut_ref(inner) {
+                                self.havoc_nested_mut_targets_in_arg(arg_expr, arg_val, pty, state);
+                            }
                             let tag =
                                 self.fresh_name(&format!("out_{}", callee_fn.locals[pid].name));
                             let new_target = self.fresh_sym_val(&tag, inner, &mut state.path);
@@ -2382,7 +2496,9 @@ impl<'a> FnVerifier<'a> {
                             }
                             callee_post_state.locals.insert(pid, updated);
                         }
-                        _ => {}
+                        _ => {
+                            self.havoc_nested_mut_targets_in_arg(arg_expr, arg_val, pty, state);
+                        }
                     }
                 }
 
@@ -2462,6 +2578,9 @@ impl<'a> FnVerifier<'a> {
                         mutable: true,
                     } = pty
                     {
+                        if self.ty_contains_mut_ref(inner) {
+                            self.havoc_nested_mut_targets_in_arg(arg_expr, arg_val, pty, state);
+                        }
                         let tag = self.fresh_name(&format!("ext_out_{i}"));
                         let new_target = self.fresh_sym_val(&tag, inner, &mut state.path);
                         self.havoc_mut_ref_arg(arg_expr, arg_val, new_target.clone(), state)?;
@@ -2472,6 +2591,8 @@ impl<'a> FnVerifier<'a> {
                                 target: Box::new(new_target),
                             },
                         );
+                    } else {
+                        self.havoc_nested_mut_targets_in_arg(arg_expr, arg_val, pty, state);
                     }
                 }
 

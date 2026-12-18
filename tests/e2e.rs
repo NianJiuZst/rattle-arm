@@ -3763,6 +3763,128 @@ fn main() -> i64 {
 "#,
             "index out of bounds",
         ),
+        (
+            "rt1_enum_in_struct_while_mut",
+            r#"
+enum Holder { R(&mut usize), Empty }
+struct Outer { h: Holder }
+fn main() -> i64 {
+    let arr: [i64; 3] = [10, 20, 30];
+    let mut idx: usize = 0;
+    let o = Outer { h: Holder::R(&mut idx) };
+    let mut i: i64 = 0;
+    while i < 1 {
+        match o.h {
+            Holder::R(p) => { *p = 999999; }
+            Holder::Empty => {}
+        }
+        i = i + 1;
+    }
+    println_i64(arr[idx]);
+    0
+}
+"#,
+            "index out of bounds",
+        ),
+        (
+            "rt2_imm_ref_to_struct_wrapping_mut_in_while",
+            r#"
+struct WrapMut { r: &mut usize }
+fn evil(s: &WrapMut) { *s.r = 999999; }
+fn main() -> i64 {
+    let arr: [i64; 3] = [10, 20, 30];
+    let mut idx: usize = 0;
+    let w = WrapMut { r: &mut idx };
+    let mut i: i64 = 0;
+    while i < 1 {
+        evil(&w);
+        i = i + 1;
+    }
+    println_i64(arr[idx]);
+    0
+}
+"#,
+            "index out of bounds",
+        ),
+        (
+            "array_lit_wrap_mut_in_while",
+            r#"
+struct WrapMut { r: &mut usize }
+fn main() -> i64 {
+    let arr: [i64; 3] = [10, 20, 30];
+    let mut idx: usize = 0;
+    let mut i: i64 = 0;
+    while i < 1 {
+        let ws = [WrapMut { r: &mut idx }];
+        *ws[0].r = 999999;
+        i = i + 1;
+    }
+    println_i64(arr[idx]);
+    0
+}
+"#,
+            "index out of bounds",
+        ),
+        (
+            "non_loop_imm_ref_to_struct_wrap_mut_call",
+            r#"
+struct WrapMut { r: &mut usize }
+fn evil(s: &WrapMut) { *s.r = 999999; }
+fn main() -> i64 {
+    let arr: [i64; 3] = [10, 20, 30];
+    let mut idx: usize = 0;
+    let w = WrapMut { r: &mut idx };
+    evil(&w);
+    println_i64(arr[idx]);
+    0
+}
+"#,
+            "index out of bounds",
+        ),
+        (
+            "non_loop_by_val_struct_wrap_mut_call",
+            r#"
+struct WrapMut { r: &mut usize }
+fn evil_val(s: WrapMut) { *s.r = 999999; }
+fn main() -> i64 {
+    let arr: [i64; 3] = [10, 20, 30];
+    let mut idx: usize = 0;
+    let w = WrapMut { r: &mut idx };
+    evil_val(w);
+    println_i64(arr[idx]);
+    0
+}
+"#,
+            "index out of bounds",
+        ),
+        (
+            "nested_ref_param_in_struct_write_stale",
+            r#"
+struct WrapMut { r: &mut usize }
+fn evil(s: &WrapMut) requires { *s.r == 0 } {
+    let arr: [i64; 3] = [10, 20, 30];
+    *s.r = 999999;
+    println_i64(arr[*s.r]);
+}
+fn main() -> i64 { 0 }
+"#,
+            "index out of bounds",
+        ),
+        (
+            "ref_param_wrapped_in_struct_call",
+            r#"
+struct WrapMut { r: &mut usize }
+fn evil(s: &WrapMut) { *s.r = 999999; }
+fn caller(p: &mut usize) requires { *p == 0 } {
+    let arr: [i64; 3] = [10, 20, 30];
+    let w = WrapMut { r: p };
+    evil(&w);
+    println_i64(arr[*p]);
+}
+fn main() -> i64 { let mut idx: usize = 0; caller(&mut idx); 0 }
+"#,
+            "index out of bounds",
+        ),
     ];
 
     for (name, src, needle) in rejected_cases {
