@@ -1093,7 +1093,7 @@ fn lsp_pos_to_byte_offset(source: &str, target_line: u32, target_char: u32) -> u
         }
     }
     let rest = &source[line_start..];
-    let line_end = rest.find('\n').map_or(rest.len(), |i| i);
+    let line_end = rest.find('\n').unwrap_or(rest.len());
     let line_str = rest[..line_end]
         .strip_suffix('\r')
         .unwrap_or(&rest[..line_end]);
