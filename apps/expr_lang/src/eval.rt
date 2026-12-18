@@ -115,8 +115,7 @@ fn names_eq(prog: &Program, a_id: usize, b_id: usize) -> bool {
     if a_id == b_id {
         return true;
     }
-    let slen = prog.strings.len();
-    if a_id < slen && b_id < slen {
+    if a_id < prog.strings.len() && b_id < prog.strings.len() {
         let a = prog.strings.at(a_id);
         let b = prog.strings.at(b_id);
         a.eq_str(b.as_str())
@@ -178,10 +177,7 @@ fn eval_expr(
     eid: usize,
     err: &mut ErrState,
 ) -> Val {
-    if err.has_err {
-        return val_int(0);
-    }
-    if eid >= prog.exprs.len() {
+    if err.has_err || eid >= prog.exprs.len() {
         return val_int(0);
     }
     let e = prog.exprs.at(eid);
@@ -338,15 +334,12 @@ fn eval_expr(
                     lv.int_val == rv.int_val
                 } else if lv.kind == TY_BOOL {
                     lv.bool_val == rv.bool_val
+                } else if lv.str_id < env.str_pool.len() && rv.str_id < env.str_pool.len() {
+                    let ls = env.str_pool.at(lv.str_id);
+                    let rs = env.str_pool.at(rv.str_id);
+                    ls.eq_str(rs.as_str())
                 } else {
-                    let plen = env.str_pool.len();
-                    if lv.str_id < plen && rv.str_id < plen {
-                        let ls = env.str_pool.at(lv.str_id);
-                        let rs = env.str_pool.at(rv.str_id);
-                        ls.eq_str(rs.as_str())
-                    } else {
-                        false
-                    }
+                    false
                 };
                 if e.op == OP_EQ { val_bool(eq) } else { val_bool(!eq) }
             } else {
@@ -410,10 +403,7 @@ fn eval_block(
     bid: usize,
     err: &mut ErrState,
 ) {
-    if err.has_err || env.returning {
-        return;
-    }
-    if bid >= prog.blocks.len() {
+    if err.has_err || env.returning || bid >= prog.blocks.len() {
         return;
     }
     let scope_base = env.bindings.len();
@@ -437,10 +427,7 @@ fn eval_stmt(
     sid: usize,
     err: &mut ErrState,
 ) {
-    if err.has_err || env.returning {
-        return;
-    }
-    if sid >= prog.stmts.len() {
+    if err.has_err || env.returning || sid >= prog.stmts.len() {
         return;
     }
     let st = prog.stmts.at(sid);

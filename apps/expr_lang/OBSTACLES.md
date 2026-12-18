@@ -4,16 +4,13 @@ Encountered while building, formally verifying, compiling (default and `-O`), an
 
 ---
 
-## 1. New Verifier Bug Discovered (with Minimal Repro)
+## 1. Verifier Bug Discovered & Resolved (`#D13`)
 
-### 1.1 Method call postconditions on the RHS of short-circuit `&&` / `||` are lost
-- **Severity**: High (verifier completeness)
-- **Repro**: `repros/short_circuit_method_call.rt`
-- **Command**: `./target/release/rattlec check apps/expr_lang/repros/short_circuit_method_call.rt`
-- **Expected**: Verification succeeds; `a < v.len() && b < v.len()` implies `b < *v.len`.
-- **Actual**: Fails with `unproved goal: (b + 1) <= *v.len`, counterexample `ret_std_vec_Vec__usize_len#0 in [1, 18446744073709551615], ret_std_vec_Vec__usize_len#1 >= 2, *v.len = 1`. The RHS call's `ensures { result == self.len }` is not linked to `*v.len` inside the branch.
-- **Same behavior with `||`**: in `eval_expr`, `eval_block`, and `eval_stmt`, `if err.has_err || eid >= prog.exprs.len()` failed to prove `eid < *prog.exprs.len`.
-- **Workaround**: Hoist `let slen = prog.strings.len();` before `&&` or split `if err.has_err { return; }` and `if eid >= prog.exprs.len() { return; }` into separate guards.
+### 1.1 Method call postconditions on the RHS of short-circuit `&&` / `||` — **RESOLVED** (`0e0cbd1`)
+- **Severity**: High (verifier completeness & soundness)
+- **Repro**: `repros/short_circuit_method_call.rt` (historical; now passes with 16 obligations discharged)
+- **Original failure** (on `94b0c52`): `if a < v.len() && b < v.len() { v.at(b) }` failed with `unproved goal: (b + 1) <= *v.len` (`ret_std_vec_Vec__usize_len#1 >= 2, *v.len = 1`), and `if err.has_err || eid >= prog.exprs.len()` failed identically.
+- **Resolution**: Fixed in `51adbe8` (`0e0cbd1`). All 5 hoisted `len()` / split-`if` workarounds in `src/eval.rt` (`names_eq`, `eval_expr` ×2, `eval_block`, `eval_stmt`) have been simplified back to inline `&&` / `||`.
 
 ---
 
