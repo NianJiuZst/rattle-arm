@@ -5032,6 +5032,7 @@ fn collect_idents_expr(expr: &Expr, out: &mut HashSet<String>) {
             collect_idents_expr(body, out);
         }
         ExprKind::IntLit(_)
+        | ExprKind::ByteLit(_)
         | ExprKind::FloatLit(_)
         | ExprKind::BoolLit(_)
         | ExprKind::StrLit(_)
