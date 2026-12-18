@@ -1060,14 +1060,27 @@ impl fmt::Display for CfgProgram {
 // ============================================================================
 
 pub fn lower_to_cfg(program: &MirProgram, source: &str) -> CfgProgram {
-    lower_to_cfg_mode(program, source, false)
+    lower_to_cfg_mode(program, source, false, None)
 }
 
 pub fn lower_to_cfg_test_runner(program: &MirProgram, source: &str) -> CfgProgram {
-    lower_to_cfg_mode(program, source, true)
+    lower_to_cfg_mode(program, source, true, None)
 }
 
-fn lower_to_cfg_mode(program: &MirProgram, source: &str, test_mode: bool) -> CfgProgram {
+pub fn lower_to_cfg_test_runner_filtered(
+    program: &MirProgram,
+    source: &str,
+    filter: Option<&str>,
+) -> CfgProgram {
+    lower_to_cfg_mode(program, source, true, filter)
+}
+
+fn lower_to_cfg_mode(
+    program: &MirProgram,
+    source: &str,
+    test_mode: bool,
+    test_filter: Option<&str>,
+) -> CfgProgram {
     let mut strings = Vec::new();
     let mut cfg_fns = Vec::new();
     let mut main_symbol = None;
@@ -1083,7 +1096,13 @@ fn lower_to_cfg_mode(program: &MirProgram, source: &str, test_mode: bool) -> Cfg
     }
 
     if test_mode {
-        let harness = build_test_harness(program, &mut strings);
+        let selected: Vec<FnId> = program
+            .test_fns
+            .iter()
+            .copied()
+            .filter(|&fid| test_filter.is_none_or(|pat| program.functions[fid].name.contains(pat)))
+            .collect();
+        let harness = build_test_harness(program, &selected, &mut strings);
         main_symbol = Some(harness.symbol.clone());
         main_returns_i64 = false;
         cfg_fns.push(harness);
@@ -1097,7 +1116,11 @@ fn lower_to_cfg_mode(program: &MirProgram, source: &str, test_mode: bool) -> Cfg
     }
 }
 
-fn build_test_harness(program: &MirProgram, strings: &mut Vec<String>) -> CfgFn {
+fn build_test_harness(
+    program: &MirProgram,
+    selected_tests: &[FnId],
+    strings: &mut Vec<String>,
+) -> CfgFn {
     let mut insts = Vec::new();
     let mut intern = |s: &str| -> usize {
         if let Some(pos) = strings.iter().position(|e| e == s) {
@@ -1108,7 +1131,7 @@ fn build_test_harness(program: &MirProgram, strings: &mut Vec<String>) -> CfgFn 
         id
     };
 
-    let header = format!("running {} test(s)\n", program.test_fns.len());
+    let header = format!("running {} test(s)\n", selected_tests.len());
     let hdr_id = intern(&header);
     insts.push(CfgInst::ConstStr {
         dst: SlotRef { offset: 0 },
@@ -1123,7 +1146,7 @@ fn build_test_harness(program: &MirProgram, strings: &mut Vec<String>) -> CfgFn 
     let ok_str = "ok\n";
     let ok_id = intern(ok_str);
 
-    for &fid in &program.test_fns {
+    for &fid in selected_tests {
         let f = &program.functions[fid];
         let prefix = format!("test {} ... ", f.name);
         let pre_id = intern(&prefix);
@@ -1155,7 +1178,7 @@ fn build_test_harness(program: &MirProgram, strings: &mut Vec<String>) -> CfgFn 
 
     let summary = format!(
         "\ntest result: ok. {} passed; 0 failed\n",
-        program.test_fns.len()
+        selected_tests.len()
     );
     let sum_id = intern(&summary);
     insts.push(CfgInst::ConstStr {

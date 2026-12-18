@@ -19,7 +19,7 @@ pub mod verifier;
 
 use std::path::{Path, PathBuf};
 
-use crate::mir::{CfgProgram, MirProgram, lower_to_cfg, lower_to_cfg_test_runner};
+use crate::mir::{CfgProgram, MirProgram, lower_to_cfg, lower_to_cfg_test_runner_filtered};
 use crate::span::{DiagStage, Diagnostic};
 use crate::target::Target;
 use crate::verifier::{VerificationReport, verify_program};
@@ -75,32 +75,41 @@ pub fn check_source_with_dir(
 }
 
 pub fn compile_source(source: &str, opts: &CompileOptions) -> Result<CompileArtifact, Diagnostic> {
-    compile_internal(source, opts, false, true)
+    compile_internal(source, opts, false, None, true)
 }
 
 pub fn compile_source_no_main(
     source: &str,
     opts: &CompileOptions,
 ) -> Result<CompileArtifact, Diagnostic> {
-    compile_internal(source, opts, false, false)
+    compile_internal(source, opts, false, None, false)
 }
 
 pub fn compile_test_runner(
     source: &str,
     opts: &CompileOptions,
 ) -> Result<CompileArtifact, Diagnostic> {
-    compile_internal(source, opts, true, true)
+    compile_internal(source, opts, true, None, true)
+}
+
+pub fn compile_test_runner_filtered(
+    source: &str,
+    opts: &CompileOptions,
+    filter: Option<&str>,
+) -> Result<CompileArtifact, Diagnostic> {
+    compile_internal(source, opts, true, filter, true)
 }
 
 fn compile_internal(
     source: &str,
     opts: &CompileOptions,
     test_mode: bool,
+    test_filter: Option<&str>,
     emit_main: bool,
 ) -> Result<CompileArtifact, Diagnostic> {
     let (mir, report) = check_source_with_dir(source, opts.base_dir.as_deref(), opts.unproved)?;
     let mut cfg = if test_mode {
-        lower_to_cfg_test_runner(&mir, source)
+        lower_to_cfg_test_runner_filtered(&mir, source, test_filter)
     } else {
         lower_to_cfg(&mir, source)
     };
@@ -145,7 +154,16 @@ pub fn build_test_executable(
     out_path: &Path,
     opts: &CompileOptions,
 ) -> Result<CompileArtifact, Diagnostic> {
-    let artifact = compile_test_runner(source, opts)?;
+    build_test_executable_filtered(source, out_path, opts, None)
+}
+
+pub fn build_test_executable_filtered(
+    source: &str,
+    out_path: &Path,
+    opts: &CompileOptions,
+    filter: Option<&str>,
+) -> Result<CompileArtifact, Diagnostic> {
+    let artifact = compile_test_runner_filtered(source, opts, filter)?;
     assemble_or_link(&artifact, out_path, opts.target, false)?;
     Ok(artifact)
 }

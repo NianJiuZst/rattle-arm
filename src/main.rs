@@ -5,7 +5,7 @@ use std::process::{Command, ExitCode};
 use rattle_arm::span::DiagStage;
 use rattle_arm::target::Target;
 use rattle_arm::{
-    CompileOptions, build_executable, build_object_no_main, build_test_executable, cert,
+    CompileOptions, build_executable, build_object_no_main, build_test_executable_filtered, cert,
     check_source_with_dir, compile_source, compile_source_no_main, fmt, lsp, project,
 };
 
@@ -17,7 +17,7 @@ USAGE:\n\
   rattlec check [<file.rt>] [--unproved] [--emit-cert <json>]  Verify contracts and types\n\
   rattlec build [<file.rt>] [-o <out>] [--target <triple>] [--obj] [--no-main] [-O|--opt|--release] [--unproved] [--emit-cert <json>]\n\
   rattlec run   [<file.rt>] [-O|--opt|--release] [--unproved] [--verbose]\n\
-  rattlec test  [<file.rt>] [-O|--opt|--release] [--unproved] [--verbose]\n\
+  rattlec test  [<file.rt>] [--filter <pattern>] [-O|--opt|--release] [--unproved] [--verbose]\n\
   rattlec fmt   [<files.rt>...] [--check]                      Format .rt source files\n\
   rattlec lsp                                                  Start Language Server (stdio JSON-RPC)\n\
   rattlec emit-mir [<file.rt>] [-O|--opt] [--unproved]         Print CFG MIR\n\
@@ -44,7 +44,7 @@ fn subcommand_usage(cmd: &str) -> Option<&'static str> {
             "USAGE:\n  rattlec run [<file.rt>] [-O|--opt|--release] [--unproved] [--verbose]\n\nVerify, compile, and run a Rattle-ARM program.\n",
         ),
         "test" => Some(
-            "USAGE:\n  rattlec test [<file.rt>] [-O|--opt|--release] [--unproved] [--verbose]\n\nVerify, compile, and run #[test] functions.\n",
+            "USAGE:\n  rattlec test [<file.rt>] [--filter <pattern>] [-O|--opt|--release] [--unproved] [--verbose]\n\nVerify, compile, and run #[test] functions.\n",
         ),
         "fmt" => {
             Some("USAGE:\n  rattlec fmt [<files.rt>...] [--check]\n\nFormat .rt source files.\n")
@@ -154,6 +154,7 @@ fn run_cli() -> Result<ExitCode, String> {
     let mut output: Option<PathBuf> = None;
     let mut target_arg: Option<String> = None;
     let mut cert_path: Option<PathBuf> = None;
+    let mut test_filter: Option<String> = None;
     let mut unproved = false;
     let mut optimize = false;
     let mut emit_obj = false;
@@ -184,6 +185,13 @@ fn run_cli() -> Result<ExitCode, String> {
                 }
                 cert_path = Some(PathBuf::from(&args[i]));
             }
+            "--filter" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("missing value after --filter".to_string());
+                }
+                test_filter = Some(args[i].clone());
+            }
             "--unproved" => unproved = true,
             "-O" | "--opt" | "--release" => optimize = true,
             "--obj" => emit_obj = true,
@@ -204,6 +212,10 @@ fn run_cli() -> Result<ExitCode, String> {
             }
         }
         i += 1;
+    }
+
+    if test_filter.is_some() && cmd != "test" {
+        return Err("'--filter' is only valid with 'rattlec test'".to_string());
     }
 
     // Resolve input file: explicit `.rt` path, or discover `rattle.toml` in current/parent directory
@@ -405,14 +417,36 @@ fn run_cli() -> Result<ExitCode, String> {
                 std::process::id(),
                 file.file_stem().and_then(|s| s.to_str()).unwrap_or("suite")
             ));
-            let artifact = build_test_executable(&source, &exe_path, &test_opts)
-                .map_err(|d| d.render(&filename, &source))?;
+            let artifact = build_test_executable_filtered(
+                &source,
+                &exe_path,
+                &test_opts,
+                test_filter.as_deref(),
+            )
+            .map_err(|d| d.render(&filename, &source))?;
             if verbose && let Some(rep) = artifact.report {
                 eprint!("{}", rep.render());
             }
-            if artifact.mir.test_fns.is_empty() {
+            let total_tests = artifact.mir.test_fns.len();
+            let matched_tests = artifact
+                .mir
+                .test_fns
+                .iter()
+                .filter(|&&fid| {
+                    test_filter
+                        .as_deref()
+                        .is_none_or(|pat| artifact.mir.functions[fid].name.contains(pat))
+                })
+                .count();
+            if matched_tests == 0 {
                 let _ = std::fs::remove_file(&exe_path);
-                println!("running 0 tests\n\ntest result: ok. 0 passed; 0 failed");
+                if let Some(pat) = &test_filter {
+                    println!(
+                        "running 0 tests (filter '{pat}' matched 0 of {total_tests} tests)\n\ntest result: ok. 0 passed; 0 failed"
+                    );
+                } else {
+                    println!("running 0 tests\n\ntest result: ok. 0 passed; 0 failed");
+                }
                 return Ok(ExitCode::SUCCESS);
             }
             let status = Command::new(&exe_path).status().map_err(|e| {

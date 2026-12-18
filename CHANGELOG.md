@@ -5,6 +5,12 @@ All notable changes to **Rattle-ARM (`rattlec`)** are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **LSP Go-to-Definition & Completion (`src/lsp.rs`, `src/stdlib.rs`, `tests/lsp_e2e.rs`)**:
+  - Added `definitionProvider: true` (`textDocument/definition`) resolving functions, structs, enums, variants, constants, `impl` methods, modules, and `use` imports (same-file and external `.rt` modules).
+  - Added `completionProvider` (`textDocument/completion`, trigger characters `[".", ":"]`) for keywords, primitives, builtins, in-scope items, all 13 `std::*` modules and parsed `pub` exports, enum variants / associated functions, and receiver-typed `.` fields & methods with `last_good_ast` fallback during mid-edit parse errors.
+- **`rattlec test --filter <pattern>` & 6-App CI (`src/main.rs`, `src/lib.rs`, `src/mir.rs`, `.github/workflows/ci.yml`, `tests/cli_e2e.rs`)**:
+  - Added substring `--filter <pattern>` to `rattlec test` (with backward-compatible `compile_test_runner_filtered` / `build_test_executable_filtered` APIs and clean exit `0` message when 0 tests match).
+  - Added `apps/text_diff/run_tests.sh` to `.github/workflows/ci.yml` so all 6 verified apps run on the 3-OS matrix.
 - **Byte Literals (`u8`) (`src/lexer.rs`, `src/ast.rs`, `src/parser.rs`, `src/module.rs`, `src/generics.rs`, `src/typeck.rs`, `src/fmt.rs`)**:
   - Added strictly typed `u8` byte literals (`b'a'`, `\n`, `\r`, `\t`, `\0`, `\\`, `\'`, `"`, `\"`, and `\xNN` hex escapes) supporting `const`, runtime expressions, `match` patterns, `for`-range inference, and contracts, with canonical `rattlec fmt` formatting and comment-scanner support (`b'"'` followed by comments).
   - Lowered directly to existing `MirExprKind::UsizeLit` / `MirPattern::UsizeLit` (no MIR, verifier, optimizer, or backend changes); rejects empty, multi-character, non-ASCII, unescaped control, bad escape, malformed `\x`, and unterminated literals.

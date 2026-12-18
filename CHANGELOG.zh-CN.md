@@ -5,6 +5,12 @@
 ## [未发布]
 
 ### 新增
+- **LSP 跳转定义与代码补全（`src/lsp.rs`、`src/stdlib.rs`、`tests/lsp_e2e.rs`）**：
+  - 新增 `definitionProvider: true`（`textDocument/definition`），支持同文件与跨模块（外部 `.rt` 文件）的函数、结构体、枚举、变体、常量、`impl` 方法、模块及 `use` 导入跳转。
+  - 新增 `completionProvider`（`textDocument/completion`，触发字符 `[".", ":"]`），提供关键字、基础类型、内建函数、当前作用域符号、全部 13 个 `std::*` 模块与解析后的公开导出、枚举变体/关联函数，以及基于接收者类型的 `.` 字段与方法补全（编辑中途语法未闭合时自动回退至 `last_good_ast`）。
+- **`rattlec test --filter <pattern>` 与全部 6 个应用 CI（`src/main.rs`、`src/lib.rs`、`src/mir.rs`、`.github/workflows/ci.yml`、`tests/cli_e2e.rs`）**：
+  - 为 `rattlec test` 新增子串过滤 `--filter <pattern>`（保留既有公共 API 兼容性，新增 `compile_test_runner_filtered` / `build_test_executable_filtered`，匹配 0 项时清晰提示并正常退出 `0`）。
+  - 在 `.github/workflows/ci.yml` 中接入 `apps/text_diff/run_tests.sh`，在 3 平台矩阵上运行全部 6 个已验证应用测试套。
 - **字节字面量（`u8`）（`src/lexer.rs`、`src/ast.rs`、`src/parser.rs`、`src/module.rs`、`src/generics.rs`、`src/typeck.rs`、`src/fmt.rs`）**：
   - 新增严格 `u8` 类型的字节字面量（`b'a'`、`\n`、`\r`、`\t`、`\0`、`\\`、`\'`、`"`、`\"` 与 `\xNN` 十六进制转义），支持 `const`、运行时表达式、`match` 模式、`for` 区间推导与契约，并在 `rattlec fmt` 中规范输出 `b'...'` 且修复注释扫描器遇到 `b'"'` 的边界。
   - 直接降级到既有 `MirExprKind::UsizeLit` / `MirPattern::UsizeLit`（无需改动 MIR/验证器/优化器/后端）；在词法阶段拒绝空、多字符、非 ASCII、未转义控制字符、非法转义、不完整 `\x` 及未闭合字面量。

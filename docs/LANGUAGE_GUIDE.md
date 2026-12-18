@@ -733,6 +733,9 @@ rattlec test examples/verified_pkg
 # Run with optimization and verbose verification report
 rattlec test examples/verified_pkg --opt --verbose
 
+# Run tests matching a substring filter
+rattlec test examples/verified_pkg --filter binary_search
+
 # Run tests inside a single module file directly
 rattlec test examples/verified_pkg/src/algo.rt
 ```
@@ -749,9 +752,9 @@ rattlec test examples/verified_pkg/src/algo.rt
 | `check` | `rattlec check [<file.rt\|dir>] [--unproved] [--emit-cert <json>]` | Resolve modules, monomorphize, type-check, and run formal verification without codegen |
 | `build` | `rattlec build [<file.rt\|dir>] [-o <out>] [--target <triple>] [--obj] [--no-main] [-O\|--opt\|--release] [--unproved] [--emit-cert <json>]` | Verify, lower to CFG, emit native assembly, and link an executable with the C99 runtime (or `.o` with `--obj`) |
 | `run` | `rattlec run [<file.rt\|dir>] [-O\|--opt\|--release] [--unproved] [-v\|--verbose]` | Compile to a temporary native executable for the host and run it |
-| `test` | `rattlec test [<file.rt\|dir>] [-O\|--opt\|--release] [--unproved] [-v\|--verbose]` | Verify and run all `#[test]` functions natively |
+| `test` | `rattlec test [<file.rt\|dir>] [--filter <pattern>] [-O\|--opt\|--release] [--unproved] [-v\|--verbose]` | Verify and run `#[test]` functions natively (optionally filtered by substring) |
 | `fmt` | `rattlec fmt [<files.rt>...] [--check]` | Format `.rt` source files in place (or verify formatting in CI with `--check`, exiting `1` if unformatted). Discovers `src/**/*.rt` automatically inside a `rattle.toml` project |
-| `lsp` | `rattlec lsp` | Start the Language Server Protocol server over stdio (JSON-RPC) for live editor diagnostics, hover (with FFI counts), and document symbols |
+| `lsp` | `rattlec lsp` | Start the Language Server Protocol server over stdio (JSON-RPC) for live editor diagnostics, hover (with FFI counts), document symbols, cross-module go-to-definition, and context-aware completions (`.`, `::`, keywords, `std::*`) |
 | `emit-mir` | `rattlec emit-mir [<file.rt\|dir>] [-O\|--opt] [--unproved]` | Print lowered (and optionally optimized) linear CFG MIR to stdout |
 | `emit-asm` | `rattlec emit-asm [<file.rt\|dir>] [--target <triple>] [-O\|--opt] [--unproved]` | Print generated ARM64 or x86-64 assembly to stdout |
 | `targets` | `rattlec targets` | Print the detected host target and all supported target triples |
