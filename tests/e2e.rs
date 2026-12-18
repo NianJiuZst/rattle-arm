@@ -2662,3 +2662,28 @@ fn main() {{
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_subcommand_help_d8() {
+    for sub in [
+        "new", "check", "build", "run", "test", "fmt", "lsp", "emit-mir", "emit-asm", "targets",
+    ] {
+        for flag in ["--help", "-h"] {
+            let out = Command::new(rattlec_bin())
+                .args([sub, flag])
+                .output()
+                .expect("run subcommand help");
+            assert!(
+                out.status.success(),
+                "expected 'rattlec {sub} {flag}' exit 0, got {:?}, stderr: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains(&format!("rattlec {sub}")),
+                "expected help for '{sub}', got:\n{stdout}"
+            );
+        }
+    }
+}

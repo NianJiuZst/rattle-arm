@@ -30,6 +30,36 @@ TARGETS:\n\
   x86_64-unknown-linux-gnu     Linux x86-64 (ELF)\n"
 }
 
+fn subcommand_usage(cmd: &str) -> Option<&'static str> {
+    match cmd {
+        "new" => Some("USAGE:\n  rattlec new <name>\n\nScaffold a new Rattle-ARM project.\n"),
+        "check" => Some(
+            "USAGE:\n  rattlec check [<file.rt>] [--unproved] [--emit-cert <json>]\n\nVerify contracts and types.\n",
+        ),
+        "build" => Some(
+            "USAGE:\n  rattlec build [<file.rt>] [-o <out>] [--target <triple>] [--obj] [--no-main] [-O|--opt|--release] [--unproved] [--emit-cert <json>]\n\nBuild an executable or relocatable object file.\n",
+        ),
+        "run" => Some(
+            "USAGE:\n  rattlec run [<file.rt>] [-O|--opt|--release] [--unproved] [--verbose]\n\nVerify, compile, and run a Rattle-ARM program.\n",
+        ),
+        "test" => Some(
+            "USAGE:\n  rattlec test [<file.rt>] [-O|--opt|--release] [--unproved] [--verbose]\n\nVerify, compile, and run #[test] functions.\n",
+        ),
+        "fmt" => {
+            Some("USAGE:\n  rattlec fmt [<files.rt>...] [--check]\n\nFormat .rt source files.\n")
+        }
+        "lsp" => Some("USAGE:\n  rattlec lsp\n\nStart Language Server (stdio JSON-RPC).\n"),
+        "emit-mir" => Some(
+            "USAGE:\n  rattlec emit-mir [<file.rt>] [-O|--opt] [--unproved]\n\nPrint CFG MIR.\n",
+        ),
+        "emit-asm" => Some(
+            "USAGE:\n  rattlec emit-asm [<file.rt>] [--target <triple>] [--no-main] [-O|--opt] [--unproved]\n\nPrint generated assembly.\n",
+        ),
+        "targets" => Some("USAGE:\n  rattlec targets\n\nList supported target triples.\n"),
+        _ => None,
+    }
+}
+
 fn main() -> ExitCode {
     match run_cli() {
         Ok(code) => code,
@@ -54,6 +84,13 @@ fn run_cli() -> Result<ExitCode, String> {
     let cmd = args[0].as_str();
     match cmd {
         "targets" => {
+            if args
+                .get(1)
+                .is_some_and(|a| matches!(a.as_str(), "-h" | "--help"))
+            {
+                print!("{}", subcommand_usage("targets").unwrap());
+                return Ok(ExitCode::SUCCESS);
+            }
             let host = Target::host().map(|t| t.triple()).unwrap_or("unknown");
             println!("Host target: {host}");
             println!("Supported targets:");
@@ -63,10 +100,24 @@ fn run_cli() -> Result<ExitCode, String> {
             return Ok(ExitCode::SUCCESS);
         }
         "lsp" => {
+            if args
+                .get(1)
+                .is_some_and(|a| matches!(a.as_str(), "-h" | "--help"))
+            {
+                print!("{}", subcommand_usage("lsp").unwrap());
+                return Ok(ExitCode::SUCCESS);
+            }
             lsp::run_lsp()?;
             return Ok(ExitCode::SUCCESS);
         }
         "new" => {
+            if args
+                .get(1)
+                .is_some_and(|a| matches!(a.as_str(), "-h" | "--help"))
+            {
+                print!("{}", subcommand_usage("new").unwrap());
+                return Ok(ExitCode::SUCCESS);
+            }
             let name = args
                 .get(1)
                 .ok_or_else(|| "missing project name: usage `rattlec new <name>`".to_string())?;
@@ -126,6 +177,10 @@ fn run_cli() -> Result<ExitCode, String> {
             "-O" | "--opt" | "--release" => optimize = true,
             "--obj" => emit_obj = true,
             "-v" | "--verbose" => verbose = true,
+            "-h" | "--help" => {
+                print!("{}", subcommand_usage(cmd).unwrap_or_else(|| usage()));
+                return Ok(ExitCode::SUCCESS);
+            }
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown option '{flag}'\n\n{}", usage()));
             }
@@ -357,6 +412,10 @@ fn run_fmt(args: &[String]) -> Result<ExitCode, String> {
     for a in args {
         match a.as_str() {
             "--check" => check_only = true,
+            "-h" | "--help" => {
+                print!("{}", subcommand_usage("fmt").unwrap());
+                return Ok(ExitCode::SUCCESS);
+            }
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown option '{flag}' for 'rattlec fmt'"));
             }
