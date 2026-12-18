@@ -450,6 +450,7 @@ impl<'a> ModuleResolveEnv<'a> {
                 Ok(Item::Struct(StructDef {
                     is_pub: s.is_pub,
                     name: ModuleLoader::qualify(self.current_prefix, &s.name),
+                    def_module: self.current_prefix.to_string(),
                     type_params: s.type_params.clone(),
                     fields,
                     span: s.span,
@@ -585,6 +586,7 @@ impl<'a> ModuleResolveEnv<'a> {
         Ok(FnDef {
             is_pub: f.is_pub,
             name,
+            def_module: self.current_prefix.to_string(),
             type_params: f.type_params.clone(),
             is_total: f.is_total,
             is_test: f.is_test,

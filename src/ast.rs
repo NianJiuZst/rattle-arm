@@ -73,6 +73,7 @@ pub struct ConstDef {
 pub struct StructDef {
     pub is_pub: bool,
     pub name: String,
+    pub def_module: String,
     pub type_params: Vec<String>,
     pub fields: Vec<FieldDef>,
     pub span: Span,
@@ -115,6 +116,7 @@ pub struct ImplBlock {
 pub struct FnDef {
     pub is_pub: bool,
     pub name: String,
+    pub def_module: String,
     pub type_params: Vec<String>,
     pub is_total: bool,
     pub is_test: bool,

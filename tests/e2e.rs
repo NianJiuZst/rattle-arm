@@ -2785,3 +2785,106 @@ int main(void) {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn result_field_method_in_ensures_and_field_visibility_d10() {
+    // 1. Calling a pure method on `result.<field>` (and `result.<method>()`) in `ensures`
+    let result_src = r#"
+use std::vec::Vec;
+use std::string::String;
+
+struct S {
+    v: Vec<usize>,
+    s: String,
+}
+
+impl S {
+    pub fn new() -> S
+        ensures { result.v.len() == 0 && result.s.is_empty() }
+    {
+        S { v: Vec::<usize>::new(), s: String::new() }
+    }
+}
+
+fn empty_vec() -> Vec<i64>
+    ensures { result.len() == 0 }
+{
+    Vec::<i64>::new()
+}
+
+fn main() {
+    let mut s = S::new();
+    let mut v = empty_vec();
+    s.v.free();
+    s.s.free();
+    v.free();
+}
+"#;
+    let (ok, _, stderr) = check_source_cli("d10_result_field_method", result_src);
+    assert!(
+        ok,
+        "expected result.field.method() in ensures to verify: {stderr}"
+    );
+
+    // 2. Cross-module private field read, write, struct literal, and spec access must fail
+    let dir = unique_tmp("d10_field_vis", "dir");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(
+        dir.join("secret.rt"),
+        "pub struct Boxed {\n    secret: i64,\n    pub open: i64,\n}\nimpl Boxed {\n    pub fn new(x: i64) -> Boxed { Boxed { secret: x, open: x } }\n    pub fn get(&self) -> i64 { self.secret }\n}\n",
+    )
+    .expect("write secret.rt");
+
+    for (name, main_src) in [
+        (
+            "read_priv.rt",
+            "mod secret;\nuse secret::Boxed;\nfn main() { let b = Boxed::new(1); let _x = b.secret; }\n",
+        ),
+        (
+            "write_priv.rt",
+            "mod secret;\nuse secret::Boxed;\nfn main() { let mut b = Boxed::new(1); b.secret = 2; }\n",
+        ),
+        (
+            "lit_priv.rt",
+            "mod secret;\nuse secret::Boxed;\nfn main() { let _b = Boxed { secret: 1, open: 2 }; }\n",
+        ),
+        (
+            "spec_priv_std.rt",
+            "use std::string::String;\nfn f(s: &String) requires { s.len > 0 } {}\nfn main() {}\n",
+        ),
+    ] {
+        let p = dir.join(name);
+        std::fs::write(&p, main_src).expect("write main");
+        let out = Command::new(rattlec_bin())
+            .arg("check")
+            .arg(&p)
+            .output()
+            .expect("check vis");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains("is private"),
+            "expected '{name}' to fail with private field error, got ok={}, stderr={err}",
+            out.status.success()
+        );
+    }
+
+    // 3. Cross-module `pub` field read/write and `get()` method succeed
+    let ok_path = dir.join("ok_pub.rt");
+    std::fs::write(
+        &ok_path,
+        "mod secret;\nuse secret::Boxed;\nfn main() { let mut b = Boxed::new(3); b.open = 4; println_i64(b.open + b.get()); }\n",
+    )
+    .expect("write ok_pub");
+    let ok_out = Command::new(rattlec_bin())
+        .arg("check")
+        .arg(&ok_path)
+        .output()
+        .expect("check ok_pub");
+    assert!(
+        ok_out.status.success(),
+        "expected pub field access to succeed: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

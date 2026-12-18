@@ -567,6 +567,7 @@ impl Parser {
         Ok(StructDef {
             is_pub,
             name,
+            def_module: String::new(),
             type_params,
             fields,
             span: start.merge(end),
@@ -855,6 +856,7 @@ impl Parser {
         Ok(FnDef {
             is_pub,
             name,
+            def_module: String::new(),
             type_params,
             is_total: attrs.is_total,
             is_test: attrs.is_test,

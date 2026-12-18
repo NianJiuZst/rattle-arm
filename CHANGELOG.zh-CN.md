@@ -5,6 +5,14 @@
 ## [未发布]
 
 ### 修复
+- **块结尾控制流语句边界修复（`src/parser.rs`）**：
+  - 在 `parse_block` 语句位置遇 `}` 结束的 `if`/`match`/块表达式后立即结束语句，不再将下一句前导 `*` 误解析为二元乘法，修复 `if flag { break; } *x = 0;` 与 `if flag { r = &b; } *r`，并保留括号与表达式位置语义（`#D9`）。
+- **`ensures` 内 `result` 字段方法调用与字段可见性强制（`src/typeck.rs`、`src/ast.rs`、`src/module.rs`、`src/generics.rs`、`src/mir.rs`）**：
+  - 允许在 `ensures` 中直接对 `result` 与 `result.<field>` 调用只读纯方法而无需可寻址左值。
+  - 在模块展平与泛型单态化全链路透传 `def_module`，对跨模块字段读、写与结构体字面量强制校验 `FieldDef.is_pub`（`#D10`）。
+- **子命令帮助与 C 可链接目标文件输出（`src/main.rs`、`src/lib.rs`）**：
+  - 为全部 10 个 CLI 子命令新增 `--help`/`-h`（退出码 `0`）（`#D8`）。
+  - 为 `rattlec build --obj` 与 `emit-asm` 新增 `--no-main`（`compile_source_no_main`、`build_object_no_main`），省略 C `main` 与 `__rt_init_args`，便于外部 C 测试驱动链接 `rt_fn_<name>`（`#D7`）。
 - **契约纯函数求值与 `__opaque` 可靠性修复（`src/typeck.rs`、`src/verifier.rs`）**：
   - 移除 `eval_spec_val` 中将所有调用降级为 `Term::Uninterp(name, args.as_int())` 的不健全逻辑（此前将非整数参数折叠为 `__opaque`，导致 `ensures { a.len() == b.len() }` 被虚假证明且 `requires { n <= s.len() }` 失效）；改为受深度限制的纯单表达式内联（`MAX_SPEC_CALL_DEPTH = 8`），要求被调用方无 `requires`、无 `&mut` 参数、非 unit 返回、无语句且不含回绕整数运算。
   - 在类型检查阶段拒绝契约中的 `&mut` 与 unit 返回调用；支持契约内 `MirExprKind::AddrOf` 并在进入被调用方 `LocalId` 空间前先解引用调用方 `RefLocal`；消除契约内 `__deref`/`__field`/`__arr`/`__len` 占位符静默混同。
@@ -33,6 +41,8 @@
   - 将文档中运行时整数除零 panic 退出码由 `101` 修正为与 ARM64/x86-64 后端一致的 `102`。
 
 ### 新增
+- **持久化二进制 `std::fs` 与字符串/Vec 辅助接口（`src/stdlib.rs`、`src/codegen/runtime_c.rs`）**：
+  - 新增 `std::string::str_byte_at`、`String::push_str` 底层 `__rt_memcpy_at`（含偏移溢出检查）、`Vec::from_raw_parts`（`requires { len <= cap }`）、`Vec::as_ptr` 与持久化 `std::fs::{append_string, write_bytes, append_bytes, read_bytes, rename}`（校验 `fwrite`/`fflush`/`fsync`/`fclose`，安全支持 0 字节创建与读取）。
 - **`std::process::exit(code: i32)`（`src/stdlib.rs`、`src/codegen/runtime_c.rs`、`src/module.rs`）**：
   - 新增第 12 个标准库模块 `std::process`，底层通过 `__rt_exit` 退出并附带 `ensures { false }`，使应用无需手写 `extern "C"` / `unsafe` 即可返回非零退出码并在验证中消除 `exit(...)` 后的不可达分支。
 - **分组 `use` 导入（`src/ast.rs`、`src/parser.rs`、`src/module.rs`、`src/fmt.rs`）**：

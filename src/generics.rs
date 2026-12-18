@@ -563,6 +563,7 @@ impl Monomorphizer {
             let concrete = StructDef {
                 is_pub: s.is_pub,
                 name: s.name.clone(),
+                def_module: s.def_module.clone(),
                 type_params: Vec::new(),
                 fields,
                 span: s.span,
@@ -960,6 +961,7 @@ impl Monomorphizer {
             let concrete = StructDef {
                 is_pub: template.is_pub,
                 name: mangled.clone(),
+                def_module: template.def_module.clone(),
                 type_params: Vec::new(),
                 fields,
                 span: template.span,
@@ -1266,6 +1268,7 @@ impl Monomorphizer {
         Ok(FnDef {
             is_pub: f.is_pub,
             name,
+            def_module: f.def_module.clone(),
             type_params: Vec::new(),
             is_total: f.is_total,
             is_test: f.is_test,

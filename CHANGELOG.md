@@ -5,6 +5,14 @@ All notable changes to **Rattle-ARM (`rattlec`)** are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- **Block-Ended Statement Boundaries (`src/parser.rs`)**:
+  - Stopped `parse_block` from continuing into binary operators after unparenthesized `if`/`match`/block statements ending in `}`, fixing `if flag { break; } *x = 0;` and `if flag { r = &b; } *r` while keeping `(if c { ... }) * 3` and expression positions intact (`#D9`).
+- **Method Calls on `result` Fields & Struct Field Visibility (`src/typeck.rs`, `src/ast.rs`, `src/module.rs`, `src/generics.rs`, `src/mir.rs`)**:
+  - Allowed read-only method calls on `result` and `result.<field>` inside `ensures` without requiring an addressable place (`check_method_call`).
+  - Tracked `def_module` through module flattening and generic monomorphization and enforced `FieldDef.is_pub` on cross-module field reads, writes, and struct literals (`#D10`).
+- **CLI Help & C-Linkable Object Output (`src/main.rs`, `src/lib.rs`)**:
+  - Added `--help`/`-h` (exit `0`) across all 10 CLI subcommands (`#D8`).
+  - Added `--no-main` on `rattlec build --obj` and `emit-asm` (`compile_source_no_main`, `build_object_no_main`) to omit C `main` and `__rt_init_args` when linking Rattle `rt_fn_<name>` exports into an external C driver (`#D7`).
 - **Pure Calls & Soundness in Specifications (`src/typeck.rs`, `src/verifier.rs`)**:
   - Replaced `Term::Uninterp(name, args.as_int())` in `eval_spec_val` (which collapsed non-integer args to `__opaque` and falsely verified `ensures { a.len() == b.len() }` while breaking `requires { n <= s.len() }`) with bounded pure single-expression inlining (`MAX_SPEC_CALL_DEPTH = 8`) requiring no `requires`, no `&mut` params, non-unit return, empty `stmts`, and no wrapping arithmetic.
   - Rejected `&mut` and unit-returning calls in contracts during type checking, handled `MirExprKind::AddrOf` inside specs while dereferencing caller `RefLocal`s before entering callee scope, and eliminated silent placeholder aliasing (`__deref`/`__field`/`__arr`/`__len`).
@@ -33,6 +41,8 @@ All notable changes to **Rattle-ARM (`rattlec`)** are documented in this file.
   - Corrected documented runtime integer div-by-zero panic exit code from `101` to `102` matching ARM64/x86-64 backends.
 
 ### Added
+- **Durable Binary `std::fs` & String/Vec Helpers (`src/stdlib.rs`, `src/codegen/runtime_c.rs`)**:
+  - Added `std::string::str_byte_at`, overflow-checked `__rt_memcpy_at` backing `String::push_str`, `Vec::from_raw_parts` (`requires { len <= cap }`), `Vec::as_ptr`, and durable `std::fs::{append_string, write_bytes, append_bytes, read_bytes, rename}` (`fflush` + `fsync` + `fclose`, safe 0-byte creates/reads).
 - **`std::process::exit(code: i32)` (`src/stdlib.rs`, `src/codegen/runtime_c.rs`, `src/module.rs`)**:
   - Added the 12th standard library module `std::process` backed by `__rt_exit`, carrying `ensures { false }` so callers can exit safely with non-zero status codes without raw `extern "C"` / `unsafe` and rely on dead-path elimination after `exit(...)` during verification.
 - **Grouped `use` Imports (`src/ast.rs`, `src/parser.rs`, `src/module.rs`, `src/fmt.rs`)**:

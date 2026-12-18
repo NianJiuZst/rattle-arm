@@ -219,6 +219,7 @@ impl Ty {
 #[derive(Debug, Clone)]
 pub struct MirStruct {
     pub name: String,
+    pub def_module: String,
     pub fields: Vec<MirField>,
     pub total_slots: usize,
     pub span: Span,
@@ -226,6 +227,7 @@ pub struct MirStruct {
 
 #[derive(Debug, Clone)]
 pub struct MirField {
+    pub is_pub: bool,
     pub name: String,
     pub ty: Ty,
     pub slot_offset: usize,

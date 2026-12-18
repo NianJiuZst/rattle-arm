@@ -131,6 +131,7 @@ impl TypeChecker {
                     self.struct_ids.insert(s.name.clone(), id);
                     self.structs.push(MirStruct {
                         name: s.name.clone(),
+                        def_module: s.def_module.clone(),
                         fields: Vec::new(),
                         total_slots: 0,
                         span: s.span,
@@ -173,7 +174,8 @@ impl TypeChecker {
         }
 
         // Pass 1b: resolve struct field types & enum variant payloads
-        let mut raw_fields: Vec<Vec<(String, Ty, Span)>> = vec![Vec::new(); self.structs.len()];
+        let mut raw_fields: Vec<Vec<(bool, String, Ty, Span)>> =
+            vec![Vec::new(); self.structs.len()];
         let mut raw_variants: Vec<Vec<(String, Option<Ty>, Span)>> =
             vec![Vec::new(); self.enums.len()];
 
@@ -191,7 +193,7 @@ impl TypeChecker {
                             ));
                         }
                         let fty = self.resolve_type(&f.ty)?;
-                        raw_fields[sid].push((f.name.clone(), fty, f.span));
+                        raw_fields[sid].push((f.is_pub, f.name.clone(), fty, f.span));
                     }
                 }
                 Item::Enum(e) => {
@@ -728,7 +730,7 @@ impl TypeChecker {
     fn compute_struct_layout(
         &mut self,
         sid: StructId,
-        raw_fields: &[Vec<(String, Ty, Span)>],
+        raw_fields: &[Vec<(bool, String, Ty, Span)>],
         raw_variants: &[Vec<(String, Option<Ty>, Span)>],
         s_state: &mut [u8],
         e_state: &mut [u8],
@@ -748,15 +750,16 @@ impl TypeChecker {
         }
         s_state[sid] = 1;
 
-        for (_, fty, _) in &raw_fields[sid] {
+        for (_, _, fty, _) in &raw_fields[sid] {
             self.visit_embedded_types(fty, raw_fields, raw_variants, s_state, e_state)?;
         }
 
         let mut offset = 0usize;
         let mut fields = Vec::new();
-        for (fname, fty, _) in &raw_fields[sid] {
+        for (is_pub, fname, fty, _) in &raw_fields[sid] {
             let slots = fty.slots(&self.structs, &self.enums);
             fields.push(MirField {
+                is_pub: *is_pub,
                 name: fname.clone(),
                 ty: fty.clone(),
                 slot_offset: offset,
@@ -772,7 +775,7 @@ impl TypeChecker {
     fn compute_enum_layout(
         &mut self,
         eid: EnumId,
-        raw_fields: &[Vec<(String, Ty, Span)>],
+        raw_fields: &[Vec<(bool, String, Ty, Span)>],
         raw_variants: &[Vec<(String, Option<Ty>, Span)>],
         s_state: &mut [u8],
         e_state: &mut [u8],
@@ -819,7 +822,7 @@ impl TypeChecker {
     fn visit_embedded_types(
         &mut self,
         ty: &Ty,
-        raw_fields: &[Vec<(String, Ty, Span)>],
+        raw_fields: &[Vec<(bool, String, Ty, Span)>],
         raw_variants: &[Vec<(String, Option<Ty>, Span)>],
         s_state: &mut [u8],
         e_state: &mut [u8],
@@ -963,10 +966,15 @@ impl TypeChecker {
         let params = self.extern_fns[eid].params.clone();
         let ret_ty = self.extern_fns[eid].ret_ty.clone();
         let name = self.extern_fns[eid].name.clone();
+        let def_module = name
+            .rsplit_once("::")
+            .map(|(m, _)| m.to_string())
+            .unwrap_or_default();
         let mut fn_ctx = FnChecker {
             tc: self,
             cur_fn_id: usize::MAX,
             cur_fn_name: name,
+            cur_def_module: def_module,
             is_total: false,
             has_fn_decreases: false,
             ret_ty,
@@ -1070,6 +1078,7 @@ impl TypeChecker {
             tc: self,
             cur_fn_id: sig.id,
             cur_fn_name: sig.name.clone(),
+            cur_def_module: fdef.def_module.clone(),
             is_total: sig.is_total,
             has_fn_decreases: !fdef.contracts.decreases.is_empty(),
             ret_ty: sig.ret_ty.clone(),
@@ -1172,6 +1181,7 @@ struct FnChecker<'a> {
     tc: &'a mut TypeChecker,
     cur_fn_id: FnId,
     cur_fn_name: String,
+    cur_def_module: String,
     is_total: bool,
     has_fn_decreases: bool,
     ret_ty: Ty,
@@ -2199,6 +2209,7 @@ impl<'a> FnChecker<'a> {
                         })?;
                     (pos, st.fields[pos].slot_offset, st.fields[pos].ty.clone())
                 };
+                self.check_field_visibility(struct_id, fidx, expr.span)?;
                 Ok((
                     MirPlace {
                         kind: MirPlaceKind::Field {
@@ -2993,6 +3004,7 @@ impl<'a> FnChecker<'a> {
                         })?;
                     (pos, st.fields[pos].slot_offset, st.fields[pos].ty.clone())
                 };
+                self.check_field_visibility(struct_id, fidx, expr.span)?;
                 Ok(MirExpr {
                     kind: MirExprKind::Field {
                         base: Box::new(base_mir),
@@ -3124,7 +3136,8 @@ impl<'a> FnChecker<'a> {
                     }
                 }
                 let mut ordered = Vec::with_capacity(expected_fields.len());
-                for ef in &expected_fields {
+                for (fidx, ef) in expected_fields.iter().enumerate() {
+                    self.check_field_visibility(sid, fidx, expr.span)?;
                     let (fexpr, fspan) = provided.remove(&ef.name).ok_or_else(|| {
                         Diagnostic::new(
                             DiagStage::TypeCheck,
@@ -4387,6 +4400,9 @@ impl<'a> FnChecker<'a> {
 
         let self_ty = &sig.params[0].2;
         let first_arg = match (self_ty, &recv_mir.ty) {
+            (Ty::Ref { mutable: false, .. }, Ty::Struct(_) | Ty::Enum(_)) if mode.is_spec() => {
+                recv_mir
+            }
             (
                 Ty::Ref {
                     mutable: want_mut, ..
@@ -4459,6 +4475,24 @@ impl<'a> FnChecker<'a> {
             ty: sig.ret_ty,
             span,
         })
+    }
+
+    fn check_field_visibility(
+        &self,
+        struct_id: StructId,
+        field_idx: usize,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let st = &self.tc.structs[struct_id];
+        let f = &st.fields[field_idx];
+        if !f.is_pub && self.cur_def_module != st.def_module {
+            return Err(Diagnostic::new(
+                DiagStage::TypeCheck,
+                Some(span),
+                format!("field '{}' of struct '{}' is private", f.name, st.name),
+            ));
+        }
+        Ok(())
     }
 
     fn coerce_ref_mutability(&self, expr: MirExpr, expected: &Ty) -> MirExpr {
