@@ -24,6 +24,9 @@ fn temp_runtime_c_path() -> PathBuf {
 
 pub fn assemble_object(asm_path: &Path, obj_path: &Path, target: Target) -> Result<(), Diagnostic> {
     let mut cmd = base_clang_cmd(target);
+    if Target::host().ok() != Some(target) {
+        cmd.arg("-fintegrated-as");
+    }
     cmd.arg("-c").arg(asm_path).arg("-o").arg(obj_path);
     run_clang(cmd, "failed to assemble object file")
 }
@@ -57,15 +60,15 @@ pub fn link_executable(asm_path: &Path, out_path: &Path, target: Target) -> Resu
 fn base_clang_cmd(target: Target) -> Command {
     let mut cmd = Command::new("clang");
     match target.os {
-        Os::MacOs => {
+        Os::MacOs if std::env::consts::OS == "macos" => {
             let arch = match target.arch {
                 Arch::AArch64 => "arm64",
                 Arch::X86_64 => "x86_64",
             };
             cmd.arg("-arch").arg(arch);
         }
-        Os::Linux => {
-            if std::env::consts::OS != "linux" || Target::host().ok() != Some(target) {
+        Os::MacOs | Os::Linux => {
+            if Target::host().ok() != Some(target) {
                 cmd.arg(format!("--target={}", target.triple()));
             }
         }
