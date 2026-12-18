@@ -2190,3 +2190,64 @@ fn main() {}
         assert!(!ok, "expected spec call case '{name}' to be rejected");
     }
 }
+
+#[test]
+fn merge_sym_val_refs_sound_and_complete_d2() {
+    let valid_src = r#"
+use std::vec::Vec;
+
+fn bump_ones(a: &Vec<u8>, b: &mut Vec<usize>)
+    requires { a.len() == b.len() }
+    ensures { b.len() == old(b.len()) }
+{
+    let n = b.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant { i <= n && a.len() == n && b.len() == n }
+    {
+        if a.at(i) == 1 {
+            let prev = b.at(i);
+            b.set(i, prev + 1);
+            assert { b.len() == n };
+        }
+        i += 1;
+    }
+}
+
+fn both_zero(p: &mut i64, flag: bool)
+    ensures { *p == 0 }
+{
+    if flag {
+        *p = 0;
+    } else {
+        *p = 0;
+    }
+}
+
+fn main() {}
+"#;
+    let (ok, _, stderr) = check_source_cli("d2_valid_ref_merge", valid_src);
+    assert!(ok, "expected ref merging cases to verify: {stderr}");
+
+    let rejected_cases = [
+        (
+            "d2_false_mut_if",
+            "fn false_mut_if(p: &mut i64, flag: bool) ensures { *p == 0 } { if flag { *p = 0; } }\nfn main() {}",
+        ),
+        (
+            "d2_false_mut_match",
+            "fn false_mut_match(p: &mut i64, k: i64) ensures { *p == 0 } { match k { 0 => { *p = 0; }, _ => {} }; }\nfn main() {}",
+        ),
+        (
+            "d2_mismatched_ref_rebind",
+            "fn bad(flag: bool) -> i64 ensures { result == 2 } { let a: i64 = 1; let b: i64 = 2; let mut r = &a; if flag { r = &b; } return *r; }\nfn main() {}",
+        ),
+    ];
+    for (name, src) in rejected_cases {
+        let (ok, _, stderr) = check_source_cli(name, src);
+        assert!(
+            !ok && stderr.contains("error[verify]"),
+            "expected ref merge case '{name}' to fail verification, got ok={ok}, stderr={stderr}"
+        );
+    }
+}

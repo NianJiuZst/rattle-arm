@@ -2033,11 +2033,24 @@ impl<'a> FnVerifier<'a> {
                             if let (Some(tv), Some(ev)) =
                                 (then_state.locals.get(&lid), else_state.locals.get(&lid))
                             {
-                                state.locals.insert(lid, merge_sym_val(&cf, tv, ev));
+                                let merged = merge_sym_val(&cf, tv, ev).unwrap_or_else(|| {
+                                    let tag = self.fresh_name(&format!(
+                                        "merge_{}",
+                                        self.func.locals[lid].name
+                                    ));
+                                    let ty = self.func.locals[lid].ty.clone();
+                                    self.fresh_sym_val(&tag, &ty, &mut state.path)
+                                });
+                                state.locals.insert(lid, merged);
                             }
                         }
                         let merged_res = match (then_val, else_val) {
-                            (Some(tv), Some(ev)) => merge_sym_val(&cf, &tv, &ev),
+                            (Some(tv), Some(ev)) => {
+                                merge_sym_val(&cf, &tv, &ev).unwrap_or_else(|| {
+                                    let tag = self.fresh_name("if_merge");
+                                    self.fresh_sym_val(&tag, &expr.ty, &mut state.path)
+                                })
+                            }
                             _ => SymVal::Unit,
                         };
                         Ok((merged_res, Flow::Next))
@@ -2156,19 +2169,29 @@ impl<'a> FnVerifier<'a> {
                     })
                     .collect();
                 for lid in common_keys {
-                    let mut merged = live_arms.last().unwrap().2.locals[&lid].clone();
+                    let mut merged = Some(live_arms.last().unwrap().2.locals[&lid].clone());
                     for (arm_cond, _, arm_state, _) in live_arms[..live_arms.len() - 1].iter().rev()
                     {
-                        merged = merge_sym_val(arm_cond, &arm_state.locals[&lid], &merged);
+                        merged = merged
+                            .and_then(|acc| merge_sym_val(arm_cond, &arm_state.locals[&lid], &acc));
                     }
-                    state.locals.insert(lid, merged);
+                    let final_val = merged.unwrap_or_else(|| {
+                        let tag = self.fresh_name(&format!("merge_{}", self.func.locals[lid].name));
+                        let ty = self.func.locals[lid].ty.clone();
+                        self.fresh_sym_val(&tag, &ty, &mut state.path)
+                    });
+                    state.locals.insert(lid, final_val);
                 }
 
-                let mut merged_val = live_arms.last().unwrap().1.clone();
+                let mut merged_val = Some(live_arms.last().unwrap().1.clone());
                 for (arm_cond, arm_val, _, _) in live_arms[..live_arms.len() - 1].iter().rev() {
-                    merged_val = merge_sym_val(arm_cond, arm_val, &merged_val);
+                    merged_val = merged_val.and_then(|acc| merge_sym_val(arm_cond, arm_val, &acc));
                 }
-                Ok((merged_val, Flow::Next))
+                let final_res = merged_val.unwrap_or_else(|| {
+                    let tag = self.fresh_name("match_merge");
+                    self.fresh_sym_val(&tag, &expr.ty, &mut state.path)
+                });
+                Ok((final_res, Flow::Next))
             }
             MirExprKind::Block(b) => {
                 let (v, flow) = self.verify_block(b, state)?;
@@ -2690,7 +2713,13 @@ fn eval_spec_val_inner(
             } else {
                 SymVal::Unit
             };
-            Ok(merge_sym_val(&c, &tv, &ev))
+            merge_sym_val(&c, &tv, &ev).ok_or_else(|| {
+                Diagnostic::new(
+                    DiagStage::Verifier,
+                    Some(expr.span),
+                    "mismatched symbolic values across 'if' branches inside specification",
+                )
+            })
         }
         MirExprKind::EnumLit {
             enum_id,
@@ -2760,7 +2789,13 @@ fn eval_spec_val_inner(
             }
             let mut merged = arm_vals.last().unwrap().1.clone();
             for (cond_i, val_i) in arm_vals[..arm_vals.len() - 1].iter().rev() {
-                merged = merge_sym_val(cond_i, val_i, &merged);
+                merged = merge_sym_val(cond_i, val_i, &merged).ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagStage::Verifier,
+                        Some(expr.span),
+                        "mismatched symbolic values across 'match' arms inside specification",
+                    )
+                })?;
             }
             Ok(merged)
         }
@@ -3068,50 +3103,43 @@ fn push_int_bounds(t: &Term, ty: &Ty, path: &mut Vec<Formula>) {
     }
 }
 
-fn merge_sym_val(cond: &Formula, then_v: &SymVal, else_v: &SymVal) -> SymVal {
+fn merge_sym_val(cond: &Formula, then_v: &SymVal, else_v: &SymVal) -> Option<SymVal> {
     match (then_v, else_v) {
-        (SymVal::Int(a), SymVal::Int(b)) => {
-            if a == b {
-                SymVal::Int(a.clone())
-            } else {
-                SymVal::Int(Term::Ite(
-                    Box::new(cond.clone()),
-                    Box::new(a.clone()),
-                    Box::new(b.clone()),
-                ))
-            }
-        }
-        (SymVal::Float(a), SymVal::Float(b)) => {
-            if a == b {
-                SymVal::Float(a.clone())
-            } else {
-                let key = format!("{cond}|{a}|{b}");
-                SymVal::Float(format!("f64_ite_{}", crate::cert::fnv1a64_hex(&key)))
-            }
-        }
-        (SymVal::HeapPtr(a), SymVal::HeapPtr(b)) => {
-            if a == b {
-                SymVal::HeapPtr(a.clone())
-            } else {
-                SymVal::HeapPtr(Term::Ite(
-                    Box::new(cond.clone()),
-                    Box::new(a.clone()),
-                    Box::new(b.clone()),
-                ))
-            }
-        }
-        (SymVal::Bool(a), SymVal::Bool(b)) => {
-            if a == b {
-                SymVal::Bool(a.clone())
-            } else {
-                SymVal::Bool(Formula::or(vec![
-                    Formula::and(vec![cond.clone(), a.clone()]),
-                    Formula::and(vec![Formula::not(cond.clone()), b.clone()]),
-                ]))
-            }
-        }
+        (SymVal::Unit, SymVal::Unit) => Some(SymVal::Unit),
+        (SymVal::Int(a), SymVal::Int(b)) => Some(if a == b {
+            SymVal::Int(a.clone())
+        } else {
+            SymVal::Int(Term::Ite(
+                Box::new(cond.clone()),
+                Box::new(a.clone()),
+                Box::new(b.clone()),
+            ))
+        }),
+        (SymVal::Float(a), SymVal::Float(b)) => Some(if a == b {
+            SymVal::Float(a.clone())
+        } else {
+            let key = format!("{cond}|{a}|{b}");
+            SymVal::Float(format!("f64_ite_{}", crate::cert::fnv1a64_hex(&key)))
+        }),
+        (SymVal::HeapPtr(a), SymVal::HeapPtr(b)) => Some(if a == b {
+            SymVal::HeapPtr(a.clone())
+        } else {
+            SymVal::HeapPtr(Term::Ite(
+                Box::new(cond.clone()),
+                Box::new(a.clone()),
+                Box::new(b.clone()),
+            ))
+        }),
+        (SymVal::Bool(a), SymVal::Bool(b)) => Some(if a == b {
+            SymVal::Bool(a.clone())
+        } else {
+            SymVal::Bool(Formula::or(vec![
+                Formula::and(vec![cond.clone(), a.clone()]),
+                Formula::and(vec![Formula::not(cond.clone()), b.clone()]),
+            ]))
+        }),
         (SymVal::Container { arr: a1, len: l1 }, SymVal::Container { arr: a2, len: l2 }) => {
-            SymVal::Container {
+            Some(SymVal::Container {
                 arr: if a1 == a2 {
                     a1.clone()
                 } else {
@@ -3130,14 +3158,15 @@ fn merge_sym_val(cond: &Formula, then_v: &SymVal, else_v: &SymVal) -> SymVal {
                         Box::new(l2.clone()),
                     )
                 },
-            }
+            })
         }
-        (SymVal::Struct(fs1), SymVal::Struct(fs2)) if fs1.len() == fs2.len() => SymVal::Struct(
-            fs1.iter()
-                .zip(fs2)
-                .map(|(a, b)| merge_sym_val(cond, a, b))
-                .collect(),
-        ),
+        (SymVal::Struct(fs1), SymVal::Struct(fs2)) if fs1.len() == fs2.len() => {
+            let mut merged = Vec::with_capacity(fs1.len());
+            for (a, b) in fs1.iter().zip(fs2) {
+                merged.push(merge_sym_val(cond, a, b)?);
+            }
+            Some(SymVal::Struct(merged))
+        }
         (
             SymVal::Enum {
                 enum_id: e1,
@@ -3149,23 +3178,52 @@ fn merge_sym_val(cond: &Formula, then_v: &SymVal, else_v: &SymVal) -> SymVal {
                 tag: t2,
                 payload: p2,
             },
-        ) if e1 == e2 => SymVal::Enum {
-            enum_id: *e1,
-            tag: if t1 == t2 {
-                t1.clone()
-            } else {
-                Term::Ite(
-                    Box::new(cond.clone()),
-                    Box::new(t1.clone()),
-                    Box::new(t2.clone()),
-                )
-            },
-            payload: Box::new(match (p1.as_ref(), p2.as_ref()) {
+        ) if e1 == e2 => {
+            let payload = match (p1.as_ref(), p2.as_ref()) {
                 (SymVal::Unit, other) | (other, SymVal::Unit) => other.clone(),
-                (a, b) => merge_sym_val(cond, a, b),
-            }),
-        },
-        _ => then_v.clone(),
+                (a, b) => merge_sym_val(cond, a, b)?,
+            };
+            Some(SymVal::Enum {
+                enum_id: *e1,
+                tag: if t1 == t2 {
+                    t1.clone()
+                } else {
+                    Term::Ite(
+                        Box::new(cond.clone()),
+                        Box::new(t1.clone()),
+                        Box::new(t2.clone()),
+                    )
+                },
+                payload: Box::new(payload),
+            })
+        }
+        (SymVal::RefLocal(a), SymVal::RefLocal(b)) if a == b => Some(SymVal::RefLocal(*a)),
+        (
+            SymVal::RefParam {
+                name: n1,
+                target: t1,
+            },
+            SymVal::RefParam {
+                name: n2,
+                target: t2,
+            },
+        ) if n1 == n2 => Some(SymVal::RefParam {
+            name: n1.clone(),
+            target: Box::new(merge_sym_val(cond, t1, t2)?),
+        }),
+        (
+            SymVal::Unit
+            | SymVal::Int(_)
+            | SymVal::Float(_)
+            | SymVal::HeapPtr(_)
+            | SymVal::Bool(_)
+            | SymVal::Container { .. }
+            | SymVal::Struct(_)
+            | SymVal::Enum { .. }
+            | SymVal::RefLocal(_)
+            | SymVal::RefParam { .. },
+            _,
+        ) => None,
     }
 }
 
