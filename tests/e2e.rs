@@ -3612,3 +3612,187 @@ fn main() {
 
     let _ = std::fs::remove_file(&src_path);
 }
+
+#[test]
+fn verifier_soundness_subplace_refs_and_loop_wrap_mut_s1_s2() {
+    let rejected_cases = [
+        (
+            "oob_v7_arr_elem_ref",
+            r#"
+fn main() -> i64 {
+    let mut idx_arr: [usize; 1] = [0];
+    let arr: [i64; 3] = [10, 20, 30];
+    let p: &mut usize = &mut idx_arr[0];
+    *p = 999999;
+    println_i64(arr[idx_arr[0]]);
+    0
+}
+"#,
+            "index out of bounds",
+        ),
+        (
+            "oob_v8_struct_field_ref",
+            r#"
+struct BoxIdx { i: usize }
+fn main() -> i64 {
+    let mut b = BoxIdx { i: 0 };
+    let arr: [i64; 3] = [10, 20, 30];
+    let p: &mut usize = &mut b.i;
+    *p = 999999;
+    println_i64(arr[b.i]);
+    0
+}
+"#,
+            "index out of bounds",
+        ),
+        (
+            "oob_v5_reborrow_req",
+            r#"
+fn oob(p: &mut usize) -> i64
+    requires { *p == 0 }
+{
+    let arr: [i64; 3] = [10, 20, 30];
+    let q: &mut usize = &mut *p;
+    *q = 999999;
+    arr[*p]
+}
+fn main() -> i64 {
+    let mut idx: usize = 0;
+    println_i64(oob(&mut idx));
+    0
+}
+"#,
+            "index out of bounds",
+        ),
+        (
+            "assert_false_v7",
+            r#"
+fn main() -> i64 {
+    let mut idx_arr: [usize; 1] = [0];
+    let p: &mut usize = &mut idx_arr[0];
+    *p = 1;
+    assert { idx_arr[0] == 0 };
+    0
+}
+"#,
+            "assertion could not be proved",
+        ),
+        (
+            "oob_v2_while_wrap_mut",
+            r#"
+struct WrapMut { r: &mut usize }
+fn main() -> i64 {
+    let arr: [i64; 3] = [10, 20, 30];
+    let mut idx: usize = 0;
+    let w = WrapMut { r: &mut idx };
+    let mut i: i64 = 0;
+    while i < 1 {
+        *w.r = 999999;
+        i = i + 1;
+    }
+    println_i64(arr[idx]);
+    0
+}
+"#,
+            "index out of bounds",
+        ),
+        (
+            "v2_wrap_mut_in_while_assert_stale",
+            r#"
+struct WrapMut { r: &mut i64 }
+fn main() -> i64 {
+    let mut x: i64 = 1;
+    let w = WrapMut { r: &mut x };
+    let mut i: i64 = 0;
+    while i < 1 {
+        *w.r = 99;
+        i = i + 1;
+    }
+    assert { x == 1 };
+    0
+}
+"#,
+            "assertion could not be proved",
+        ),
+        (
+            "wrap_mut_in_for_and_post_loop_alias",
+            r#"
+struct WrapMut { r: &mut i64 }
+fn main() -> i64 {
+    let mut x: i64 = 1;
+    let w = WrapMut { r: &mut x };
+    for _i in 0..1 {
+        let p = w.r;
+        *p = 99;
+    }
+    x = 1;
+    *w.r = 100;
+    assert { x == 1 };
+    0
+}
+"#,
+            "assertion could not be proved",
+        ),
+        (
+            "wrap_mut_subplace_field_write",
+            r#"
+struct WrapMut { r: &mut usize }
+fn set_big(r: &mut usize) { *r = 999999; }
+fn main() -> i64 {
+    let arr: [i64; 3] = [10, 20, 30];
+    let mut idx_arr: [usize; 1] = [0];
+    let w = WrapMut { r: &mut idx_arr[0] };
+    set_big(w.r);
+    println_i64(arr[idx_arr[0]]);
+    0
+}
+"#,
+            "index out of bounds",
+        ),
+        (
+            "subplace_read_through_wrap_mut_after_call",
+            r#"
+struct WrapMut { r: &mut usize }
+fn set_big(r: &mut usize) { *r = 999999; }
+fn main() -> i64 {
+    let arr: [i64; 3] = [10, 20, 30];
+    let mut idx_arr: [usize; 1] = [0];
+    let w = WrapMut { r: &mut idx_arr[0] };
+    set_big(w.r);
+    println_i64(arr[*w.r]);
+    0
+}
+"#,
+            "index out of bounds",
+        ),
+    ];
+
+    for (name, src, needle) in rejected_cases {
+        let (ok, _, stderr) = check_source_cli(name, src);
+        assert!(!ok, "expected {name} to be rejected by verifier");
+        assert!(stderr.contains(needle), "{name} stderr: {stderr}");
+    }
+
+    // Positive precision: direct inline `&mut stats.anomalies` still preserves exact ensures facts
+    let valid_inline_mut = r#"
+struct Stats { anomalies: i64, count: i64 }
+fn inc(x: &mut i64)
+    requires { *x < 100 }
+    ensures { *x == old(*x) + 1 }
+{
+    *x += 1;
+}
+fn main() -> i64 {
+    let mut s = Stats { anomalies: 0, count: 42 };
+    inc(&mut s.anomalies);
+    assert { s.anomalies == 1 && s.count == 42 };
+    let mut idx_arr: [usize; 2] = [0, 1];
+    let p: &mut usize = &mut idx_arr[0];
+    *p = 2;
+    assert { *p == 2 && len(idx_arr) == 2 };
+    0
+}
+"#;
+    let (ok, _, stderr) = check_source_cli("valid_inline_mut_s1", valid_inline_mut);
+    assert!(ok, "valid inline mut failed: {stderr}");
+}

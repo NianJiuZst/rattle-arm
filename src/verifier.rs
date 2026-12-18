@@ -282,8 +282,12 @@ enum SymVal {
         tag: Term,
         payload: Box<SymVal>,
     },
-    /// Reference pointing to a known local, or an opaque reference parameter.
+    /// Reference pointing to a known local, a sub-place rooted at a local, or an opaque reference parameter.
     RefLocal(LocalId),
+    RefSubPlace {
+        root: LocalId,
+        target: Box<SymVal>,
+    },
     RefParam {
         name: String,
         target: Box<SymVal>,
@@ -734,15 +738,34 @@ impl<'a> FnVerifier<'a> {
                 if let Some(step_block) = step {
                     collect_modified_locals_block(step_block, &mut modified);
                 }
-                // Follow any local mutable references whose pointee may be mutated through `*r`
-                let extra_targets: Vec<LocalId> = modified
-                    .iter()
-                    .filter_map(|lid| match state.locals.get(lid) {
-                        Some(SymVal::RefLocal(target)) => Some(*target),
-                        _ => None,
-                    })
-                    .collect();
-                modified.extend(extra_targets);
+                // Follow any `&mut` references (including those stored inside structs/enums or
+                // `RefSubPlace` wrappers) whose pointee may be mutated through `*r` or a call.
+                let mut ref_seeds = modified.clone();
+                self.collect_mut_ref_uses_expr(cond, &mut ref_seeds);
+                self.collect_mut_ref_uses_block(body, &mut ref_seeds);
+                if let Some(step_block) = step {
+                    self.collect_mut_ref_uses_block(step_block, &mut ref_seeds);
+                }
+                let mut visited_refs = BTreeSet::new();
+                let mut worklist: Vec<LocalId> = ref_seeds.into_iter().collect();
+                while let Some(lid) = worklist.pop() {
+                    if !visited_refs.insert(lid) {
+                        continue;
+                    }
+                    if let Some(val) = state.locals.get(&lid) {
+                        let mut targets = Vec::new();
+                        let mut has_nested_ref_param = false;
+                        collect_reachable_ref_targets(val, &mut targets, &mut has_nested_ref_param);
+                        if has_nested_ref_param {
+                            modified.insert(lid);
+                        }
+                        for target in targets {
+                            if modified.insert(target) {
+                                worklist.push(target);
+                            }
+                        }
+                    }
+                }
 
                 // 3. Inductive step: havoc modified locals while preserving container lengths & type bounds
                 let mut loop_state = state.clone();
@@ -948,6 +971,16 @@ impl<'a> FnVerifier<'a> {
                     target: Box::new(target),
                 };
             }
+            if let Some(SymVal::RefSubPlace { root, .. }) = &old_val
+                && let Ty::Ref { inner, .. } = &decl.ty
+            {
+                let inner_tag = self.fresh_name(&format!("*sub_{}", decl.name));
+                let target = self.fresh_sym_val(&inner_tag, inner, &mut state.path);
+                new_val = SymVal::RefSubPlace {
+                    root: *root,
+                    target: Box::new(target),
+                };
+            }
             if let Some(SymVal::RefLocal(target_id)) = old_val {
                 // Keep RefLocal binding intact; target local itself is havoced if in modified
                 new_val = SymVal::RefLocal(target_id);
@@ -1006,7 +1039,340 @@ impl<'a> FnVerifier<'a> {
                         .unwrap_or(SymVal::Int(Term::var("__ref"))),
                 ),
             },
+            SymVal::RefSubPlace { root, target } => SymVal::RefParam {
+                name: self.func.locals[*root].name.clone(),
+                target: target.clone(),
+            },
             other => other.clone(),
+        }
+    }
+
+    fn havoc_ref_root(&mut self, root: LocalId, state: &mut SymState) {
+        let mut to_havoc = BTreeSet::new();
+        let mut stack = vec![root];
+        while let Some(lid) = stack.pop() {
+            if !to_havoc.insert(lid) {
+                continue;
+            }
+            match state.locals.get(&lid) {
+                Some(SymVal::RefLocal(target)) => stack.push(*target),
+                Some(SymVal::RefSubPlace { root: outer, .. }) => stack.push(*outer),
+                _ => {}
+            }
+        }
+        self.havoc_locals(&to_havoc, state);
+    }
+
+    fn update_ref_target_in_expr(expr: &MirExpr, new_ref: SymVal, state: &mut SymState) {
+        match &expr.kind {
+            MirExprKind::Local(lid) => {
+                state.locals.insert(*lid, new_ref);
+            }
+            MirExprKind::Field {
+                base, field_idx, ..
+            } => {
+                let mut path = vec![*field_idx];
+                let mut cur = base.as_ref();
+                while let MirExprKind::Field {
+                    base: inner,
+                    field_idx: fi,
+                    ..
+                } = &cur.kind
+                {
+                    path.push(*fi);
+                    cur = inner.as_ref();
+                }
+                if let MirExprKind::Local(mut root_lid) = cur.kind {
+                    while let Some(SymVal::RefLocal(next)) = state.locals.get(&root_lid) {
+                        root_lid = *next;
+                    }
+                    if let Some(root_val) = state.locals.get_mut(&root_lid) {
+                        let mut slot = root_val;
+                        for &fi in path.iter().rev() {
+                            slot = match slot {
+                                SymVal::Struct(fields) => match fields.get_mut(fi) {
+                                    Some(f) => f,
+                                    None => return,
+                                },
+                                SymVal::RefParam { target, .. }
+                                | SymVal::RefSubPlace { target, .. } => match target.as_mut() {
+                                    SymVal::Struct(fields) => match fields.get_mut(fi) {
+                                        Some(f) => f,
+                                        None => return,
+                                    },
+                                    _ => return,
+                                },
+                                _ => return,
+                            };
+                        }
+                        *slot = new_ref;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn peek_expr_sym_val(&self, expr: &MirExpr, state: &SymState) -> Option<SymVal> {
+        match &expr.kind {
+            MirExprKind::Local(lid) => state.locals.get(lid).cloned(),
+            MirExprKind::Field {
+                base, field_idx, ..
+            } => {
+                let bv = self.peek_expr_sym_val(base, state)?;
+                let derefed = self.deref_sym_val(&bv, state);
+                match derefed {
+                    SymVal::Struct(fields) => fields.get(*field_idx).cloned(),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_place_root_local(&self, place: &MirPlace, state: &SymState) -> Option<LocalId> {
+        match &place.kind {
+            MirPlaceKind::Local(lid) => Some(*lid),
+            MirPlaceKind::Field { base, .. } | MirPlaceKind::Index { base, .. } => {
+                self.resolve_place_root_local(base, state)
+            }
+            MirPlaceKind::Deref(expr) => self.resolve_expr_root_local(expr, state),
+        }
+    }
+
+    fn resolve_expr_root_local(&self, expr: &MirExpr, state: &SymState) -> Option<LocalId> {
+        match &expr.kind {
+            MirExprKind::Local(lid) => match state.locals.get(lid) {
+                Some(SymVal::RefLocal(target)) => Some(*target),
+                Some(SymVal::RefSubPlace { root, .. }) => Some(*root),
+                _ => Some(*lid),
+            },
+            MirExprKind::AddrOf { place, .. } | MirExprKind::ArrayToSlice { place, .. } => {
+                self.resolve_place_root_local(place, state)
+            }
+            MirExprKind::SubSlice { base, .. } => self.resolve_expr_root_local(base, state),
+            MirExprKind::Field {
+                base, field_idx, ..
+            } => {
+                if let Some(SymVal::Struct(fields)) = self
+                    .peek_expr_sym_val(base, state)
+                    .map(|v| self.deref_sym_val(&v, state))
+                {
+                    match fields.get(*field_idx) {
+                        Some(SymVal::RefLocal(target)) => return Some(*target),
+                        Some(SymVal::RefSubPlace { root, .. }) => return Some(*root),
+                        _ => {}
+                    }
+                }
+                self.resolve_expr_root_local(base, state)
+            }
+            _ => None,
+        }
+    }
+
+    fn collect_mut_ref_uses_block(&self, block: &MirBlock, out: &mut BTreeSet<LocalId>) {
+        for stmt in &block.stmts {
+            match stmt {
+                MirStmt::Let { init, .. } => {
+                    if self.ty_contains_mut_ref(&init.ty) {
+                        collect_referenced_locals_expr(init, out);
+                    } else {
+                        self.collect_mut_ref_uses_expr(init, out);
+                    }
+                }
+                MirStmt::Assign { place, value, .. } => {
+                    if let Some(deref_e) = outermost_deref_expr(&place.kind) {
+                        collect_referenced_locals_expr(deref_e, out);
+                    }
+                    self.collect_mut_ref_uses_place(place, out);
+                    if self.ty_contains_mut_ref(&value.ty) {
+                        collect_referenced_locals_expr(value, out);
+                    } else {
+                        self.collect_mut_ref_uses_expr(value, out);
+                    }
+                }
+                MirStmt::Expr(e) => self.collect_mut_ref_uses_expr(e, out),
+                MirStmt::Return { value, .. } => {
+                    if let Some(v) = value {
+                        self.collect_mut_ref_uses_expr(v, out);
+                    }
+                }
+                MirStmt::While {
+                    cond, body, step, ..
+                } => {
+                    self.collect_mut_ref_uses_expr(cond, out);
+                    self.collect_mut_ref_uses_block(body, out);
+                    if let Some(s) = step {
+                        self.collect_mut_ref_uses_block(s, out);
+                    }
+                }
+                MirStmt::Break { .. }
+                | MirStmt::Continue { .. }
+                | MirStmt::Assert { .. }
+                | MirStmt::Assume { .. } => {}
+            }
+        }
+        if let Some(t) = &block.tail {
+            self.collect_mut_ref_uses_expr(t, out);
+        }
+    }
+
+    fn collect_mut_ref_uses_place(&self, place: &MirPlace, out: &mut BTreeSet<LocalId>) {
+        match &place.kind {
+            MirPlaceKind::Local(_) => {}
+            MirPlaceKind::Deref(e) => self.collect_mut_ref_uses_expr(e, out),
+            MirPlaceKind::Field { base, .. } => self.collect_mut_ref_uses_place(base, out),
+            MirPlaceKind::Index { base, index, .. } => {
+                self.collect_mut_ref_uses_place(base, out);
+                self.collect_mut_ref_uses_expr(index, out);
+            }
+        }
+    }
+
+    fn collect_mut_ref_uses_expr(&self, expr: &MirExpr, out: &mut BTreeSet<LocalId>) {
+        match &expr.kind {
+            MirExprKind::Call { args, .. } | MirExprKind::ExternCall { args, .. } => {
+                for a in args {
+                    if self.ty_contains_mut_ref(&a.ty) {
+                        collect_referenced_locals_expr(a, out);
+                    } else {
+                        self.collect_mut_ref_uses_expr(a, out);
+                    }
+                }
+            }
+            MirExprKind::If {
+                cond,
+                then_block,
+                else_expr,
+            } => {
+                self.collect_mut_ref_uses_expr(cond, out);
+                self.collect_mut_ref_uses_block(then_block, out);
+                if let Some(e) = else_expr {
+                    self.collect_mut_ref_uses_expr(e, out);
+                }
+            }
+            MirExprKind::Block(b) => self.collect_mut_ref_uses_block(b, out),
+            MirExprKind::Match { scrutinee, arms } => {
+                self.collect_mut_ref_uses_expr(scrutinee, out);
+                for arm in arms {
+                    self.collect_mut_ref_uses_expr(&arm.body, out);
+                }
+            }
+            MirExprKind::StructLit { fields, .. } => {
+                for f in fields {
+                    if self.ty_contains_mut_ref(&f.ty) {
+                        collect_referenced_locals_expr(f, out);
+                    } else {
+                        self.collect_mut_ref_uses_expr(f, out);
+                    }
+                }
+            }
+            MirExprKind::EnumLit { payload, .. } => {
+                if let Some(p) = payload {
+                    if self.ty_contains_mut_ref(&p.ty) {
+                        collect_referenced_locals_expr(p, out);
+                    } else {
+                        self.collect_mut_ref_uses_expr(p, out);
+                    }
+                }
+            }
+            MirExprKind::AddrOf { place, mutable } => {
+                if *mutable {
+                    collect_referenced_locals_place(place, out);
+                } else {
+                    self.collect_mut_ref_uses_place(place, out);
+                }
+            }
+            MirExprKind::ArrayToSlice { place, .. } => self.collect_mut_ref_uses_place(place, out),
+            MirExprKind::BuiltinCall { args, .. } | MirExprKind::ArrayLit(args) => {
+                for a in args {
+                    self.collect_mut_ref_uses_expr(a, out);
+                }
+            }
+            MirExprKind::Binary { lhs, rhs, .. }
+            | MirExprKind::Index {
+                base: lhs,
+                index: rhs,
+                ..
+            }
+            | MirExprKind::HeapRealloc {
+                ptr: lhs,
+                new_count: rhs,
+                ..
+            }
+            | MirExprKind::HeapRead {
+                ptr: lhs,
+                index: rhs,
+                ..
+            }
+            | MirExprKind::StrFromRaw { ptr: lhs, len: rhs } => {
+                self.collect_mut_ref_uses_expr(lhs, out);
+                self.collect_mut_ref_uses_expr(rhs, out);
+            }
+            MirExprKind::Unary { expr: inner, .. }
+            | MirExprKind::Cast { expr: inner, .. }
+            | MirExprKind::Deref(inner)
+            | MirExprKind::Field { base: inner, .. }
+            | MirExprKind::Len(inner)
+            | MirExprKind::ArrayRepeat { elem: inner, .. }
+            | MirExprKind::Old(inner)
+            | MirExprKind::HeapAlloc { count: inner, .. }
+            | MirExprKind::HeapFree { ptr: inner }
+            | MirExprKind::HeapIsNull { ptr: inner }
+            | MirExprKind::StrPtr(inner) => self.collect_mut_ref_uses_expr(inner, out),
+            MirExprKind::HeapWrite {
+                ptr, index, value, ..
+            } => {
+                self.collect_mut_ref_uses_expr(ptr, out);
+                self.collect_mut_ref_uses_expr(index, out);
+                self.collect_mut_ref_uses_expr(value, out);
+            }
+            MirExprKind::SubSlice {
+                base, start, end, ..
+            } => {
+                self.collect_mut_ref_uses_expr(base, out);
+                self.collect_mut_ref_uses_expr(start, out);
+                self.collect_mut_ref_uses_expr(end, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn ty_contains_mut_ref(&self, ty: &Ty) -> bool {
+        let mut seen_structs = HashSet::new();
+        let mut seen_enums = HashSet::new();
+        self.ty_contains_mut_ref_inner(ty, &mut seen_structs, &mut seen_enums)
+    }
+
+    fn ty_contains_mut_ref_inner(
+        &self,
+        ty: &Ty,
+        seen_structs: &mut HashSet<StructId>,
+        seen_enums: &mut HashSet<EnumId>,
+    ) -> bool {
+        match ty {
+            Ty::Ref { mutable: true, .. } | Ty::SliceRef { mutable: true, .. } => true,
+            Ty::Array(elem, _) => self.ty_contains_mut_ref_inner(elem, seen_structs, seen_enums),
+            Ty::Struct(sid) => {
+                if !seen_structs.insert(*sid) {
+                    return false;
+                }
+                self.program.structs[*sid]
+                    .fields
+                    .iter()
+                    .any(|f| self.ty_contains_mut_ref_inner(&f.ty, seen_structs, seen_enums))
+            }
+            Ty::Enum(eid) => {
+                if !seen_enums.insert(*eid) {
+                    return false;
+                }
+                self.program.enums[*eid].variants.iter().any(|v| {
+                    v.payload.as_ref().is_some_and(|p| {
+                        self.ty_contains_mut_ref_inner(p, seen_structs, seen_enums)
+                    })
+                })
+            }
+            _ => false,
         }
     }
 
@@ -1025,6 +1391,16 @@ impl<'a> FnVerifier<'a> {
                 SymVal::RefLocal(target_lid) => {
                     state.locals.insert(*target_lid, new_target);
                 }
+                SymVal::RefSubPlace { root, .. } => {
+                    self.havoc_ref_root(*root, state);
+                    state.locals.insert(
+                        *lid,
+                        SymVal::RefSubPlace {
+                            root: *root,
+                            target: Box::new(new_target),
+                        },
+                    );
+                }
                 SymVal::RefParam { name, .. } => {
                     state.locals.insert(
                         *lid,
@@ -1036,11 +1412,23 @@ impl<'a> FnVerifier<'a> {
                 }
                 _ => {}
             },
-            _ => {
-                if let SymVal::RefLocal(lid) = arg_val {
+            _ => match arg_val {
+                SymVal::RefLocal(lid) => {
                     state.locals.insert(*lid, new_target);
                 }
-            }
+                SymVal::RefSubPlace { root, .. } => {
+                    self.havoc_ref_root(*root, state);
+                    Self::update_ref_target_in_expr(
+                        arg_expr,
+                        SymVal::RefSubPlace {
+                            root: *root,
+                            target: Box::new(new_target),
+                        },
+                        state,
+                    );
+                }
+                _ => {}
+            },
         }
         Ok(())
     }
@@ -1060,7 +1448,10 @@ impl<'a> FnVerifier<'a> {
             | (SymVal::Container { .. }, Ty::Array(..) | Ty::SliceRef { .. } | Ty::Str)
             | (SymVal::Struct(_), Ty::Struct(_))
             | (SymVal::Enum { .. }, Ty::Enum(_))
-            | (SymVal::RefLocal(_) | SymVal::RefParam { .. }, Ty::Ref { .. })
+            | (
+                SymVal::RefLocal(_) | SymVal::RefSubPlace { .. } | SymVal::RefParam { .. },
+                Ty::Ref { .. },
+            )
             | (SymVal::Unit, Ty::Unit) => payload.clone(),
             (SymVal::Int(t), Ty::Bool) => SymVal::Bool(Formula::Ne(t.clone(), Term::Const(0))),
             (SymVal::Bool(_), t) if t.is_int() => SymVal::Int(payload.as_int()),
@@ -1091,6 +1482,17 @@ impl<'a> FnVerifier<'a> {
                 match ptr_val {
                     SymVal::RefLocal(target_lid) => {
                         state.locals.insert(target_lid, val);
+                    }
+                    SymVal::RefSubPlace { root, .. } => {
+                        self.havoc_ref_root(root, state);
+                        Self::update_ref_target_in_expr(
+                            ptr_expr,
+                            SymVal::RefSubPlace {
+                                root,
+                                target: Box::new(val),
+                            },
+                            state,
+                        );
                     }
                     SymVal::RefParam { name, .. } => {
                         // Update parameter's pointee inside state if directly named
@@ -1127,6 +1529,22 @@ impl<'a> FnVerifier<'a> {
                             fields[*field_idx] = val;
                             state.locals.insert(target_lid, SymVal::Struct(fields));
                         }
+                        Ok(Flow::Next)
+                    }
+                    SymVal::RefSubPlace { root, target } => {
+                        if let SymVal::Struct(mut fields) = *target {
+                            fields[*field_idx] = val;
+                            self.havoc_ref_root(root, state);
+                            return self.assign_place(
+                                base,
+                                SymVal::RefSubPlace {
+                                    root,
+                                    target: Box::new(SymVal::Struct(fields)),
+                                },
+                                state,
+                            );
+                        }
+                        self.havoc_ref_root(root, state);
                         Ok(Flow::Next)
                     }
                     SymVal::RefParam { name, target } => {
@@ -1216,7 +1634,9 @@ impl<'a> FnVerifier<'a> {
                     return Ok((SymVal::Unit, flow));
                 }
                 let derefed = match bv {
-                    SymVal::RefLocal(_) | SymVal::RefParam { .. } => self.deref_sym_val(&bv, state),
+                    SymVal::RefLocal(_) | SymVal::RefSubPlace { .. } | SymVal::RefParam { .. } => {
+                        self.deref_sym_val(&bv, state)
+                    }
                     other => other,
                 };
                 match derefed {
@@ -1267,7 +1687,9 @@ impl<'a> FnVerifier<'a> {
                 .get(lid)
                 .cloned()
                 .unwrap_or(SymVal::Int(Term::var("__deref"))),
-            SymVal::RefParam { target, .. } => (**target).clone(),
+            SymVal::RefSubPlace { target, .. } | SymVal::RefParam { target, .. } => {
+                (**target).clone()
+            }
             other => other.clone(),
         }
     }
@@ -1275,7 +1697,7 @@ impl<'a> FnVerifier<'a> {
     fn extract_container(&self, val: &SymVal, state: &SymState) -> (Term, Term) {
         match val {
             SymVal::Container { arr, len } => (arr.clone(), len.clone()),
-            SymVal::RefLocal(_) | SymVal::RefParam { .. } => {
+            SymVal::RefLocal(_) | SymVal::RefSubPlace { .. } | SymVal::RefParam { .. } => {
                 let inner = self.deref_sym_val(val, state);
                 self.extract_container(&inner, state)
             }
@@ -1555,21 +1977,56 @@ impl<'a> FnVerifier<'a> {
                 }
                 Ok((self.deref_sym_val(&v, state), Flow::Next))
             }
-            MirExprKind::AddrOf { place, .. } => {
+            MirExprKind::AddrOf { place, mutable } => {
                 if let MirPlaceKind::Local(lid) = place.kind {
                     Ok((SymVal::RefLocal(lid), Flow::Next))
+                } else if let MirPlaceKind::Deref(inner) = &place.kind {
+                    let (ptr_val, flow) = self.verify_expr(inner, state)?;
+                    if flow != Flow::Next {
+                        return Ok((SymVal::Unit, flow));
+                    }
+                    let resolved = match ptr_val {
+                        SymVal::RefLocal(target_lid) => SymVal::RefLocal(target_lid),
+                        SymVal::RefSubPlace { root, target } => {
+                            SymVal::RefSubPlace { root, target }
+                        }
+                        SymVal::RefParam { name, target } => {
+                            if *mutable
+                                && let Some(root) = self.resolve_expr_root_local(inner, state)
+                            {
+                                SymVal::RefSubPlace { root, target }
+                            } else {
+                                SymVal::RefParam { name, target }
+                            }
+                        }
+                        other => {
+                            let inner_v = self.deref_sym_val(&other, state);
+                            SymVal::RefParam {
+                                name: self.fresh_name("ref"),
+                                target: Box::new(inner_v),
+                            }
+                        }
+                    };
+                    Ok((resolved, Flow::Next))
                 } else {
                     let (v, flow) = self.read_place(place, state)?;
                     if flow != Flow::Next {
                         return Ok((SymVal::Unit, flow));
                     }
-                    Ok((
+                    let ref_val = if *mutable
+                        && let Some(root) = self.resolve_place_root_local(place, state)
+                    {
+                        SymVal::RefSubPlace {
+                            root,
+                            target: Box::new(v),
+                        }
+                    } else {
                         SymVal::RefParam {
                             name: self.fresh_name("ref"),
                             target: Box::new(v),
-                        },
-                        Flow::Next,
-                    ))
+                        }
+                    };
+                    Ok((ref_val, Flow::Next))
                 }
             }
             MirExprKind::ArrayToSlice { place, len, .. } => {
@@ -1639,7 +2096,9 @@ impl<'a> FnVerifier<'a> {
                     return Ok((SymVal::Unit, flow));
                 }
                 let derefed = match bv {
-                    SymVal::RefLocal(_) | SymVal::RefParam { .. } => self.deref_sym_val(&bv, state),
+                    SymVal::RefLocal(_) | SymVal::RefSubPlace { .. } | SymVal::RefParam { .. } => {
+                        self.deref_sym_val(&bv, state)
+                    }
                     other => other,
                 };
                 match derefed {
@@ -2629,7 +3088,7 @@ fn resolve_spec_ref(v: SymVal, state: &SymState, span: Span) -> Result<SymVal, D
                 "unresolved local reference inside specification/contract",
             )
         }),
-        SymVal::RefParam { target, .. } => Ok(*target),
+        SymVal::RefSubPlace { target, .. } | SymVal::RefParam { target, .. } => Ok(*target),
         other => Ok(other),
     }
 }
@@ -3071,7 +3530,9 @@ fn extract_container_arr(v: &SymVal, state: &SymState, span: Span) -> Result<Ter
             })?;
             extract_container_arr(inner, state, span)
         }
-        SymVal::RefParam { target, .. } => extract_container_arr(target, state, span),
+        SymVal::RefSubPlace { target, .. } | SymVal::RefParam { target, .. } => {
+            extract_container_arr(target, state, span)
+        }
         _ => Err(Diagnostic::new(
             DiagStage::Verifier,
             Some(span),
@@ -3093,7 +3554,9 @@ fn extract_container_len(v: &SymVal, state: &SymState, span: Span) -> Result<Ter
             })?;
             extract_container_len(inner, state, span)
         }
-        SymVal::RefParam { target, .. } => extract_container_len(target, state, span),
+        SymVal::RefSubPlace { target, .. } | SymVal::RefParam { target, .. } => {
+            extract_container_len(target, state, span)
+        }
         _ => Err(Diagnostic::new(
             DiagStage::Verifier,
             Some(span),
@@ -3336,6 +3799,19 @@ fn merge_sym_val(cond: &Formula, then_v: &SymVal, else_v: &SymVal) -> Option<Sym
         }
         (SymVal::RefLocal(a), SymVal::RefLocal(b)) if a == b => Some(SymVal::RefLocal(*a)),
         (
+            SymVal::RefSubPlace {
+                root: r1,
+                target: t1,
+            },
+            SymVal::RefSubPlace {
+                root: r2,
+                target: t2,
+            },
+        ) if r1 == r2 => Some(SymVal::RefSubPlace {
+            root: *r1,
+            target: Box::new(merge_sym_val(cond, t1, t2)?),
+        }),
+        (
             SymVal::RefParam {
                 name: n1,
                 target: t1,
@@ -3358,6 +3834,7 @@ fn merge_sym_val(cond: &Formula, then_v: &SymVal, else_v: &SymVal) -> Option<Sym
             | SymVal::Struct(_)
             | SymVal::Enum { .. }
             | SymVal::RefLocal(_)
+            | SymVal::RefSubPlace { .. }
             | SymVal::RefParam { .. },
             _,
         ) => None,
@@ -3394,7 +3871,9 @@ fn collect_modified_locals_block(block: &MirBlock, out: &mut BTreeSet<LocalId>) 
                 collect_modified_locals_expr(init, out);
             }
             MirStmt::Assign { place, value, .. } => {
-                collect_place_root(place, out);
+                if outermost_deref_expr(&place.kind).is_none() {
+                    collect_place_root(place, out);
+                }
                 collect_modified_locals_place(place, out);
                 collect_modified_locals_expr(value, out);
             }
@@ -3575,7 +4054,190 @@ fn collect_expr_root_local(expr: &MirExpr, out: &mut BTreeSet<LocalId>) {
         MirExprKind::AddrOf { place, .. } | MirExprKind::ArrayToSlice { place, .. } => {
             collect_place_root(place, out)
         }
-        MirExprKind::SubSlice { base, .. } => collect_expr_root_local(base, out),
+        MirExprKind::SubSlice { base, .. }
+        | MirExprKind::Field { base, .. }
+        | MirExprKind::Deref(base)
+        | MirExprKind::Index { base, .. } => collect_expr_root_local(base, out),
+        _ => {}
+    }
+}
+
+fn collect_reachable_ref_targets(
+    val: &SymVal,
+    targets: &mut Vec<LocalId>,
+    has_nested_ref_param: &mut bool,
+) {
+    match val {
+        SymVal::RefLocal(lid) => targets.push(*lid),
+        SymVal::RefSubPlace { root, target } => {
+            targets.push(*root);
+            *has_nested_ref_param = true;
+            collect_reachable_ref_targets(target, targets, has_nested_ref_param);
+        }
+        SymVal::RefParam { target, .. } => {
+            *has_nested_ref_param = true;
+            collect_reachable_ref_targets(target, targets, has_nested_ref_param);
+        }
+        SymVal::Struct(fields) => {
+            for f in fields {
+                collect_reachable_ref_targets(f, targets, has_nested_ref_param);
+            }
+        }
+        SymVal::Enum { payload, .. } => {
+            collect_reachable_ref_targets(payload, targets, has_nested_ref_param);
+        }
+        _ => {}
+    }
+}
+
+fn outermost_deref_expr(kind: &MirPlaceKind) -> Option<&MirExpr> {
+    match kind {
+        MirPlaceKind::Local(_) => None,
+        MirPlaceKind::Deref(e) => Some(e),
+        MirPlaceKind::Field { base, .. } | MirPlaceKind::Index { base, .. } => {
+            outermost_deref_expr(&base.kind)
+        }
+    }
+}
+
+fn collect_referenced_locals_block(block: &MirBlock, out: &mut BTreeSet<LocalId>) {
+    for stmt in &block.stmts {
+        match stmt {
+            MirStmt::Let { init, .. } | MirStmt::Expr(init) => {
+                collect_referenced_locals_expr(init, out);
+            }
+            MirStmt::Assign { place, value, .. } => {
+                collect_referenced_locals_place(place, out);
+                collect_referenced_locals_expr(value, out);
+            }
+            MirStmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    collect_referenced_locals_expr(v, out);
+                }
+            }
+            MirStmt::While {
+                cond, body, step, ..
+            } => {
+                collect_referenced_locals_expr(cond, out);
+                collect_referenced_locals_block(body, out);
+                if let Some(s) = step {
+                    collect_referenced_locals_block(s, out);
+                }
+            }
+            MirStmt::Break { .. }
+            | MirStmt::Continue { .. }
+            | MirStmt::Assert { .. }
+            | MirStmt::Assume { .. } => {}
+        }
+    }
+    if let Some(t) = &block.tail {
+        collect_referenced_locals_expr(t, out);
+    }
+}
+
+fn collect_referenced_locals_place(place: &MirPlace, out: &mut BTreeSet<LocalId>) {
+    match &place.kind {
+        MirPlaceKind::Local(lid) => {
+            out.insert(*lid);
+        }
+        MirPlaceKind::Deref(e) => collect_referenced_locals_expr(e, out),
+        MirPlaceKind::Field { base, .. } => collect_referenced_locals_place(base, out),
+        MirPlaceKind::Index { base, index, .. } => {
+            collect_referenced_locals_place(base, out);
+            collect_referenced_locals_expr(index, out);
+        }
+    }
+}
+
+fn collect_referenced_locals_expr(expr: &MirExpr, out: &mut BTreeSet<LocalId>) {
+    match &expr.kind {
+        MirExprKind::Local(lid) => {
+            out.insert(*lid);
+        }
+        MirExprKind::If {
+            cond,
+            then_block,
+            else_expr,
+        } => {
+            collect_referenced_locals_expr(cond, out);
+            collect_referenced_locals_block(then_block, out);
+            if let Some(e) = else_expr {
+                collect_referenced_locals_expr(e, out);
+            }
+        }
+        MirExprKind::Block(b) => collect_referenced_locals_block(b, out),
+        MirExprKind::Call { args, .. }
+        | MirExprKind::ExternCall { args, .. }
+        | MirExprKind::BuiltinCall { args, .. }
+        | MirExprKind::ArrayLit(args) => {
+            for a in args {
+                collect_referenced_locals_expr(a, out);
+            }
+        }
+        MirExprKind::StructLit { fields, .. } => {
+            for f in fields {
+                collect_referenced_locals_expr(f, out);
+            }
+        }
+        MirExprKind::EnumLit { payload, .. } => {
+            if let Some(p) = payload {
+                collect_referenced_locals_expr(p, out);
+            }
+        }
+        MirExprKind::Match { scrutinee, arms } => {
+            collect_referenced_locals_expr(scrutinee, out);
+            for arm in arms {
+                collect_referenced_locals_expr(&arm.body, out);
+            }
+        }
+        MirExprKind::Binary { lhs, rhs, .. }
+        | MirExprKind::Index {
+            base: lhs,
+            index: rhs,
+            ..
+        }
+        | MirExprKind::HeapRealloc {
+            ptr: lhs,
+            new_count: rhs,
+            ..
+        }
+        | MirExprKind::HeapRead {
+            ptr: lhs,
+            index: rhs,
+            ..
+        }
+        | MirExprKind::StrFromRaw { ptr: lhs, len: rhs } => {
+            collect_referenced_locals_expr(lhs, out);
+            collect_referenced_locals_expr(rhs, out);
+        }
+        MirExprKind::Unary { expr: inner, .. }
+        | MirExprKind::Cast { expr: inner, .. }
+        | MirExprKind::Deref(inner)
+        | MirExprKind::Field { base: inner, .. }
+        | MirExprKind::Len(inner)
+        | MirExprKind::ArrayRepeat { elem: inner, .. }
+        | MirExprKind::Old(inner)
+        | MirExprKind::HeapAlloc { count: inner, .. }
+        | MirExprKind::HeapFree { ptr: inner }
+        | MirExprKind::HeapIsNull { ptr: inner }
+        | MirExprKind::StrPtr(inner) => collect_referenced_locals_expr(inner, out),
+        MirExprKind::HeapWrite {
+            ptr, index, value, ..
+        } => {
+            collect_referenced_locals_expr(ptr, out);
+            collect_referenced_locals_expr(index, out);
+            collect_referenced_locals_expr(value, out);
+        }
+        MirExprKind::SubSlice {
+            base, start, end, ..
+        } => {
+            collect_referenced_locals_expr(base, out);
+            collect_referenced_locals_expr(start, out);
+            collect_referenced_locals_expr(end, out);
+        }
+        MirExprKind::AddrOf { place, .. } | MirExprKind::ArrayToSlice { place, .. } => {
+            collect_referenced_locals_place(place, out);
+        }
         _ => {}
     }
 }
