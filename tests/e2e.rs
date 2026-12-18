@@ -3573,7 +3573,14 @@ fn main() {
     std::fs::write(&src_path, src).expect("write round6_stdlib.rt");
 
     for opt in [false, true] {
-        let bin_path = unique_tmp(if opt { "round6_stdlib_opt" } else { "round6_stdlib_def" }, "bin");
+        let bin_path = unique_tmp(
+            if opt {
+                "round6_stdlib_opt"
+            } else {
+                "round6_stdlib_def"
+            },
+            "bin",
+        );
         let mut build = Command::new(rattlec_bin());
         build.arg("build");
         if opt {
