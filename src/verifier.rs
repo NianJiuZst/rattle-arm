@@ -1132,7 +1132,10 @@ impl<'a> FnVerifier<'a> {
                 };
                 match derefed {
                     SymVal::Struct(fields) => Ok((fields[*field_idx].clone(), Flow::Next)),
-                    _ => Ok((SymVal::Int(Term::var("__field")), Flow::Next)),
+                    _ => {
+                        let tag = self.fresh_name("field_opaque");
+                        Ok((SymVal::Int(Term::var(tag)), Flow::Next))
+                    }
                 }
             }
             MirPlaceKind::Index {
@@ -2327,6 +2330,159 @@ fn eval_spec_val(
     entry_state: &SymState,
     ret_val: Option<&SymVal>,
 ) -> Result<SymVal, Diagnostic> {
+    eval_spec_val_inner(program, scope, expr, state, entry_state, ret_val, 0)
+}
+
+const MAX_SPEC_CALL_DEPTH: usize = 8;
+
+fn is_pure_spec_expr(expr: &MirExpr) -> bool {
+    match &expr.kind {
+        MirExprKind::IntLit(_)
+        | MirExprKind::UsizeLit(_)
+        | MirExprKind::FloatLit(_)
+        | MirExprKind::BoolLit(_)
+        | MirExprKind::Unit
+        | MirExprKind::HeapNull { .. }
+        | MirExprKind::Local(_) => true,
+        MirExprKind::HeapIsNull { ptr }
+        | MirExprKind::Deref(ptr)
+        | MirExprKind::Field { base: ptr, .. }
+        | MirExprKind::Len(ptr) => is_pure_spec_expr(ptr),
+        MirExprKind::Index { base, index, .. } => {
+            is_pure_spec_expr(base) && is_pure_spec_expr(index)
+        }
+        MirExprKind::AddrOf { place, .. } => is_pure_spec_place(place),
+        MirExprKind::Unary { op, expr: inner } => {
+            matches!(op, MirUnaryOp::Not) && is_pure_spec_expr(inner)
+        }
+        MirExprKind::Binary { op, lhs, rhs, .. } => {
+            matches!(
+                op,
+                BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::And
+                    | BinOp::Or
+                    | BinOp::Implies
+            ) && is_pure_spec_expr(lhs)
+                && is_pure_spec_expr(rhs)
+        }
+        MirExprKind::If {
+            cond,
+            then_block,
+            else_expr,
+        } => {
+            is_pure_spec_expr(cond)
+                && then_block.stmts.is_empty()
+                && then_block
+                    .tail
+                    .as_ref()
+                    .is_none_or(|t| is_pure_spec_expr(t))
+                && else_expr.as_ref().is_none_or(|e| is_pure_spec_expr(e))
+        }
+        MirExprKind::EnumLit { payload, .. } => {
+            payload.as_ref().is_none_or(|p| is_pure_spec_expr(p))
+        }
+        MirExprKind::Match { scrutinee, arms } => {
+            is_pure_spec_expr(scrutinee) && arms.iter().all(|a| is_pure_spec_expr(&a.body))
+        }
+        MirExprKind::Block(b) => {
+            b.stmts.is_empty() && b.tail.as_ref().is_none_or(|t| is_pure_spec_expr(t))
+        }
+        MirExprKind::Call { args, .. } => args.iter().all(is_pure_spec_expr),
+        MirExprKind::Forall {
+            start, end, body, ..
+        } => is_pure_spec_expr(start) && is_pure_spec_expr(end) && is_pure_spec_expr(body),
+        _ => false,
+    }
+}
+
+fn is_pure_spec_place(place: &MirPlace) -> bool {
+    match &place.kind {
+        MirPlaceKind::Local(_) => true,
+        MirPlaceKind::Deref(e) => is_pure_spec_expr(e),
+        MirPlaceKind::Field { base, .. } => is_pure_spec_place(base),
+        MirPlaceKind::Index { base, index, .. } => {
+            is_pure_spec_place(base) && is_pure_spec_expr(index)
+        }
+    }
+}
+
+fn eval_spec_place(
+    program: &MirProgram,
+    scope: SpecScope<'_>,
+    place: &MirPlace,
+    state: &SymState,
+    entry_state: &SymState,
+    ret_val: Option<&SymVal>,
+    depth: usize,
+) -> Result<SymVal, Diagnostic> {
+    match &place.kind {
+        MirPlaceKind::Local(lid) => Ok(state
+            .locals
+            .get(lid)
+            .cloned()
+            .unwrap_or_else(|| SymVal::Int(Term::var(scope.local_name(*lid))))),
+        MirPlaceKind::Deref(inner) => {
+            let v = eval_spec_val_inner(program, scope, inner, state, entry_state, ret_val, depth)?;
+            resolve_spec_ref(v, state, place.span)
+        }
+        MirPlaceKind::Field {
+            base, field_idx, ..
+        } => {
+            let bv = eval_spec_place(program, scope, base, state, entry_state, ret_val, depth)?;
+            let resolved = resolve_spec_ref(bv, state, place.span)?;
+            match resolved {
+                SymVal::Struct(fields) => Ok(fields[*field_idx].clone()),
+                _ => Err(Diagnostic::new(
+                    DiagStage::Verifier,
+                    Some(place.span),
+                    "unsupported field access on symbolic value inside specification/contract",
+                )),
+            }
+        }
+        MirPlaceKind::Index { base, index, .. } => {
+            let bv = eval_spec_place(program, scope, base, state, entry_state, ret_val, depth)?;
+            let iv =
+                eval_spec_val_inner(program, scope, index, state, entry_state, ret_val, depth)?;
+            let arr = extract_container_arr(&bv, state, place.span)?;
+            let sel = Term::Select(Box::new(arr), Box::new(iv.as_int()));
+            Ok(match place.ty {
+                Ty::Bool => SymVal::Bool(Formula::Ne(sel, Term::Const(0))),
+                Ty::F64 => SymVal::Float(sel.to_string()),
+                Ty::HeapPtr(_) => SymVal::HeapPtr(sel),
+                _ => SymVal::Int(sel),
+            })
+        }
+    }
+}
+
+fn resolve_spec_ref(v: SymVal, state: &SymState, span: Span) -> Result<SymVal, Diagnostic> {
+    match v {
+        SymVal::RefLocal(lid) => state.locals.get(&lid).cloned().ok_or_else(|| {
+            Diagnostic::new(
+                DiagStage::Verifier,
+                Some(span),
+                "unresolved local reference inside specification/contract",
+            )
+        }),
+        SymVal::RefParam { target, .. } => Ok(*target),
+        other => Ok(other),
+    }
+}
+
+fn eval_spec_val_inner(
+    program: &MirProgram,
+    scope: SpecScope<'_>,
+    expr: &MirExpr,
+    state: &SymState,
+    entry_state: &SymState,
+    ret_val: Option<&SymVal>,
+    depth: usize,
+) -> Result<SymVal, Diagnostic> {
     match &expr.kind {
         MirExprKind::IntLit(v) => Ok(SymVal::Int(Term::Const(*v as i128))),
         MirExprKind::UsizeLit(v) => Ok(SymVal::Int(Term::Const(*v as i128))),
@@ -2339,15 +2495,21 @@ fn eval_spec_val(
         MirExprKind::Unit => Ok(SymVal::Unit),
         MirExprKind::HeapNull { .. } => Ok(SymVal::HeapPtr(Term::Const(0))),
         MirExprKind::HeapIsNull { ptr } => {
-            let pv = eval_spec_val(program, scope, ptr, state, entry_state, ret_val)?;
+            let pv = eval_spec_val_inner(program, scope, ptr, state, entry_state, ret_val, depth)?;
             Ok(SymVal::Bool(Formula::Eq(pv.as_int(), Term::Const(0))))
         }
         MirExprKind::ResultVal => Ok(ret_val
             .cloned()
             .unwrap_or_else(|| SymVal::Int(Term::var("result")))),
-        MirExprKind::Old(inner) => {
-            eval_spec_val(program, scope, inner, entry_state, entry_state, ret_val)
-        }
+        MirExprKind::Old(inner) => eval_spec_val_inner(
+            program,
+            scope,
+            inner,
+            entry_state,
+            entry_state,
+            ret_val,
+            depth,
+        ),
         MirExprKind::Local(lid) => Ok(state
             .locals
             .get(lid)
@@ -2358,7 +2520,7 @@ fn eval_spec_val(
             from,
             to,
         } => {
-            let v = eval_spec_val(program, scope, inner, state, entry_state, ret_val)?;
+            let v = eval_spec_val_inner(program, scope, inner, state, entry_state, ret_val, depth)?;
             if *to == Ty::F64 {
                 return Ok(SymVal::Float(format!("cast_f64_{}", v.as_int())));
             }
@@ -2401,7 +2563,7 @@ fn eval_spec_val(
             )))
         }
         MirExprKind::Unary { op, expr: inner } => {
-            let v = eval_spec_val(program, scope, inner, state, entry_state, ret_val)?;
+            let v = eval_spec_val_inner(program, scope, inner, state, entry_state, ret_val, depth)?;
             Ok(match op {
                 MirUnaryOp::Neg => {
                     if let SymVal::Float(ref s) = v {
@@ -2418,8 +2580,8 @@ fn eval_spec_val(
             })
         }
         MirExprKind::Binary { op, lhs, rhs, .. } => {
-            let lv = eval_spec_val(program, scope, lhs, state, entry_state, ret_val)?;
-            let rv = eval_spec_val(program, scope, rhs, state, entry_state, ret_val)?;
+            let lv = eval_spec_val_inner(program, scope, lhs, state, entry_state, ret_val, depth)?;
+            let rv = eval_spec_val_inner(program, scope, rhs, state, entry_state, ret_val, depth)?;
             if matches!((&lv, &rv), (SymVal::Float(_), _) | (_, SymVal::Float(_))) {
                 if let Some(folded) = eval_f64_binary(*op, &lv, &rv) {
                     return Ok(folded);
@@ -2470,44 +2632,36 @@ fn eval_spec_val(
             })
         }
         MirExprKind::Deref(inner) => {
-            let v = eval_spec_val(program, scope, inner, state, entry_state, ret_val)?;
-            Ok(match v {
-                SymVal::RefLocal(lid) => state
-                    .locals
-                    .get(&lid)
-                    .cloned()
-                    .unwrap_or(SymVal::Int(Term::var("__deref"))),
-                SymVal::RefParam { target, .. } => *target,
-                other => other,
-            })
+            let v = eval_spec_val_inner(program, scope, inner, state, entry_state, ret_val, depth)?;
+            resolve_spec_ref(v, state, expr.span)
+        }
+        MirExprKind::AddrOf { place, .. } => {
+            eval_spec_place(program, scope, place, state, entry_state, ret_val, depth)
         }
         MirExprKind::Field {
             base, field_idx, ..
         } => {
-            let bv = eval_spec_val(program, scope, base, state, entry_state, ret_val)?;
-            let resolved = match bv {
-                SymVal::RefLocal(lid) => state
-                    .locals
-                    .get(&lid)
-                    .cloned()
-                    .unwrap_or(SymVal::Int(Term::var("__deref"))),
-                SymVal::RefParam { target, .. } => *target,
-                other => other,
-            };
+            let bv = eval_spec_val_inner(program, scope, base, state, entry_state, ret_val, depth)?;
+            let resolved = resolve_spec_ref(bv, state, expr.span)?;
             match resolved {
                 SymVal::Struct(fields) => Ok(fields[*field_idx].clone()),
-                _ => Ok(SymVal::Int(Term::var("__field"))),
+                _ => Err(Diagnostic::new(
+                    DiagStage::Verifier,
+                    Some(expr.span),
+                    "unsupported field access on symbolic value inside specification/contract",
+                )),
             }
         }
         MirExprKind::Len(inner) => {
-            let v = eval_spec_val(program, scope, inner, state, entry_state, ret_val)?;
-            let len = extract_container_len(&v, state);
+            let v = eval_spec_val_inner(program, scope, inner, state, entry_state, ret_val, depth)?;
+            let len = extract_container_len(&v, state, expr.span)?;
             Ok(SymVal::Int(len))
         }
         MirExprKind::Index { base, index, .. } => {
-            let bv = eval_spec_val(program, scope, base, state, entry_state, ret_val)?;
-            let iv = eval_spec_val(program, scope, index, state, entry_state, ret_val)?;
-            let arr = extract_container_arr(&bv, state);
+            let bv = eval_spec_val_inner(program, scope, base, state, entry_state, ret_val, depth)?;
+            let iv =
+                eval_spec_val_inner(program, scope, index, state, entry_state, ret_val, depth)?;
+            let arr = extract_container_arr(&bv, state, expr.span)?;
             let sel = Term::Select(Box::new(arr), Box::new(iv.as_int()));
             if expr.ty == Ty::Bool {
                 Ok(SymVal::Bool(Formula::Ne(sel, Term::Const(0))))
@@ -2524,14 +2678,15 @@ fn eval_spec_val(
             then_block,
             else_expr,
         } => {
-            let c = eval_spec_bool_with_scope(program, scope, cond, state, entry_state, ret_val)?;
+            let c = eval_spec_val_inner(program, scope, cond, state, entry_state, ret_val, depth)?
+                .as_bool();
             let tv = if let Some(t) = &then_block.tail {
-                eval_spec_val(program, scope, t, state, entry_state, ret_val)?
+                eval_spec_val_inner(program, scope, t, state, entry_state, ret_val, depth)?
             } else {
                 SymVal::Unit
             };
             let ev = if let Some(e) = else_expr {
-                eval_spec_val(program, scope, e, state, entry_state, ret_val)?
+                eval_spec_val_inner(program, scope, e, state, entry_state, ret_val, depth)?
             } else {
                 SymVal::Unit
             };
@@ -2543,7 +2698,7 @@ fn eval_spec_val(
             payload,
         } => {
             let pv = if let Some(p) = payload {
-                eval_spec_val(program, scope, p, state, entry_state, ret_val)?
+                eval_spec_val_inner(program, scope, p, state, entry_state, ret_val, depth)?
             } else {
                 SymVal::Unit
             };
@@ -2554,7 +2709,15 @@ fn eval_spec_val(
             })
         }
         MirExprKind::Match { scrutinee, arms } => {
-            let sv = eval_spec_val(program, scope, scrutinee, state, entry_state, ret_val)?;
+            let sv = eval_spec_val_inner(
+                program,
+                scope,
+                scrutinee,
+                state,
+                entry_state,
+                ret_val,
+                depth,
+            )?;
             let mut prior_neg = Vec::new();
             let mut arm_vals = Vec::with_capacity(arms.len());
             for arm in arms {
@@ -2581,8 +2744,15 @@ fn eval_spec_val(
                     };
                     arm_state.locals.insert(lid, bound);
                 }
-                let av =
-                    eval_spec_val(program, scope, &arm.body, &arm_state, entry_state, ret_val)?;
+                let av = eval_spec_val_inner(
+                    program,
+                    scope,
+                    &arm.body,
+                    &arm_state,
+                    entry_state,
+                    ret_val,
+                    depth,
+                )?;
                 arm_vals.push((arm_cond, av));
             }
             if arm_vals.is_empty() {
@@ -2600,22 +2770,27 @@ fn eval_spec_val(
             end,
             body,
         } => {
-            let lo = eval_spec_val(program, scope, start, state, entry_state, ret_val)?.as_int();
-            let hi = eval_spec_val(program, scope, end, state, entry_state, ret_val)?.as_int();
+            let lo =
+                eval_spec_val_inner(program, scope, start, state, entry_state, ret_val, depth)?
+                    .as_int();
+            let hi = eval_spec_val_inner(program, scope, end, state, entry_state, ret_val, depth)?
+                .as_int();
             let qname = format!("{}_q{}", scope.local_name(*var), var);
             let qvar = SymVal::Int(Term::var(qname.clone()));
             let mut inner_state = state.clone();
             inner_state.locals.insert(*var, qvar.clone());
             let mut inner_entry = entry_state.clone();
             inner_entry.locals.insert(*var, qvar);
-            let body_f = eval_spec_bool_with_scope(
+            let body_f = eval_spec_val_inner(
                 program,
                 scope,
                 body,
                 &inner_state,
                 &inner_entry,
                 ret_val,
-            )?;
+                depth,
+            )?
+            .as_bool();
             Ok(SymVal::Bool(Formula::Forall {
                 var: qname,
                 lo,
@@ -2625,19 +2800,83 @@ fn eval_spec_val(
         }
         MirExprKind::Block(b) => {
             if let Some(t) = &b.tail {
-                eval_spec_val(program, scope, t, state, entry_state, ret_val)
+                eval_spec_val_inner(program, scope, t, state, entry_state, ret_val, depth)
             } else {
                 Ok(SymVal::Unit)
             }
         }
         MirExprKind::Call { callee, args } => {
-            let callee_name = &program.functions[*callee].name;
-            let mut arg_terms = Vec::with_capacity(args.len());
-            for a in args {
-                let v = eval_spec_val(program, scope, a, state, entry_state, ret_val)?;
-                arg_terms.push(v.as_int());
+            let callee_fn = &program.functions[*callee];
+            if depth >= MAX_SPEC_CALL_DEPTH {
+                return Err(Diagnostic::new(
+                    DiagStage::Verifier,
+                    Some(expr.span),
+                    format!(
+                        "specification call '{}' exceeded maximum nesting depth ({MAX_SPEC_CALL_DEPTH})",
+                        callee_fn.name
+                    ),
+                ));
             }
-            Ok(SymVal::Int(Term::Uninterp(callee_name.clone(), arg_terms)))
+            let has_mut_param = callee_fn.params.iter().any(|&pid| {
+                matches!(
+                    callee_fn.locals[pid].ty,
+                    Ty::Ref { mutable: true, .. } | Ty::SliceRef { mutable: true, .. }
+                )
+            });
+            if has_mut_param
+                || callee_fn.ret_ty == Ty::Unit
+                || !callee_fn.requires.is_empty()
+                || !callee_fn.body.stmts.is_empty()
+            {
+                return Err(Diagnostic::new(
+                    DiagStage::Verifier,
+                    Some(expr.span),
+                    format!(
+                        "cannot evaluate call to '{}' inside specification/contract (only pure single-expression functions without 'requires', '&mut' params, or statements are supported)",
+                        callee_fn.name
+                    ),
+                ));
+            }
+            let Some(tail) = &callee_fn.body.tail else {
+                return Err(Diagnostic::new(
+                    DiagStage::Verifier,
+                    Some(expr.span),
+                    format!(
+                        "cannot evaluate call to '{}' inside specification/contract (missing pure return expression)",
+                        callee_fn.name
+                    ),
+                ));
+            };
+            if !is_pure_spec_expr(tail) {
+                return Err(Diagnostic::new(
+                    DiagStage::Verifier,
+                    Some(expr.span),
+                    format!(
+                        "cannot evaluate call to '{}' inside specification/contract (body contains impure operations or wrapping arithmetic)",
+                        callee_fn.name
+                    ),
+                ));
+            }
+            let mut callee_state = SymState {
+                locals: HashMap::new(),
+                path: state.path.clone(),
+            };
+            for (&pid, arg) in callee_fn.params.iter().zip(args) {
+                let raw_v =
+                    eval_spec_val_inner(program, scope, arg, state, entry_state, ret_val, depth)?;
+                // Dereference RefLocal in the caller's state before entering callee_fn's LocalId space.
+                let bound_v = resolve_spec_ref(raw_v, state, arg.span)?;
+                callee_state.locals.insert(pid, bound_v);
+            }
+            eval_spec_val_inner(
+                program,
+                SpecScope::Fn(callee_fn),
+                tail,
+                &callee_state,
+                &callee_state,
+                None,
+                depth + 1,
+            )
         }
         _ => Err(Diagnostic::new(
             DiagStage::Verifier,
@@ -2647,29 +2886,47 @@ fn eval_spec_val(
     }
 }
 
-fn extract_container_arr(v: &SymVal, state: &SymState) -> Term {
+fn extract_container_arr(v: &SymVal, state: &SymState, span: Span) -> Result<Term, Diagnostic> {
     match v {
-        SymVal::Container { arr, .. } => arr.clone(),
-        SymVal::RefLocal(lid) => state
-            .locals
-            .get(lid)
-            .map(|x| extract_container_arr(x, state))
-            .unwrap_or_else(|| Term::var("__arr")),
-        SymVal::RefParam { target, .. } => extract_container_arr(target, state),
-        _ => Term::var("__arr"),
+        SymVal::Container { arr, .. } => Ok(arr.clone()),
+        SymVal::RefLocal(lid) => {
+            let inner = state.locals.get(lid).ok_or_else(|| {
+                Diagnostic::new(
+                    DiagStage::Verifier,
+                    Some(span),
+                    "unresolved local reference inside specification/contract",
+                )
+            })?;
+            extract_container_arr(inner, state, span)
+        }
+        SymVal::RefParam { target, .. } => extract_container_arr(target, state, span),
+        _ => Err(Diagnostic::new(
+            DiagStage::Verifier,
+            Some(span),
+            "expected container value inside specification/contract",
+        )),
     }
 }
 
-fn extract_container_len(v: &SymVal, state: &SymState) -> Term {
+fn extract_container_len(v: &SymVal, state: &SymState, span: Span) -> Result<Term, Diagnostic> {
     match v {
-        SymVal::Container { len, .. } => len.clone(),
-        SymVal::RefLocal(lid) => state
-            .locals
-            .get(lid)
-            .map(|x| extract_container_len(x, state))
-            .unwrap_or_else(|| Term::var("__len")),
-        SymVal::RefParam { target, .. } => extract_container_len(target, state),
-        _ => Term::var("__len"),
+        SymVal::Container { len, .. } => Ok(len.clone()),
+        SymVal::RefLocal(lid) => {
+            let inner = state.locals.get(lid).ok_or_else(|| {
+                Diagnostic::new(
+                    DiagStage::Verifier,
+                    Some(span),
+                    "unresolved local reference inside specification/contract",
+                )
+            })?;
+            extract_container_len(inner, state, span)
+        }
+        SymVal::RefParam { target, .. } => extract_container_len(target, state, span),
+        _ => Err(Diagnostic::new(
+            DiagStage::Verifier,
+            Some(span),
+            "expected container value inside specification/contract",
+        )),
     }
 }
 

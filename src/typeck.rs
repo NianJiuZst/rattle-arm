@@ -4231,6 +4231,34 @@ impl<'a> FnChecker<'a> {
             ));
         }
 
+        if mode.is_spec() {
+            if sig.ret_ty == Ty::Unit {
+                return Err(Diagnostic::new(
+                    DiagStage::TypeCheck,
+                    Some(span),
+                    format!(
+                        "cannot call unit-returning function '{}' inside a contract",
+                        sig.name
+                    ),
+                ));
+            }
+            if sig.params.iter().any(|(_, _, pty, _)| {
+                matches!(
+                    pty,
+                    Ty::Ref { mutable: true, .. } | Ty::SliceRef { mutable: true, .. }
+                )
+            }) {
+                return Err(Diagnostic::new(
+                    DiagStage::TypeCheck,
+                    Some(span),
+                    format!(
+                        "cannot call function '{}' taking '&mut' parameter inside a contract",
+                        sig.name
+                    ),
+                ));
+            }
+        }
+
         if fid == self.cur_fn_id && !mode.is_spec() {
             self.found_self_recursion = true;
             if self.is_total && !self.has_fn_decreases {
@@ -4331,6 +4359,30 @@ impl<'a> FnChecker<'a> {
                     args.len()
                 ),
             ));
+        }
+
+        if mode.is_spec() {
+            if sig.ret_ty == Ty::Unit {
+                return Err(Diagnostic::new(
+                    DiagStage::TypeCheck,
+                    Some(span),
+                    format!("cannot call unit-returning method '{qname}' inside a contract"),
+                ));
+            }
+            if sig.params.iter().any(|(_, _, pty, _)| {
+                matches!(
+                    pty,
+                    Ty::Ref { mutable: true, .. } | Ty::SliceRef { mutable: true, .. }
+                )
+            }) {
+                return Err(Diagnostic::new(
+                    DiagStage::TypeCheck,
+                    Some(span),
+                    format!(
+                        "cannot call method '{qname}' taking '&mut' parameter inside a contract"
+                    ),
+                ));
+            }
         }
 
         let self_ty = &sig.params[0].2;

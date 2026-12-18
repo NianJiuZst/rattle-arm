@@ -2127,3 +2127,66 @@ fn main() {{}}
         "expected unguarded read with >48 unrelated bounded vars to still be rejected"
     );
 }
+
+#[test]
+fn spec_pure_calls_and_rejections_d1() {
+    let valid_src = r#"
+use std::string::String;
+use std::vec::Vec;
+use std::option::Option;
+
+fn peek(s: &String, n: usize, pos: usize) -> u8
+    requires { n <= s.len() && pos < n }
+{
+    s.byte_at(pos)
+}
+
+fn check_owned_and_option(s: String, v: &Vec<i64>, opt: Option<i64>)
+    requires { !s.is_empty() && v.len() > 0 && opt.is_some() }
+    ensures { s.len() == old(s.len()) && opt.unwrap_or(0) == opt.unwrap_or(1) }
+{
+    let _b = s.byte_at(0);
+    let _x = v.at(0);
+    assert { !v.is_empty() };
+}
+
+fn main() {}
+"#;
+    let (ok, _, stderr) = check_source_cli("d1_valid_pure_calls", valid_src);
+    assert!(ok, "expected pure spec method calls to verify: {stderr}");
+
+    let rejected_cases = [
+        (
+            "d1_false_eq_soundness",
+            "use std::string::String;\nfn false_eq(a: &String, b: &String) ensures { a.len() == b.len() } {}\nfn main() {}",
+        ),
+        (
+            "d1_mut_method_in_spec",
+            "use std::string::String;\nfn bad(s: &mut String) requires { s.clear() } {}\nfn main() {}",
+        ),
+        (
+            "d1_unit_fn_in_spec",
+            "fn noop() {}\nfn bad() requires { noop() } {}\nfn main() {}",
+        ),
+        (
+            "d1_requires_callee_in_spec",
+            "fn need_pos(x: i64) -> i64 requires { x > 0 } { x }\nfn bad(x: i64) requires { need_pos(x) > 0 } {}\nfn main() {}",
+        ),
+        (
+            "d1_arith_callee_in_spec",
+            "fn inc(x: i64) -> i64 { x + 1 }\nfn bad(x: i64) ensures { inc(x) > x } {}\nfn main() {}",
+        ),
+        (
+            "d1_recursive_callee_in_spec",
+            "fn rec(x: i64) -> bool { rec(x) }\nfn bad(x: i64) requires { rec(x) } {}\nfn main() {}",
+        ),
+        (
+            "d1_multi_stmt_callee_in_spec",
+            "fn multi(x: i64) -> bool { let y = x; y > 0 }\nfn bad(x: i64) requires { multi(x) } {}\nfn main() {}",
+        ),
+    ];
+    for (name, src) in rejected_cases {
+        let (ok, _, _) = check_source_cli(name, src);
+        assert!(!ok, "expected spec call case '{name}' to be rejected");
+    }
+}
