@@ -1,5 +1,8 @@
 # Rattle-ARM (`rattlec`)
 
+[![CI](https://github.com/NianJiuZst/rattle-arm/actions/workflows/ci.yml/badge.svg)](https://github.com/NianJiuZst/rattle-arm/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
 [中文文档](README.zh-CN.md) | [Language Guide](docs/LANGUAGE_GUIDE.md) | [Architecture](docs/ARCHITECTURE.md)
 
 **Rattle-ARM** is a zero-dependency, Rust-implemented verified systems programming language and complete developer toolchain inspired by [anthropics/rattle](https://github.com/anthropics/rattle), engineered for **native ARM64 (AArch64) and x86-64** on **macOS** and **Linux**.

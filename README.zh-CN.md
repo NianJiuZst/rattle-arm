@@ -1,5 +1,8 @@
 # Rattle-ARM (`rattlec`)
 
+[![CI](https://github.com/NianJiuZst/rattle-arm/actions/workflows/ci.yml/badge.svg)](https://github.com/NianJiuZst/rattle-arm/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
 [English README](README.md) | [语言与工具链手册](docs/LANGUAGE_GUIDE.md) | [架构设计](docs/ARCHITECTURE.md)
 
 **Rattle-ARM** 是一个受 [anthropics/rattle](https://github.com/anthropics/rattle) 启发的独立开源、零第三方依赖、纯 Rust 实现的**形式化验证系统编程语言与完整开发者工具链**，原生支持 **ARM64 (AArch64)** 与 **x86-64**（覆盖 **macOS** 与 **Linux**）。
