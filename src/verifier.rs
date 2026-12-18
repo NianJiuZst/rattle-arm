@@ -1459,14 +1459,16 @@ impl<'a> FnVerifier<'a> {
         arg_expr: &MirExpr,
         arg_val: &SymVal,
         pty: &Ty,
+        deref_outer: bool,
         state: &mut SymState,
     ) {
         if !self.ty_contains_mut_ref(pty) {
             return;
         }
-        let inspected = match pty {
-            Ty::Ref { .. } => self.deref_sym_val(arg_val, state),
-            _ => arg_val.clone(),
+        let inspected = if deref_outer && matches!(pty, Ty::Ref { .. }) {
+            self.deref_sym_val(arg_val, state)
+        } else {
+            arg_val.clone()
         };
         let mut to_havoc = BTreeSet::new();
         let mut stack = Vec::new();
@@ -2275,8 +2277,9 @@ impl<'a> FnVerifier<'a> {
                         return Ok((SymVal::Unit, flow));
                     }
                     // Array containers cannot preserve per-element `RefLocal` identity, so
-                    // conservatively havoc any mutable-ref targets stored inside elements.
-                    self.havoc_nested_mut_targets_in_arg(e, &v, &e.ty, state);
+                    // conservatively havoc any mutable-ref targets stored in elements directly
+                    // (without dereferencing a direct `&mut T` element into its pointee value).
+                    self.havoc_nested_mut_targets_in_arg(e, &v, &e.ty, false, state);
                     arr = Term::Store(
                         Box::new(arr),
                         Box::new(Term::Const(i as i128)),
@@ -2296,7 +2299,7 @@ impl<'a> FnVerifier<'a> {
                 if flow != Flow::Next {
                     return Ok((SymVal::Unit, flow));
                 }
-                self.havoc_nested_mut_targets_in_arg(elem, &v, &elem.ty, state);
+                self.havoc_nested_mut_targets_in_arg(elem, &v, &elem.ty, false, state);
                 let mut arr = Term::var(self.fresh_name("arr_rep"));
                 if *count <= 16 {
                     let vt = v.as_int();
@@ -2448,7 +2451,9 @@ impl<'a> FnVerifier<'a> {
                             mutable: true,
                         } => {
                             if self.ty_contains_mut_ref(inner) {
-                                self.havoc_nested_mut_targets_in_arg(arg_expr, arg_val, pty, state);
+                                self.havoc_nested_mut_targets_in_arg(
+                                    arg_expr, arg_val, pty, true, state,
+                                );
                             }
                             let tag =
                                 self.fresh_name(&format!("out_{}", callee_fn.locals[pid].name));
@@ -2497,7 +2502,9 @@ impl<'a> FnVerifier<'a> {
                             callee_post_state.locals.insert(pid, updated);
                         }
                         _ => {
-                            self.havoc_nested_mut_targets_in_arg(arg_expr, arg_val, pty, state);
+                            self.havoc_nested_mut_targets_in_arg(
+                                arg_expr, arg_val, pty, true, state,
+                            );
                         }
                     }
                 }
@@ -2579,7 +2586,9 @@ impl<'a> FnVerifier<'a> {
                     } = pty
                     {
                         if self.ty_contains_mut_ref(inner) {
-                            self.havoc_nested_mut_targets_in_arg(arg_expr, arg_val, pty, state);
+                            self.havoc_nested_mut_targets_in_arg(
+                                arg_expr, arg_val, pty, true, state,
+                            );
                         }
                         let tag = self.fresh_name(&format!("ext_out_{i}"));
                         let new_target = self.fresh_sym_val(&tag, inner, &mut state.path);
@@ -2592,7 +2601,7 @@ impl<'a> FnVerifier<'a> {
                             },
                         );
                     } else {
-                        self.havoc_nested_mut_targets_in_arg(arg_expr, arg_val, pty, state);
+                        self.havoc_nested_mut_targets_in_arg(arg_expr, arg_val, pty, true, state);
                     }
                 }
 

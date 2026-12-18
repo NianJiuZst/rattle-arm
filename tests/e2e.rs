@@ -3885,6 +3885,47 @@ fn main() -> i64 { let mut idx: usize = 0; caller(&mut idx); 0 }
 "#,
             "index out of bounds",
         ),
+        (
+            "arr_lit_direct_mut_ref_outside_while",
+            r#"
+fn main() -> i64 {
+    let arr: [i64; 3] = [10, 20, 30];
+    let mut idx: usize = 0;
+    let refs: [&mut usize; 1] = [&mut idx];
+    *refs[0] = 999999;
+    println_i64(arr[idx]);
+    0
+}
+"#,
+            "index out of bounds",
+        ),
+        (
+            "arr_repeat_direct_mut_ref_outside_while",
+            r#"
+fn main() -> i64 {
+    let arr: [i64; 3] = [10, 20, 30];
+    let mut idx: usize = 0;
+    let refs: [&mut usize; 1] = [&mut idx; 1];
+    *refs[0] = 999999;
+    println_i64(arr[idx]);
+    0
+}
+"#,
+            "index out of bounds",
+        ),
+        (
+            "arr_lit_direct_ref_param_outside_while",
+            r#"
+fn caller(p: &mut usize) requires { *p == 0 } {
+    let arr: [i64; 3] = [10, 20, 30];
+    let refs: [&mut usize; 1] = [p];
+    *refs[0] = 999999;
+    println_i64(arr[*p]);
+}
+fn main() -> i64 { let mut idx: usize = 0; caller(&mut idx); 0 }
+"#,
+            "index out of bounds",
+        ),
     ];
 
     for (name, src, needle) in rejected_cases {
