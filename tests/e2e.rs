@@ -2567,3 +2567,98 @@ fn main() {
         assert_eq!(code, 0, "opt={opt}, stderr: {stderr}");
     }
 }
+
+#[test]
+fn stdlib_fs_binary_append_rename_and_string_helpers() {
+    let dir = unique_tmp("r3_fs_bin", "dir");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let p1 = dir.join("wal.bin").to_string_lossy().to_string();
+    let p2 = dir.join("wal.new").to_string_lossy().to_string();
+    let missing = dir.join("missing.bin").to_string_lossy().to_string();
+
+    let src = format!(
+        r#"
+use std::fs::{{append_bytes, append_string, exists, read_bytes, remove_file, rename, write_bytes}};
+use std::option::Option;
+use std::string::{{String, str_byte_at}};
+use std::vec::Vec;
+
+fn main() {{
+    let p1 = "{p1}";
+    let p2 = "{p2}";
+    let missing = "{missing}";
+
+    let miss = read_bytes(missing);
+    assert_eq_bool(miss.is_none(), true);
+
+    // str_byte_at + memcpy-backed push_str
+    assert_eq_i64(str_byte_at("Rattle", 0) as i64, 82);
+    assert_eq_i64(str_byte_at("Rattle", 5) as i64, 101);
+    let mut s = String::from_str("ab");
+    s.push_str("cdef");
+    s.push_str("");
+    assert_eq_bool(s.eq_str("abcdef"), true);
+    s.free();
+
+    // Empty write_bytes creates 0-byte file; read_bytes returns Some(empty Vec)
+    let mut empty: Vec<u8> = Vec::new();
+    assert_eq_bool(write_bytes(p1, &empty), true);
+    assert_eq_bool(append_bytes(p1, &empty), true);
+    assert_eq_bool(exists(p1), true);
+    match read_bytes(p1) {{
+        Option::<Vec<u8>>::Some(b) => {{
+            let mut bv = b;
+            assert_eq_usize(bv.len(), 0);
+            bv.free();
+        }},
+        Option::<Vec<u8>>::None => assert_eq_bool(true, false),
+    }}
+    empty.free();
+
+    // Binary write/append preserving embedded NUL and 0xFF
+    let mut data: Vec<u8> = Vec::new();
+    data.push(0);
+    data.push(65);
+    data.push(255);
+    assert_eq_bool(write_bytes(p1, &data), true);
+    let mut tail: Vec<u8> = Vec::new();
+    tail.push(1);
+    tail.push(0);
+    tail.push(66);
+    assert_eq_bool(append_bytes(p1, &tail), true);
+    assert_eq_bool(append_string(p1, "Z"), true);
+    data.free();
+    tail.free();
+
+    // Atomic rename and verify full contents
+    assert_eq_bool(rename(p1, p2), true);
+    assert_eq_bool(exists(p1), false);
+    assert_eq_bool(exists(p2), true);
+    match read_bytes(p2) {{
+        Option::<Vec<u8>>::Some(got) => {{
+            let mut gv = got;
+            assert_eq_usize(gv.len(), 7);
+            if gv.len() == 7 {{
+                assert_eq_i64(gv.at(0) as i64, 0);
+                assert_eq_i64(gv.at(1) as i64, 65);
+                assert_eq_i64(gv.at(2) as i64, 255);
+                assert_eq_i64(gv.at(3) as i64, 1);
+                assert_eq_i64(gv.at(4) as i64, 0);
+                assert_eq_i64(gv.at(5) as i64, 66);
+                assert_eq_i64(gv.at(6) as i64, 90);
+            }}
+            gv.free();
+        }},
+        Option::<Vec<u8>>::None => assert_eq_bool(true, false),
+    }}
+    assert_eq_bool(remove_file(p2), true);
+}}
+"#
+    );
+
+    for opt in [false, true] {
+        let (code, _, stderr) = run_source_native("r3_fs_bin", &src, false, opt);
+        assert_eq!(code, 0, "opt={opt}, stderr: {stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

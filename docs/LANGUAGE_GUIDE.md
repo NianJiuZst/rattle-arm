@@ -574,6 +574,8 @@ Growable heap array `pub struct Vec<T>` with proved length contracts (explicit m
 - `#[total] set(&mut self, index: usize, val: T)` — `requires { index < self.len }`, `ensures { self.len == old(self.len) }`
 - `#[total] clear(&mut self)` — `ensures { self.len == 0 }`
 - `free(&mut self)` — `ensures { self.len == 0 }`
+- `Vec::from_raw_parts(ptr: HeapPtr<T>, len: usize, cap: usize) -> Vec<T>` — `requires { len <= cap }`, `ensures { result.len == len && result.cap == cap }`
+- `#[total] as_ptr(&self) -> HeapPtr<T>`
 
 #### `std::string`
 Growable UTF-8 buffer `pub struct String` with proved length contracts (explicit manual release via `.free()`):
@@ -590,6 +592,7 @@ Growable UTF-8 buffer `pub struct String` with proved length contracts (explicit
 - `as_str(&self) -> str`, `eq_str(&self, other: str) -> bool`, `hash(&self) -> usize` (FNV-1a)
 - `#[total] clear(&mut self)` — `ensures { self.len == 0 }`
 - `free(&mut self)` — `ensures { self.len == 0 }`
+- `str_byte_at(s: str, i: usize) -> u8` — `requires { i < len(s) }` (safe byte indexing into `str`)
 
 #### `std::map`
 Open-addressing hash tables with tombstone reuse, automatic rehashing, and proved length contracts (explicit manual release via `.free()`):
@@ -616,10 +619,16 @@ Process CLI arguments (initialized via `__rt_init_args(argc, argv)` in C `main` 
 - `read_line() -> String` — reads one line from `stdin` in 4096-byte chunks (strips trailing `\n` / `\r\n`)
 
 #### `std::fs`
+Durable POSIX file operations (`write_*` and `append_*` verify `fwrite`, `fflush`, `fsync`, and `fclose`; empty writes create/truncate safely):
 - `write_string(path: str, content: str) -> bool`
+- `append_string(path: str, content: str) -> bool`
+- `write_bytes(path: str, data: &Vec<u8>) -> bool`
+- `append_bytes(path: str, data: &Vec<u8>) -> bool`
 - `read_to_string(path: str) -> Option<String>` (zero-copy ownership transfer into `String::from_raw_parts`)
+- `read_bytes(path: str) -> Option<Vec<u8>>` (zero-copy ownership transfer into `Vec::from_raw_parts`; returns `Some(empty Vec)` for existing 0-byte files and `None` when missing)
 - `exists(path: str) -> bool`
 - `remove_file(path: str) -> bool`
+- `rename(from: str, to: str) -> bool` (atomic POSIX `rename(2)`)
 
 #### `std::net`
 POSIX IPv4 TCP networking (`"localhost"` maps to `"127.0.0.1"`; `SO_NOSIGPIPE` on macOS / `MSG_NOSIGNAL` on Linux):

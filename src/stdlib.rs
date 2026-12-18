@@ -353,6 +353,18 @@ impl<T> Vec<T> {
         Vec::<T> { ptr: p, len: 0, cap: cap }
     }
 
+    pub fn from_raw_parts(ptr: HeapPtr<T>, len: usize, cap: usize) -> Vec<T>
+        requires { len <= cap }
+        ensures { result.len == len && result.cap == cap }
+    {
+        Vec::<T> { ptr: ptr, len: len, cap: cap }
+    }
+
+    #[total]
+    pub fn as_ptr(&self) -> HeapPtr<T> {
+        self.ptr
+    }
+
     #[total]
     pub fn len(&self) -> usize
         ensures { result == self.len }
@@ -453,6 +465,7 @@ extern "C" {
     fn __rt_realloc(ptr: HeapPtr<u8>, new_bytes: usize) -> HeapPtr<u8>;
     fn __rt_free(ptr: HeapPtr<u8>);
     fn __rt_memcpy(dst: HeapPtr<u8>, src: HeapPtr<u8>, bytes: usize);
+    fn __rt_memcpy_at(dst: HeapPtr<u8>, dst_off: usize, src: HeapPtr<u8>, bytes: usize);
     fn __rt_str_eq(a: HeapPtr<u8>, alen: usize, b: HeapPtr<u8>, blen: usize) -> i64;
     fn __rt_str_hash(p: HeapPtr<u8>, len: usize) -> usize;
     fn __rt_i64_format(v: i64, buf: HeapPtr<u8>, cap: usize) -> usize;
@@ -554,12 +567,7 @@ impl String {
         if self.len <= 18446744073709551615 - n {
             self.ensure_cap(self.len + n);
             let src = unsafe { str_ptr(s) };
-            let mut i: usize = 0;
-            while i < n {
-                let b = unsafe { heap_read::<u8>(src, i) };
-                unsafe { heap_write::<u8>(self.ptr, self.len + i, b); };
-                i += 1;
-            }
+            unsafe { __rt_memcpy_at(self.ptr, self.len, src, n); };
             self.len += n;
         }
     }
@@ -617,6 +625,14 @@ impl String {
         self.len = 0;
         self.cap = 0;
     }
+}
+
+#[total]
+pub fn str_byte_at(s: str, i: usize) -> u8
+    requires { i < len(s) }
+{
+    let p = unsafe { str_ptr(s) };
+    unsafe { heap_read::<u8>(p, i) }
 }
 "#;
 
@@ -1179,18 +1195,40 @@ pub fn read_line() -> String {
 pub const STD_FS: &str = r#"
 use std::option::Option;
 use std::string::String;
+use std::vec::Vec;
 
 extern "C" {
     fn __rt_fs_write(path: HeapPtr<u8>, plen: usize, data: HeapPtr<u8>, dlen: usize) -> i64;
+    fn __rt_fs_append(path: HeapPtr<u8>, plen: usize, data: HeapPtr<u8>, dlen: usize) -> i64;
     fn __rt_fs_read_alloc(path: HeapPtr<u8>, plen: usize, out_len: HeapPtr<usize>) -> HeapPtr<u8>;
     fn __rt_fs_exists(path: HeapPtr<u8>, plen: usize) -> i64;
     fn __rt_fs_remove(path: HeapPtr<u8>, plen: usize) -> i64;
+    fn __rt_fs_rename(from: HeapPtr<u8>, flen: usize, to: HeapPtr<u8>, tlen: usize) -> i64;
 }
 
 pub fn write_string(path: str, content: str) -> bool {
     let p = unsafe { str_ptr(path) };
     let d = unsafe { str_ptr(content) };
     let rc = unsafe { __rt_fs_write(p, len(path), d, len(content)) };
+    rc != 0
+}
+
+pub fn append_string(path: str, content: str) -> bool {
+    let p = unsafe { str_ptr(path) };
+    let d = unsafe { str_ptr(content) };
+    let rc = unsafe { __rt_fs_append(p, len(path), d, len(content)) };
+    rc != 0
+}
+
+pub fn write_bytes(path: str, data: &Vec<u8>) -> bool {
+    let p = unsafe { str_ptr(path) };
+    let rc = unsafe { __rt_fs_write(p, len(path), data.as_ptr(), data.len()) };
+    rc != 0
+}
+
+pub fn append_bytes(path: str, data: &Vec<u8>) -> bool {
+    let p = unsafe { str_ptr(path) };
+    let rc = unsafe { __rt_fs_append(p, len(path), data.as_ptr(), data.len()) };
     rc != 0
 }
 
@@ -1209,6 +1247,21 @@ pub fn read_to_string(path: str) -> Option<String> {
     Option::<String>::Some(String::from_raw_parts(raw, file_len, cap))
 }
 
+pub fn read_bytes(path: str) -> Option<Vec<u8>> {
+    let p = unsafe { str_ptr(path) };
+    let out_len_ptr = unsafe { heap_alloc::<usize>(1) };
+    unsafe { heap_write::<usize>(out_len_ptr, 0, 0); };
+    let raw = unsafe { __rt_fs_read_alloc(p, len(path), out_len_ptr) };
+    let file_len = unsafe { heap_read::<usize>(out_len_ptr, 0) };
+    unsafe { heap_free::<usize>(out_len_ptr); };
+    let is_null = unsafe { heap_is_null::<u8>(raw) };
+    if is_null {
+        return Option::<Vec<u8>>::None;
+    }
+    let cap = if file_len > 0 { file_len } else { 1 };
+    Option::<Vec<u8>>::Some(Vec::<u8>::from_raw_parts(raw, file_len, cap))
+}
+
 pub fn exists(path: str) -> bool {
     let p = unsafe { str_ptr(path) };
     let rc = unsafe { __rt_fs_exists(p, len(path)) };
@@ -1218,6 +1271,13 @@ pub fn exists(path: str) -> bool {
 pub fn remove_file(path: str) -> bool {
     let p = unsafe { str_ptr(path) };
     let rc = unsafe { __rt_fs_remove(p, len(path)) };
+    rc != 0
+}
+
+pub fn rename(from: str, to: str) -> bool {
+    let fp = unsafe { str_ptr(from) };
+    let tp = unsafe { str_ptr(to) };
+    let rc = unsafe { __rt_fs_rename(fp, len(from), tp, len(to)) };
     rc != 0
 }
 "#;

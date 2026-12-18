@@ -166,9 +166,9 @@ When linking an executable (`rattlec build`, `run`, or `test`), `src/codegen/lin
 Runtime responsibilities:
 - **Process (`std::process`)**: `__rt_exit` (terminates with the given `i32` exit status).
 - **Args & Env**: `__rt_init_args`, `__rt_args_count`, `__rt_arg_ptr`, `__rt_arg_len`, `__rt_getenv_found`, `__rt_getenv_ptr`, `__rt_getenv_len`.
-- **Heap & Strings**: `__rt_alloc` (`calloc`, exits `104` on OOM), `__rt_realloc` (exits `104` on OOM), `__rt_free`, `__rt_memcpy` (`memmove`), `__rt_str_eq`, `__rt_str_hash` (FNV-1a), `__rt_i64_format`.
+- **Heap & Strings**: `__rt_alloc` (`calloc`, exits `104` on OOM), `__rt_realloc` (exits `104` on OOM), `__rt_free`, `__rt_memcpy` (`memmove`), `__rt_memcpy_at` (overflow-checked offset `memmove`), `__rt_str_eq`, `__rt_str_hash` (FNV-1a), `__rt_i64_format`.
 - **I/O & Floats**: `__rt_print_f64` (`%.6g`), `__rt_eprint_str`, `__rt_stdin_read_line` (handles `EINTR`, strips `\r\n`).
-- **Filesystem (`std::fs`)**: `__rt_fs_write`, `__rt_fs_read_alloc`, `__rt_fs_exists`, `__rt_fs_remove`.
+- **Filesystem (`std::fs`)**: `__rt_fs_write`, `__rt_fs_append` (both `fflush` + `fsync` + `fclose`), `__rt_fs_read_alloc`, `__rt_fs_exists`, `__rt_fs_remove`, `__rt_fs_rename`.
 - **IPv4 TCP (`std::net`)**: `__rt_tcp_listen` (`SO_REUSEADDR`), `__rt_tcp_local_port`, `__rt_tcp_accept`, `__rt_tcp_connect`, `__rt_tcp_write`, `__rt_tcp_read`, `__rt_tcp_close` (uses `SO_NOSIGPIPE` on macOS and `MSG_NOSIGNAL` on Linux, retries on `EINTR`).
 
 ---

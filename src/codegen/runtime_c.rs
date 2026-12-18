@@ -216,6 +216,16 @@ void __rt_memcpy(void *dst, const void *src, uint64_t bytes) {
     memmove(dst, src, (size_t)bytes);
 }
 
+void __rt_memcpy_at(uint8_t *dst, uint64_t dst_off, const uint8_t *src, uint64_t bytes) {
+    if (bytes == 0 || dst == NULL || src == NULL) {
+        return;
+    }
+    if (dst_off > (uint64_t)SIZE_MAX || bytes > (uint64_t)SIZE_MAX - dst_off) {
+        exit(104);
+    }
+    memmove(dst + (size_t)dst_off, src, (size_t)bytes);
+}
+
 int64_t __rt_str_eq(
     const uint8_t *a,
     uint64_t alen,
@@ -340,11 +350,12 @@ int64_t __rt_stdin_read_line(uint8_t *buf, uint64_t cap) {
  * Filesystem (std::fs)
  * ============================================================================ */
 
-int64_t __rt_fs_write(
+static int64_t rt_fs_write_mode(
     const uint8_t *path,
     uint64_t plen,
     const uint8_t *data,
-    uint64_t dlen
+    uint64_t dlen,
+    const char *mode
 ) {
     if (plen == 0 || path == NULL) {
         return 0;
@@ -357,7 +368,7 @@ int64_t __rt_fs_write(
     if (cpath == NULL) {
         return 0;
     }
-    FILE *f = fopen(cpath, "wb");
+    FILE *f = fopen(cpath, mode);
     rt_free_cstr(cpath, stack_buf);
     if (f == NULL) {
         return 0;
@@ -369,10 +380,37 @@ int64_t __rt_fs_write(
             return 0;
         }
     }
+    if (fflush(f) != 0) {
+        fclose(f);
+        return 0;
+    }
+    int fd = fileno(f);
+    if (fd < 0 || fsync(fd) != 0) {
+        fclose(f);
+        return 0;
+    }
     if (fclose(f) != 0) {
         return 0;
     }
     return 1;
+}
+
+int64_t __rt_fs_write(
+    const uint8_t *path,
+    uint64_t plen,
+    const uint8_t *data,
+    uint64_t dlen
+) {
+    return rt_fs_write_mode(path, plen, data, dlen, "wb");
+}
+
+int64_t __rt_fs_append(
+    const uint8_t *path,
+    uint64_t plen,
+    const uint8_t *data,
+    uint64_t dlen
+) {
+    return rt_fs_write_mode(path, plen, data, dlen, "ab");
 }
 
 uint8_t *__rt_fs_read_alloc(
@@ -486,6 +524,32 @@ int64_t __rt_fs_remove(const uint8_t *path, uint64_t plen) {
     }
     int rc = remove(cpath);
     rt_free_cstr(cpath, stack_buf);
+    return (rc == 0) ? 1 : 0;
+}
+
+int64_t __rt_fs_rename(
+    const uint8_t *from,
+    uint64_t flen,
+    const uint8_t *to,
+    uint64_t tlen
+) {
+    if (flen == 0 || from == NULL || tlen == 0 || to == NULL) {
+        return 0;
+    }
+    char from_stack[512];
+    char to_stack[512];
+    char *cfrom = rt_make_cstr(from, flen, from_stack, sizeof(from_stack));
+    if (cfrom == NULL) {
+        return 0;
+    }
+    char *cto = rt_make_cstr(to, tlen, to_stack, sizeof(to_stack));
+    if (cto == NULL) {
+        rt_free_cstr(cfrom, from_stack);
+        return 0;
+    }
+    int rc = rename(cfrom, cto);
+    rt_free_cstr(cto, to_stack);
+    rt_free_cstr(cfrom, from_stack);
     return (rc == 0) ? 1 : 0;
 }
 
