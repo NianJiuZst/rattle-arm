@@ -1,0 +1,358 @@
+// CLI entry point for `rattle_lint`: self-hosting Rattle source linter & safety auditor.
+//
+// Usage:
+//   rattle_lint audit <file.rt>...
+//   rattle_lint check [--strict-safety] [--max-line <N>] <file.rt>...
+//
+// Exit codes:
+//   0 - audit succeeded / check found zero violations
+//   1 - check found style warnings or strict safety errors
+//   2 - usage error, invalid --max-line, unreadable file, or file size limit
+
+mod lexer;
+mod analyzer;
+
+use analyzer::{FINDING_ASSUME, FINDING_EXTERN, FINDING_UNSAFE, FileMetrics, Finding, STYLE_LINE_TOO_LONG, STYLE_TAB_INDENT, STYLE_TRAILING_WS, add_metrics, analyze_source, new_totals};
+use lexer::MAX_FILE_BYTES;
+use std::env::{arg_at, args_count};
+use std::fs::read_bytes;
+use std::io::{eprint_str, eprintln_str};
+use std::option::{Option, OptionUsize};
+use std::process::exit;
+use std::string::{String, parse_usize};
+use std::vec::Vec;
+
+const DEFAULT_MAX_LINE: usize = 120;
+
+fn fail_usage()
+    ensures { false }
+{
+    eprintln_str("error: usage: rattle_lint <audit|check> [--strict-safety] [--max-line <N>] <file.rt>...");
+    exit(2);
+}
+
+fn push_metrics_fields(out: &mut String, m: &FileMetrics) {
+    out.push_str("lines=");
+    out.push_usize(m.lines);
+    out.push_str(" code=");
+    out.push_usize(m.code_lines);
+    out.push_str(" comment=");
+    out.push_usize(m.comment_lines);
+    out.push_str(" blank=");
+    out.push_usize(m.blank_lines);
+    out.push_str(" fn=");
+    out.push_usize(m.functions);
+    out.push_str(" total=");
+    out.push_usize(m.total_fns);
+    out.push_str(" test=");
+    out.push_usize(m.test_fns);
+    out.push_str(" contracts=");
+    out.push_usize(m.contract_clauses);
+    out.push_str(" unsafe=");
+    out.push_usize(m.unsafe_blocks);
+    out.push_str(" assume=");
+    out.push_usize(m.assume_blocks);
+    out.push_str(" extern=");
+    out.push_usize(m.extern_blocks);
+    out.push_byte(b'\n');
+}
+
+fn push_loc(out: &mut String, path: str, line: usize, col: usize) {
+    out.push_str(path);
+    out.push_byte(b':');
+    out.push_usize(line);
+    out.push_byte(b':');
+    out.push_usize(col);
+    out.push_str(": ");
+}
+
+fn safety_label(kind: u8) -> str {
+    if kind == FINDING_UNSAFE {
+        "unsafe"
+    } else if kind == FINDING_ASSUME {
+        "assume"
+    } else {
+        "extern"
+    }
+}
+
+fn push_safety_line(out: &mut String, path: str, f: Finding, is_error: bool) {
+    push_loc(out, path, f.line, f.col);
+    if is_error {
+        out.push_str("error[");
+        out.push_str(safety_label(f.kind));
+        out.push_str("-block]: ");
+        out.push_str(safety_label(f.kind));
+        out.push_str(" block\n");
+    } else {
+        out.push_str("safety: ");
+        out.push_str(safety_label(f.kind));
+        out.push_str(" block\n");
+    }
+}
+
+fn push_style_line(out: &mut String, path: str, f: Finding, max_line: usize) {
+    push_loc(out, path, f.line, f.col);
+    if f.kind == STYLE_TAB_INDENT {
+        out.push_str("warning[tab-indent]: leading tab indentation\n");
+    } else if f.kind == STYLE_TRAILING_WS {
+        out.push_str("warning[trailing-whitespace]: trailing whitespace\n");
+    } else {
+        out.push_str("warning[line-too-long]: line exceeds ");
+        out.push_usize(max_line);
+        out.push_str(" bytes (got ");
+        out.push_usize(f.extra);
+        out.push_str(")\n");
+    }
+}
+
+fn free_paths(paths: &mut Vec<String>) {
+    let n = paths.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant { i <= n && paths.len() == n }
+        decreases { n - i }
+    {
+        let mut p = paths.at(i);
+        p.free();
+        i += 1;
+    }
+    paths.free();
+}
+
+fn main() {
+    let argc = args_count();
+    if argc < 3 {
+        fail_usage();
+    }
+
+    let mut cmd = arg_at(1);
+    let is_audit = cmd.eq_str("audit");
+    let is_check = cmd.eq_str("check");
+    cmd.free();
+    if !is_audit && !is_check {
+        fail_usage();
+    }
+
+    let mut strict_safety: bool = false;
+    let mut max_line: usize = DEFAULT_MAX_LINE;
+    let mut expect_max: bool = false;
+    let mut files = Vec::<String>::new();
+
+    let mut idx: usize = 2;
+    while idx < argc
+        invariant { idx <= argc }
+        decreases { argc - idx }
+    {
+        let mut arg = arg_at(idx);
+        if expect_max {
+            let parsed = parse_usize(arg.as_str());
+            let mut ok_val: bool = false;
+            match parsed {
+                OptionUsize::Some(v) => {
+                    if v > 0 {
+                        max_line = v;
+                        ok_val = true;
+                    }
+                }
+                OptionUsize::None => {
+                    ok_val = false;
+                }
+            }
+            if !ok_val {
+                let mut bad = arg;
+                free_paths(&mut files);
+                eprint_str("error: invalid --max-line value: ");
+                eprintln_str(bad.as_str());
+                bad.free();
+                exit(2);
+            }
+            arg.free();
+            expect_max = false;
+        } else if is_check && arg.eq_str("--strict-safety") {
+            arg.free();
+            strict_safety = true;
+        } else if is_check && arg.eq_str("--max-line") {
+            arg.free();
+            expect_max = true;
+        } else if arg.len() > 0 && arg.byte_at(0) == b'-' {
+            let mut bad = arg;
+            free_paths(&mut files);
+            eprint_str("error: unknown option: ");
+            eprintln_str(bad.as_str());
+            bad.free();
+            exit(2);
+        } else {
+            files.push(arg);
+        }
+        idx += 1;
+    }
+
+    if expect_max || files.len() == 0 {
+        free_paths(&mut files);
+        fail_usage();
+    }
+
+    let mut out = String::new();
+    let mut totals = new_totals();
+    let mut total_warnings: usize = 0;
+    let mut total_safety_errs: usize = 0;
+
+    let mut err_kind: u8 = 0;
+    let mut err_idx: usize = 0;
+    let fcount = files.len();
+    let mut fi: usize = 0;
+    while fi < fcount
+        invariant { fi <= fcount && files.len() == fcount }
+        decreases { fcount - fi }
+    {
+        let p = files.at(fi);
+        let opt_bytes = read_bytes(p.as_str());
+        let mut bytes = Vec::<u8>::new();
+        let mut read_ok: bool = false;
+        match opt_bytes {
+            Option::<Vec<u8>>::Some(v) => {
+                bytes.free();
+                bytes = v;
+                read_ok = true;
+            }
+            Option::<Vec<u8>>::None => {
+                read_ok = false;
+            }
+        }
+        if !read_ok {
+            bytes.free();
+            err_kind = 1;
+            err_idx = fi;
+            break;
+        }
+        if bytes.len() > MAX_FILE_BYTES {
+            bytes.free();
+            err_kind = 2;
+            err_idx = fi;
+            break;
+        }
+
+        let mut report = analyze_source(&bytes, max_line);
+        bytes.free();
+        add_metrics(&mut totals, &report.metrics);
+
+        if is_audit {
+            out.push_str(p.as_str());
+            out.push_str(": ");
+            push_metrics_fields(&mut out, &report.metrics);
+            let sn = report.safety.len();
+            let mut si: usize = 0;
+            while si < sn
+                invariant { si <= sn && report.safety.len() == sn }
+                decreases { sn - si }
+            {
+                push_safety_line(&mut out, p.as_str(), report.safety.at(si), false);
+                si += 1;
+            }
+        } else {
+            let wn = report.style.len();
+            total_warnings += wn;
+            let mut wi: usize = 0;
+            while wi < wn
+                invariant { wi <= wn && report.style.len() == wn }
+                decreases { wn - wi }
+            {
+                push_style_line(&mut out, p.as_str(), report.style.at(wi), max_line);
+                wi += 1;
+            }
+            if strict_safety {
+                let sn = report.safety.len();
+                total_safety_errs += sn;
+                let mut si: usize = 0;
+                while si < sn
+                    invariant { si <= sn && report.safety.len() == sn }
+                    decreases { sn - si }
+                {
+                    push_safety_line(&mut out, p.as_str(), report.safety.at(si), true);
+                    si += 1;
+                }
+            }
+        }
+
+        report.safety.free();
+        report.style.free();
+        fi += 1;
+    }
+
+    if err_kind != 0 {
+        out.free();
+        if err_idx < files.len() {
+            let bad = files.at(err_idx);
+            if err_kind == 1 {
+                eprint_str("error: failed to read file: ");
+            } else {
+                eprint_str("error: file exceeds size limit: ");
+            }
+            eprintln_str(bad.as_str());
+        }
+        free_paths(&mut files);
+        exit(2);
+    }
+
+    if is_audit {
+        out.push_str("TOTAL: files=");
+        out.push_usize(fcount);
+        out.push_byte(b' ');
+        push_metrics_fields(&mut out, &totals);
+    } else {
+        out.push_str("checked ");
+        out.push_usize(fcount);
+        out.push_str(" file(s): ");
+        out.push_usize(total_warnings);
+        out.push_str(" warning(s), ");
+        out.push_usize(total_safety_errs);
+        out.push_str(" safety error(s)\n");
+    }
+
+    if out.len() > 0 {
+        print_str(out.as_str());
+    }
+
+    out.free();
+    free_paths(&mut files);
+
+    if is_check && (total_warnings > 0 || total_safety_errs > 0) {
+        exit(1);
+    }
+    exit(0);
+}
+
+#[test]
+fn test_lexer_and_analyzer_no_false_positives() {
+    let mut sample = String::new();
+    sample.push_str("// unsafe { assume { } }\n");
+    sample.push_str("/* outer /* extern \"C\" {} */ unsafe {} */\n");
+    sample.push_str("#[total]\n#[test]\nfn demo(x: u8) -> u8\n");
+    sample.push_str("    requires { x == b'\"' }\n{\n");
+    sample.push_str("    let s = \"unsafe { assume { extern \\\"C\\\" {} } }\";\n");
+    sample.push_str("    let _b = b'\\'' ; // comment after byte lit\n    x\n}\n");
+    let mut bytes = Vec::<u8>::new();
+    let n = sample.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant { i <= n && sample.len() == n }
+        decreases { n - i }
+    {
+        bytes.push(sample.byte_at(i));
+        i += 1;
+    }
+    sample.free();
+    let mut rep = analyze_source(&bytes, 120);
+    assert_eq_usize(rep.metrics.functions, 1);
+    assert_eq_usize(rep.metrics.total_fns, 1);
+    assert_eq_usize(rep.metrics.test_fns, 1);
+    assert_eq_usize(rep.metrics.contract_clauses, 1);
+    assert_eq_usize(rep.metrics.unsafe_blocks, 0);
+    assert_eq_usize(rep.metrics.assume_blocks, 0);
+    assert_eq_usize(rep.metrics.extern_blocks, 0);
+    assert_eq_usize(rep.safety.len(), 0);
+    rep.safety.free();
+    rep.style.free();
+    bytes.free();
+}
