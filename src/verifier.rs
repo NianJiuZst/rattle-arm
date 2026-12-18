@@ -789,7 +789,7 @@ impl<'a> FnVerifier<'a> {
                     break_states: Vec::new(),
                 });
                 let body_res = self.verify_block(body, &mut loop_state);
-                let ctx = self.loop_stack.pop().expect("loop context pushed");
+                let mut ctx = self.loop_stack.pop().expect("loop context pushed");
                 let (_, body_flow) = body_res?;
 
                 if body_flow == Flow::Next {
@@ -803,10 +803,99 @@ impl<'a> FnVerifier<'a> {
                     )?;
                 }
 
-                // 4. Exit state: if no reachable `break`, assume `!cond`; otherwise keep invariants
-                //    and havoc any local whose value differs on a `break` exit path.
+                // 4. Exit state: if no reachable `break`, assume `!cond`; otherwise merge
+                //    reachable normal exit (`exit_tag == 0`) with `break` states (`exit_tag == 1..=k`)
+                //    using a single fresh selector, falling back to havoc if `k > 8`.
+                const MAX_MERGED_BREAKS: usize = 8;
                 if ctx.break_states.is_empty() {
                     exit_state.path.push(Formula::not(cond_f));
+                } else if ctx.break_states.len() <= MAX_MERGED_BREAKS {
+                    let base_path_len = exit_state.path.len();
+                    let not_cond = Formula::not(cond_f);
+                    let mut normal_check = exit_state.path.clone();
+                    normal_check.push(not_cond.clone());
+                    let normal_reachable = !is_contradictory(&normal_check);
+
+                    if !normal_reachable && ctx.break_states.len() == 1 {
+                        exit_state = ctx.break_states.pop().expect("len == 1");
+                    } else {
+                        let tag_var = Term::var(self.fresh_name("exit_tag"));
+                        let lo = if normal_reachable { 0 } else { 1 };
+                        let hi = ctx.break_states.len() as i128;
+                        exit_state
+                            .path
+                            .push(Formula::ge(tag_var.clone(), Term::Const(lo)));
+                        exit_state
+                            .path
+                            .push(Formula::Le(tag_var.clone(), Term::Const(hi)));
+                        if normal_reachable {
+                            exit_state.path.push(Formula::implies(
+                                Formula::Eq(tag_var.clone(), Term::Const(0)),
+                                not_cond,
+                            ));
+                        }
+                        for (idx, bs) in ctx.break_states.iter().enumerate() {
+                            if bs.path.len() > base_path_len {
+                                let delta = Formula::and(bs.path[base_path_len..].to_vec());
+                                exit_state.path.push(Formula::implies(
+                                    Formula::Eq(tag_var.clone(), Term::Const((idx + 1) as i128)),
+                                    delta,
+                                ));
+                            }
+                        }
+
+                        let exit_keys: Vec<LocalId> = exit_state.locals.keys().copied().collect();
+                        for lid in exit_keys {
+                            let exit_val = exit_state.locals[&lid].clone();
+                            let all_same = ctx
+                                .break_states
+                                .iter()
+                                .all(|bs| bs.locals.get(&lid) == Some(&exit_val));
+                            if all_same {
+                                continue;
+                            }
+                            let all_present = ctx
+                                .break_states
+                                .iter()
+                                .all(|bs| bs.locals.contains_key(&lid));
+                            let merged = if all_present {
+                                if normal_reachable {
+                                    let mut acc = Some(exit_val);
+                                    for (idx, bs) in ctx.break_states.iter().enumerate() {
+                                        let sel = Formula::Eq(
+                                            tag_var.clone(),
+                                            Term::Const((idx + 1) as i128),
+                                        );
+                                        acc = acc.and_then(|prev| {
+                                            merge_sym_val(&sel, &bs.locals[&lid], &prev)
+                                        });
+                                    }
+                                    acc
+                                } else {
+                                    let mut acc = Some(ctx.break_states[0].locals[&lid].clone());
+                                    for (idx, bs) in ctx.break_states.iter().enumerate().skip(1) {
+                                        let sel = Formula::Eq(
+                                            tag_var.clone(),
+                                            Term::Const((idx + 1) as i128),
+                                        );
+                                        acc = acc.and_then(|prev| {
+                                            merge_sym_val(&sel, &bs.locals[&lid], &prev)
+                                        });
+                                    }
+                                    acc
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(val) = merged {
+                                exit_state.locals.insert(lid, val);
+                            } else {
+                                let mut single = BTreeSet::new();
+                                single.insert(lid);
+                                self.havoc_locals(&single, &mut exit_state);
+                            }
+                        }
+                    }
                 } else {
                     let mut differing = BTreeSet::new();
                     for bs in &ctx.break_states {

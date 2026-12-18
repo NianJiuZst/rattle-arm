@@ -2251,3 +2251,94 @@ fn main() {}
         );
     }
 }
+
+#[test]
+fn while_break_exit_tag_preserves_facts_and_rejects_broken_inv_d3() {
+    let valid_src = r#"
+use std::vec::Vec;
+
+struct S {
+    a: Vec<usize>,
+    b: Vec<usize>,
+}
+
+fn noop(x: &mut Vec<usize>)
+    ensures { x.len() == old(x.len()) }
+{}
+
+fn test_break(s: &mut S, n: usize, flag: bool)
+    requires { s.a.len() == n && s.b.len() == n }
+    ensures { s.a.len() == s.b.len() }
+{
+    let mut i: usize = 0;
+    while i < n
+        invariant { s.a.len() == n && s.b.len() == n }
+    {
+        noop(&mut s.a);
+        if flag {
+            break;
+        }
+        i += 1;
+    }
+}
+
+fn while_true_break() -> i64
+    ensures { result == 7 }
+{
+    let mut x: i64 = 0;
+    while true {
+        x = 7;
+        break;
+    }
+    x
+}
+
+fn multi_break(flag1: bool, flag2: bool) -> i64
+    ensures { result >= 1 && result <= 3 }
+{
+    let mut x: i64 = 3;
+    while x > 2 invariant { x >= 2 && x <= 3 } {
+        if flag1 {
+            x = 1;
+            break;
+        }
+        if flag2 {
+            x = 2;
+            break;
+        }
+        x = 2;
+    }
+    x
+}
+
+fn main() {}
+"#;
+    let (ok, _, stderr) = check_source_cli("d3_valid_breaks", valid_src);
+    assert!(ok, "expected valid break merge cases to verify: {stderr}");
+
+    let (ok_bad, _, stderr_bad) = check_source_cli(
+        "d3_false_break_inv",
+        r#"
+fn false_break_inv(x: &mut i64, flag: bool)
+    requires { *x == 0 }
+    ensures { *x == 0 }
+{
+    let mut i: usize = 0;
+    while i < 1 invariant { *x == 0 } {
+        *x = 1;
+        if flag {
+            break;
+        }
+        let _z = 0;
+        *x = 0;
+        i += 1;
+    }
+}
+fn main() {}
+"#,
+    );
+    assert!(
+        !ok_bad && stderr_bad.contains("error[verify]"),
+        "expected broken invariant on break to fail verification, got ok={ok_bad}, stderr={stderr_bad}"
+    );
+}
