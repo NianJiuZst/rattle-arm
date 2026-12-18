@@ -493,11 +493,19 @@ fn find_name_span_in(source: &str, span: Span, name: &str) -> Option<Span> {
 }
 
 fn diagnostic_to_json(source: &str, diag: &Diagnostic) -> Json {
-    let range = match diag.span {
-        Some(span) => span_to_lsp_range(source, span),
-        None => range_json((0, 0), (0, 0)),
+    let (range, prefix) = match (diag.source.as_deref(), diag.span) {
+        (Some(file), Some(span)) => {
+            let (line, col, _) = crate::span::line_col(&file.content, span.start);
+            (
+                range_json((0, 0), (0, 0)),
+                format!("{}:{line}:{col}: ", file.name),
+            )
+        }
+        (Some(file), None) => (range_json((0, 0), (0, 0)), format!("{}: ", file.name)),
+        (None, Some(span)) => (span_to_lsp_range(source, span), String::new()),
+        (None, None) => (range_json((0, 0), (0, 0)), String::new()),
     };
-    let mut message = diag.message.clone();
+    let mut message = format!("{prefix}{}", diag.message);
     for note in &diag.notes {
         message.push_str("\nnote: ");
         message.push_str(note);

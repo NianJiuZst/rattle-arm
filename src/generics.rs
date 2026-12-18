@@ -409,7 +409,7 @@ enum WorkItem {
     },
     Method {
         target_mangled: String,
-        method_template: FnDef,
+        method_template: Box<FnDef>,
         mangled_method_name: String,
         subst: HashMap<String, TypeExpr>,
     },
@@ -1208,7 +1208,7 @@ impl Monomorphizer {
         let _ = self.prepare_fn_sig(&full_label, &template, &subst)?;
         self.worklist.push_back(WorkItem::Method {
             target_mangled: target_mangled.to_string(),
-            method_template: template,
+            method_template: Box::new(template),
             mangled_method_name: mangled_method.clone(),
             subst,
         });

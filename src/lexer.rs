@@ -1,4 +1,4 @@
-use crate::span::{DiagStage, Diagnostic, Span};
+use crate::span::{DiagStage, Diagnostic, FileId, Span};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
@@ -97,6 +97,21 @@ pub enum TokenKind {
 pub struct Token {
     pub kind: TokenKind,
     pub span: Span,
+}
+
+pub fn lex_with_file(source: &str, file_id: FileId) -> Result<Vec<Token>, Diagnostic> {
+    let mut tokens = lex(source).map_err(|mut d| {
+        if let Some(span) = &mut d.span {
+            span.file_id = file_id;
+        }
+        d
+    })?;
+    if file_id != 0 {
+        for tok in &mut tokens {
+            tok.span.file_id = file_id;
+        }
+    }
+    Ok(tokens)
 }
 
 pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {

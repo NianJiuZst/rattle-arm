@@ -1,14 +1,59 @@
 use std::fmt;
 
+pub type FileId = u32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceFile {
+    pub name: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SourceMap {
+    files: Vec<SourceFile>,
+}
+
+impl SourceMap {
+    pub fn new() -> Self {
+        Self { files: Vec::new() }
+    }
+
+    pub fn add(&mut self, name: impl Into<String>, content: impl Into<String>) -> FileId {
+        let id = self.files.len() as FileId;
+        self.files.push(SourceFile {
+            name: name.into(),
+            content: content.into(),
+        });
+        id
+    }
+
+    pub fn get(&self, id: FileId) -> Option<&SourceFile> {
+        self.files.get(id as usize)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Span {
+    pub file_id: FileId,
     pub start: usize,
     pub end: usize,
 }
 
 impl Span {
     pub const fn new(start: usize, end: usize) -> Self {
-        Self { start, end }
+        Self {
+            file_id: 0,
+            start,
+            end,
+        }
+    }
+
+    pub const fn with_file(self, file_id: FileId) -> Self {
+        Self {
+            file_id,
+            start: self.start,
+            end: self.end,
+        }
     }
 
     pub const fn merge(self, other: Span) -> Span {
@@ -22,7 +67,11 @@ impl Span {
         } else {
             other.end
         };
-        Span { start, end }
+        Span {
+            file_id: self.file_id,
+            start,
+            end,
+        }
     }
 }
 
@@ -55,6 +104,7 @@ pub struct Diagnostic {
     pub span: Option<Span>,
     pub message: String,
     pub notes: Vec<String>,
+    pub source: Option<Box<SourceFile>>,
 }
 
 impl Diagnostic {
@@ -64,7 +114,19 @@ impl Diagnostic {
             span,
             message: message.into(),
             notes: Vec::new(),
+            source: None,
         }
+    }
+
+    pub fn resolve_in(mut self, sources: &SourceMap) -> Self {
+        if self.source.is_none()
+            && let Some(span) = self.span
+            && span.file_id != 0
+            && let Some(file) = sources.get(span.file_id)
+        {
+            self.source = Some(Box::new(file.clone()));
+        }
+        self
     }
 
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
@@ -73,12 +135,22 @@ impl Diagnostic {
     }
 
     pub fn render(&self, filename: &str, source: &str) -> String {
+        let display_file = self
+            .source
+            .as_deref()
+            .map(|f| f.name.as_str())
+            .unwrap_or(filename);
+        let display_src = self
+            .source
+            .as_deref()
+            .map(|f| f.content.as_str())
+            .unwrap_or(source);
         let mut out = String::new();
         if let Some(span) = self.span {
-            let (line, col, line_text) = line_col(source, span.start);
+            let (line, col, line_text) = line_col(display_src, span.start);
             out.push_str(&format!(
                 "error[{}]: {}\n  --> {}:{}:{}\n",
-                self.stage, self.message, filename, line, col
+                self.stage, self.message, display_file, line, col
             ));
             let gutter = format!("{line}");
             let pad = " ".repeat(gutter.len());

@@ -1,9 +1,13 @@
 use crate::ast::*;
-use crate::lexer::{Token, TokenKind, lex};
-use crate::span::{DiagStage, Diagnostic, Span};
+use crate::lexer::{Token, TokenKind, lex_with_file};
+use crate::span::{DiagStage, Diagnostic, FileId, Span};
 
 pub fn parse(source: &str) -> Result<Program, Diagnostic> {
-    let tokens = lex(source)?;
+    parse_with_file(source, 0)
+}
+
+pub fn parse_with_file(source: &str, file_id: FileId) -> Result<Program, Diagnostic> {
+    let tokens = lex_with_file(source, file_id)?;
     let mut parser = Parser {
         tokens,
         pos: 0,
@@ -99,8 +103,10 @@ impl Parser {
                 Ok(tok.span)
             }
             TokenKind::Shr => {
-                let first = Span::new(tok.span.start, tok.span.start + 1);
-                let second = Span::new(tok.span.start + 1, tok.span.end);
+                let first =
+                    Span::new(tok.span.start, tok.span.start + 1).with_file(tok.span.file_id);
+                let second =
+                    Span::new(tok.span.start + 1, tok.span.end).with_file(tok.span.file_id);
                 self.tokens[idx] = Token {
                     kind: TokenKind::Gt,
                     span: second,
@@ -108,8 +114,10 @@ impl Parser {
                 Ok(first)
             }
             TokenKind::Ge => {
-                let first = Span::new(tok.span.start, tok.span.start + 1);
-                let second = Span::new(tok.span.start + 1, tok.span.end);
+                let first =
+                    Span::new(tok.span.start, tok.span.start + 1).with_file(tok.span.file_id);
+                let second =
+                    Span::new(tok.span.start + 1, tok.span.end).with_file(tok.span.file_id);
                 self.tokens[idx] = Token {
                     kind: TokenKind::Eq,
                     span: second,

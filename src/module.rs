@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::ast::*;
 use crate::parser;
-use crate::span::{DiagStage, Diagnostic, Span};
+use crate::span::{DiagStage, Diagnostic, SourceMap, Span};
 use crate::stdlib;
 
 #[derive(Debug, Clone)]
@@ -20,15 +20,39 @@ struct LoadedModule {
 /// Loads all transitive `mod` and `use std::*` dependencies and flattens them into
 /// a single resolved `Program` with canonical qualified item names.
 pub fn resolve_program(source: &str, base_dir: Option<&Path>) -> Result<Program, Diagnostic> {
-    let root_ast = parser::parse(source)?;
+    resolve_program_with_sources(source, "<input>", base_dir).map(|(p, _)| p)
+}
+
+pub fn resolve_program_with_sources(
+    source: &str,
+    entry_name: &str,
+    base_dir: Option<&Path>,
+) -> Result<(Program, SourceMap), Diagnostic> {
+    let mut sources = SourceMap::new();
+    let entry_id = sources.add(entry_name, source);
+    let root_ast = parser::parse_with_file(source, entry_id)?;
     let mut loader = ModuleLoader {
         base_dir: base_dir.map(Path::to_path_buf),
         modules: HashMap::new(),
         order: Vec::new(),
         visiting: HashSet::new(),
+        sources,
     };
-    loader.load_module("", root_ast, base_dir)?;
-    loader.flatten()
+    if let Err(d) = loader.load_module("", root_ast, base_dir) {
+        return Err(d.resolve_in(&loader.sources));
+    }
+    let sources = loader.sources;
+    let loader_for_flatten = ModuleLoader {
+        base_dir: loader.base_dir,
+        modules: loader.modules,
+        order: loader.order,
+        visiting: loader.visiting,
+        sources: SourceMap::new(),
+    };
+    let program = loader_for_flatten
+        .flatten()
+        .map_err(|d| d.resolve_in(&sources))?;
+    Ok((program, sources))
 }
 
 struct ModuleLoader {
@@ -36,6 +60,7 @@ struct ModuleLoader {
     modules: HashMap<String, LoadedModule>,
     order: Vec<String>,
     visiting: HashSet<String>,
+    sources: SourceMap,
 }
 
 impl ModuleLoader {
@@ -111,11 +136,10 @@ impl ModuleLoader {
                                 format!("failed to read module '{}': {e}", path.display()),
                             )
                         })?;
-                        let child_ast = parser::parse(&child_src).map_err(|mut d| {
-                            d.notes
-                                .push(format!("while parsing module '{}'", path.display()));
-                            d
-                        })?;
+                        let child_id = self
+                            .sources
+                            .add(path.display().to_string(), child_src.clone());
+                        let child_ast = parser::parse_with_file(&child_src, child_id)?;
                         self.load_module(&child_prefix, child_ast, Some(&next_dir))?;
                     }
                     exports.insert(m.name.clone(), (child_prefix, m.is_pub));
@@ -213,7 +237,8 @@ impl ModuleLoader {
                 ),
             )
         })?;
-        let ast = parser::parse(src)?;
+        let std_id = self.sources.add(format!("<std::{name}>"), src);
+        let ast = parser::parse_with_file(src, std_id)?;
         self.load_module(&prefix, ast, None)
     }
 

@@ -2342,3 +2342,90 @@ fn main() {}
         "expected broken invariant on break to fail verification, got ok={ok_bad}, stderr={stderr_bad}"
     );
 }
+
+#[test]
+fn cross_module_diagnostics_report_defining_file_and_cert_d4() {
+    let dir = unique_tmp("d4_cross_mod", "dir");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+
+    // 1. Verifier error in helper.rt + --emit-cert JSON error field
+    let helper = "pub fn bad(x: i64) -> i64\n    ensures { result > 0 }\n{\n    x\n}\n";
+    let main_verify = "mod helper;\nuse helper::bad;\nfn main() {\n    let _y = bad(1);\n}\n";
+    std::fs::write(dir.join("helper.rt"), helper).expect("write helper");
+    std::fs::write(dir.join("main.rt"), main_verify).expect("write main");
+    let cert_path = dir.join("cert.json");
+    let out = Command::new(rattlec_bin())
+        .args(["check"])
+        .arg(dir.join("main.rt"))
+        .arg("--emit-cert")
+        .arg(&cert_path)
+        .output()
+        .expect("run rattlec check");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("helper.rt:2:") && stderr.contains("ensures { result > 0 }"),
+        "expected helper.rt:2 snippet in verifier diagnostic:\n{stderr}"
+    );
+    let cert = std::fs::read_to_string(&cert_path).expect("read cert");
+    assert!(
+        cert.contains("helper.rt:2:") && cert.contains("\"status\": \"unprovable\""),
+        "expected helper.rt:2 in unprovable cert error:\n{cert}"
+    );
+
+    // 2. Parse error in imported module
+    std::fs::write(dir.join("bad_parse.rt"), "pub fn broken( {\n").expect("write bad_parse");
+    std::fs::write(dir.join("main_parse.rt"), "mod bad_parse;\nfn main() {}\n")
+        .expect("write main_parse");
+    let out_parse = Command::new(rattlec_bin())
+        .arg("check")
+        .arg(dir.join("main_parse.rt"))
+        .output()
+        .expect("run parse check");
+    assert!(!out_parse.status.success());
+    let stderr_parse = String::from_utf8_lossy(&out_parse.stderr);
+    assert!(
+        stderr_parse.contains("bad_parse.rt:1:") && stderr_parse.contains("pub fn broken("),
+        "expected bad_parse.rt:1 snippet:\n{stderr_parse}"
+    );
+
+    // 3. Typecheck error in imported module
+    std::fs::write(
+        dir.join("bad_ty.rt"),
+        "pub fn wrong() -> i64 {\n    true\n}\n",
+    )
+    .expect("write bad_ty");
+    std::fs::write(dir.join("main_ty.rt"), "mod bad_ty;\nfn main() {}\n").expect("write main_ty");
+    let out_ty = Command::new(rattlec_bin())
+        .arg("check")
+        .arg(dir.join("main_ty.rt"))
+        .output()
+        .expect("run typeck check");
+    assert!(!out_ty.status.success());
+    let stderr_ty = String::from_utf8_lossy(&out_ty.stderr);
+    assert!(
+        stderr_ty.contains("bad_ty.rt:1:") && stderr_ty.contains("pub fn wrong() -> i64 {"),
+        "expected bad_ty.rt:1 snippet:\n{stderr_ty}"
+    );
+
+    // 4. Unit-level check that <std::...> diagnostics resolve to stdlib source
+    let mut map = rattle_arm::span::SourceMap::new();
+    let _entry = map.add("main.rt", "fn main() {}\n");
+    let std_id = map.add(
+        "<std::math>",
+        "pub fn abs_i64(x: i64) -> i64\n{\n    x\n}\n",
+    );
+    let diag = rattle_arm::span::Diagnostic::new(
+        rattle_arm::span::DiagStage::Verifier,
+        Some(rattle_arm::span::Span::new(35, 36).with_file(std_id)),
+        "synthetic std error",
+    )
+    .resolve_in(&map);
+    let rendered = diag.render("main.rt", "fn main() {}\n");
+    assert!(
+        rendered.contains("<std::math>:3:") && rendered.contains("    x"),
+        "expected <std::math>:3 snippet:\n{rendered}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

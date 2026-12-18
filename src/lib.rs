@@ -63,13 +63,13 @@ pub fn check_source_with_dir(
     base_dir: Option<&Path>,
     unproved: bool,
 ) -> Result<(MirProgram, Option<VerificationReport>), Diagnostic> {
-    let ast = module::resolve_program(source, base_dir)?;
-    let ast = generics::monomorphize(&ast)?;
-    let mut mir = typeck::check_and_lower(&ast)?;
+    let (ast, sources) = module::resolve_program_with_sources(source, "<input>", base_dir)?;
+    let ast = generics::monomorphize(&ast).map_err(|d| d.resolve_in(&sources))?;
+    let mut mir = typeck::check_and_lower(&ast).map_err(|d| d.resolve_in(&sources))?;
     let report = if unproved {
         None
     } else {
-        Some(verify_program(&mut mir)?)
+        Some(verify_program(&mut mir).map_err(|d| d.resolve_in(&sources))?)
     };
     Ok((mir, report))
 }
