@@ -727,7 +727,7 @@ rattlec test examples/verified_pkg/src/algo.rt
 |---|---|---|
 | `new` | `rattlec new <name>` | Scaffold a new package (`rattle.toml` + `src/main.rt` + starter `#[test]`) |
 | `check` | `rattlec check [<file.rt\|dir>] [--unproved] [--emit-cert <json>]` | Resolve modules, monomorphize, type-check, and run formal verification without codegen |
-| `build` | `rattlec build [<file.rt\|dir>] [-o <out>] [--target <triple>] [--obj] [-O\|--opt\|--release] [--unproved] [--emit-cert <json>]` | Verify, lower to CFG, emit native assembly, and link an executable with the C99 runtime (or `.o` with `--obj`) |
+| `build` | `rattlec build [<file.rt\|dir>] [-o <out>] [--target <triple>] [--obj] [--no-main] [-O\|--opt\|--release] [--unproved] [--emit-cert <json>]` | Verify, lower to CFG, emit native assembly, and link an executable with the C99 runtime (or `.o` with `--obj`) |
 | `run` | `rattlec run [<file.rt\|dir>] [-O\|--opt\|--release] [--unproved] [-v\|--verbose]` | Compile to a temporary native executable for the host and run it |
 | `test` | `rattlec test [<file.rt\|dir>] [-O\|--opt\|--release] [--unproved] [-v\|--verbose]` | Verify and run all `#[test]` functions natively |
 | `fmt` | `rattlec fmt [<files.rt>...] [--check]` | Format `.rt` source files in place (or verify formatting in CI with `--check`, exiting `1` if unformatted). Discovers `src/**/*.rt` automatically inside a `rattle.toml` project |
@@ -748,6 +748,7 @@ rattlec test examples/verified_pkg/src/algo.rt
   - `x86_64-apple-darwin` — macOS x86-64 (Mach-O)
   - `x86_64-unknown-linux-gnu` — Linux x86-64 (ELF)
 - **`--obj`**: With `build`, assembles an object file (`.o`) instead of linking an executable (ideal for cross-compiling across architectures/OSes).
+- **`--no-main`**: With `build --obj` or `emit-asm`, omits emitting C `main` and `__rt_init_args` so the object links cleanly into an external C driver (Rattle functions are exported as `rt_fn_<name>`).
 - **`--unproved`**: Skips the formal verifier and retains runtime bounds, slice-range, and integer division-by-zero traps.
 - **`-o` / `--output <path>`**: Sets the output executable or object file path for `build`.
 - **`-v` / `--verbose`**: Prints the full verification summary (including any audited `unsafe { assume }` and `extern "C"` FFI calls) to stderr during `run` and `test`.

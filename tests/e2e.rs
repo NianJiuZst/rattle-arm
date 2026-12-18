@@ -2687,3 +2687,101 @@ fn cli_subcommand_help_d8() {
         }
     }
 }
+
+#[test]
+fn build_obj_no_main_links_with_c_driver_d7() {
+    let dir = unique_tmp("d7_no_main", "dir");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let rt_path = dir.join("libmath.rt");
+    let obj_path = dir.join("libmath.o");
+    let c_path = dir.join("driver.c");
+    let exe_path = dir.join("driver");
+
+    let rt_src = r#"
+pub fn add_checked(a: i64, b: i64) -> i64
+    requires { a >= -1000 && a <= 1000 && b >= -1000 && b <= 1000 }
+    ensures { result == a + b }
+{
+    a + b
+}
+
+fn main() {
+    println_i64(add_checked(1, 2));
+}
+"#;
+    std::fs::write(&rt_path, rt_src).expect("write rt");
+
+    // 1. emit-asm --no-main must omit C main and __rt_init_args.
+    let asm_out = Command::new(rattlec_bin())
+        .args(["emit-asm", "--no-main"])
+        .arg(&rt_path)
+        .output()
+        .expect("emit-asm --no-main");
+    assert!(
+        asm_out.status.success(),
+        "emit-asm failed: {}",
+        String::from_utf8_lossy(&asm_out.stderr)
+    );
+    let asm = String::from_utf8_lossy(&asm_out.stdout);
+    assert!(
+        !asm.contains(".globl _main")
+            && !asm.contains(".globl main")
+            && !asm.contains("__rt_init_args"),
+        "expected --no-main assembly to omit main/__rt_init_args:\n{asm}"
+    );
+    assert!(
+        asm.contains("rt_fn_add_checked"),
+        "expected exported rt_fn_add_checked symbol:\n{asm}"
+    );
+
+    // 2. --no-main without --obj on build must fail clearly.
+    let bad_build = Command::new(rattlec_bin())
+        .args(["build", "--no-main"])
+        .arg(&rt_path)
+        .output()
+        .expect("build --no-main without --obj");
+    assert!(!bad_build.status.success());
+
+    // 3. build --obj --no-main links cleanly into an external C main() driver.
+    let build_obj = Command::new(rattlec_bin())
+        .args(["build", "--obj", "--no-main", "-O"])
+        .arg(&rt_path)
+        .arg("-o")
+        .arg(&obj_path)
+        .output()
+        .expect("build --obj --no-main");
+    assert!(
+        build_obj.status.success(),
+        "build --obj --no-main failed: {}",
+        String::from_utf8_lossy(&build_obj.stderr)
+    );
+
+    let c_src = r#"
+#include <stdint.h>
+#include <stdio.h>
+extern int64_t rt_fn_add_checked(int64_t a, int64_t b);
+int main(void) {
+    int64_t r = rt_fn_add_checked(19, 23);
+    printf("%lld\n", (long long)r);
+    return (r == 42) ? 0 : 1;
+}
+"#;
+    std::fs::write(&c_path, c_src).expect("write driver.c");
+    let link = Command::new("cc")
+        .arg(&c_path)
+        .arg(&obj_path)
+        .arg("-o")
+        .arg(&exe_path)
+        .output()
+        .expect("link C driver");
+    assert!(
+        link.status.success(),
+        "cc link failed: {}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+    let run = Command::new(&exe_path).output().expect("run driver");
+    assert!(run.status.success(), "driver exit {:?}", run.status.code());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

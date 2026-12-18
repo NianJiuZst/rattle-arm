@@ -75,20 +75,28 @@ pub fn check_source_with_dir(
 }
 
 pub fn compile_source(source: &str, opts: &CompileOptions) -> Result<CompileArtifact, Diagnostic> {
-    compile_internal(source, opts, false)
+    compile_internal(source, opts, false, true)
+}
+
+pub fn compile_source_no_main(
+    source: &str,
+    opts: &CompileOptions,
+) -> Result<CompileArtifact, Diagnostic> {
+    compile_internal(source, opts, false, false)
 }
 
 pub fn compile_test_runner(
     source: &str,
     opts: &CompileOptions,
 ) -> Result<CompileArtifact, Diagnostic> {
-    compile_internal(source, opts, true)
+    compile_internal(source, opts, true, true)
 }
 
 fn compile_internal(
     source: &str,
     opts: &CompileOptions,
     test_mode: bool,
+    emit_main: bool,
 ) -> Result<CompileArtifact, Diagnostic> {
     let (mir, report) = check_source_with_dir(source, opts.base_dir.as_deref(), opts.unproved)?;
     let mut cfg = if test_mode {
@@ -96,6 +104,9 @@ fn compile_internal(
     } else {
         lower_to_cfg(&mir, source)
     };
+    if !emit_main {
+        cfg.main_symbol = None;
+    }
     if opts.optimize {
         opt::optimize_cfg(&mut cfg);
     }
@@ -116,6 +127,16 @@ pub fn build_executable(
 ) -> Result<CompileArtifact, Diagnostic> {
     let artifact = compile_source(source, opts)?;
     assemble_or_link(&artifact, out_path, opts.target, emit_obj_only)?;
+    Ok(artifact)
+}
+
+pub fn build_object_no_main(
+    source: &str,
+    out_path: &Path,
+    opts: &CompileOptions,
+) -> Result<CompileArtifact, Diagnostic> {
+    let artifact = compile_source_no_main(source, opts)?;
+    assemble_or_link(&artifact, out_path, opts.target, true)?;
     Ok(artifact)
 }
 

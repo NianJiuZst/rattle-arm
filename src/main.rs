@@ -4,8 +4,8 @@ use std::process::{Command, ExitCode};
 use rattle_arm::span::DiagStage;
 use rattle_arm::target::Target;
 use rattle_arm::{
-    CompileOptions, build_executable, build_test_executable, cert, check_source_with_dir,
-    compile_source, fmt, lsp, project,
+    CompileOptions, build_executable, build_object_no_main, build_test_executable, cert,
+    check_source_with_dir, compile_source, compile_source_no_main, fmt, lsp, project,
 };
 
 fn usage() -> &'static str {
@@ -14,13 +14,13 @@ fn usage() -> &'static str {
 USAGE:\n\
   rattlec new   <name>                                         Scaffold a new Rattle-ARM project\n\
   rattlec check [<file.rt>] [--unproved] [--emit-cert <json>]  Verify contracts and types\n\
-  rattlec build [<file.rt>] [-o <out>] [--target <triple>] [--obj] [-O|--opt|--release] [--unproved] [--emit-cert <json>]\n\
+  rattlec build [<file.rt>] [-o <out>] [--target <triple>] [--obj] [--no-main] [-O|--opt|--release] [--unproved] [--emit-cert <json>]\n\
   rattlec run   [<file.rt>] [-O|--opt|--release] [--unproved] [--verbose]\n\
   rattlec test  [<file.rt>] [-O|--opt|--release] [--unproved] [--verbose]\n\
   rattlec fmt   [<files.rt>...] [--check]                      Format .rt source files\n\
   rattlec lsp                                                  Start Language Server (stdio JSON-RPC)\n\
   rattlec emit-mir [<file.rt>] [-O|--opt] [--unproved]         Print CFG MIR\n\
-  rattlec emit-asm [<file.rt>] [--target <triple>] [-O|--opt] [--unproved]\n\
+  rattlec emit-asm [<file.rt>] [--target <triple>] [--no-main] [-O|--opt] [--unproved]\n\
   rattlec targets                                              List supported target triples\n\
 \n\
 TARGETS:\n\
@@ -147,6 +147,7 @@ fn run_cli() -> Result<ExitCode, String> {
     let mut unproved = false;
     let mut optimize = false;
     let mut emit_obj = false;
+    let mut no_main = false;
     let mut verbose = false;
 
     let mut i = 1;
@@ -176,6 +177,7 @@ fn run_cli() -> Result<ExitCode, String> {
             "--unproved" => unproved = true,
             "-O" | "--opt" | "--release" => optimize = true,
             "--obj" => emit_obj = true,
+            "--no-main" => no_main = true,
             "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => {
                 print!("{}", subcommand_usage(cmd).unwrap_or_else(|| usage()));
@@ -286,12 +288,19 @@ fn run_cli() -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "emit-asm" => {
-            let artifact =
-                compile_source(&source, &opts).map_err(|d| d.render(&filename, &source))?;
+            let artifact = if no_main {
+                compile_source_no_main(&source, &opts)
+            } else {
+                compile_source(&source, &opts)
+            }
+            .map_err(|d| d.render(&filename, &source))?;
             print!("{}", artifact.assembly);
             Ok(ExitCode::SUCCESS)
         }
         "build" => {
+            if no_main && !emit_obj {
+                return Err("'--no-main' requires '--obj' when using 'rattlec build'".to_string());
+            }
             let out_path = output.unwrap_or_else(|| {
                 let stem = project_cfg
                     .as_ref()
@@ -304,7 +313,12 @@ fn run_cli() -> Result<ExitCode, String> {
                     PathBuf::from(stem)
                 }
             });
-            let artifact = match build_executable(&source, &out_path, &opts, emit_obj) {
+            let build_res = if no_main {
+                build_object_no_main(&source, &out_path, &opts)
+            } else {
+                build_executable(&source, &out_path, &opts, emit_obj)
+            };
+            let artifact = match build_res {
                 Ok(a) => a,
                 Err(d) => {
                     let rendered = d.render(&filename, &source);
