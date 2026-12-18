@@ -1,6 +1,7 @@
 # Rattle-ARM Continuous Development Status
 
-- **Current Branch / HEAD**: `main` (base `d154f14` + Round 1 & Round 2 commits through `192338f`, plus this status commit; local only, not pushed)
+- **Current Branch / HEAD**: `main` (base `d154f14` + Round 1 & Round 2 verified commits through `192338f`, plus status commits; authorized to push to `origin/main` by Coordinator after each verified round merge — workers remain local-only)
+- **Remote Push Status**: Authorized by user; pushing Round 1 + Round 2 verified commits (`3537ad1..HEAD`) to `origin/main`.
 - **Host Environment**: macOS ARM64 (`arm64-apple-darwin25.6.0`), `Apple clang 21.0.0`, `rustc 1.99.1`, `cargo 1.99.1`, `rustfmt 1.10.0`, `clippy 0.1.99`; Rosetta (`arch -x86_64`) confirmed unavailable (`Bad CPU type in executable`)
 - **Swarm Configuration**: Coordinator `Gemini 4 Neon (XHigh)`; Execution workers (`app-dev`, `compiler-dev`, `verifier`) `Gemini Helium (XHigh)`; Stall monitor `Gemini 4 Neon (XHigh)`. (`codex` CLI `0.178.0` unauthenticated — manual line-by-line coordinator diff audit + independent verifier adversarial testing applied every round.)
 
