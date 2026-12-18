@@ -5,6 +5,15 @@ All notable changes to **Rattle-ARM (`rattlec`)** are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- **Pure Calls & Soundness in Specifications (`src/typeck.rs`, `src/verifier.rs`)**:
+  - Replaced `Term::Uninterp(name, args.as_int())` in `eval_spec_val` (which collapsed non-integer args to `__opaque` and falsely verified `ensures { a.len() == b.len() }` while breaking `requires { n <= s.len() }`) with bounded pure single-expression inlining (`MAX_SPEC_CALL_DEPTH = 8`) requiring no `requires`, no `&mut` params, non-unit return, empty `stmts`, and no wrapping arithmetic.
+  - Rejected `&mut` and unit-returning calls in contracts during type checking, handled `MirExprKind::AddrOf` inside specs while dereferencing caller `RefLocal`s before entering callee scope, and eliminated silent placeholder aliasing (`__deref`/`__field`/`__arr`/`__len`).
+- **Exhaustive `merge_sym_val` & Reference Merging (`src/verifier.rs`)**:
+  - Removed the `_ => then_v.clone()` catch-all in `merge_sym_val` (which dropped `else` for `RefParam`/`RefLocal`, falsely verifying `if flag { *p = 0; } ensures { *p == 0 }` and losing `b.len == n` after one-sided `if`). Now merges matching `RefParam` targets recursively, preserves matching `RefLocal` ids, and havocs/rejects mismatched shapes cleanly across `If`/`Match`.
+- **`while` Loop `break` Merging (`src/verifier.rs`)**:
+  - Replaced unconditional havoc on differing locals after `break;` with a single `exit_tag` selector (`0..=k`, or `1..=k` when normal exit is unreachable; havoc fallback for `k > 8`), preserving post-call and invariant facts without unsoundly assuming invariants on `break` paths.
+- **Cross-Module Diagnostic Spans (`src/span.rs`, `src/lexer.rs`, `src/parser.rs`, `src/module.rs`, `src/lib.rs`, `src/lsp.rs`, `src/generics.rs`)**:
+  - Added `SourceMap`, `Span.file_id`, and boxed `Diagnostic.source`, resolving imported `.rt` files and `<std::*>` sources at `module`/`lib` boundaries so CLI errors and `--emit-cert` reports point to the defining module, line, and snippet (and LSP avoids mapping foreign spans onto the open document).
 - **Integer Overflow Verification Soundness (`src/verifier.rs`, `src/solver.rs`, `src/typeck.rs`)**:
   - Formally defined deterministic fixed-width two's-complement wrapping arithmetic for all 5 integer types (`i64`, `i32`, `usize`, `u32`, `u8`) at runtime (with specification expressions evaluated in mathematical `Z`).
   - Extended verifier width bounds (`int_width_bounds`, `wrap_int_const`, `push_int_bounds`, `narrow_int_result`, and array-read `term_to_symval`) to cover `i64` and `usize`, closing false proofs such as `fn increment(x: i64) -> i64 ensures { result > x } { x + 1 }`, `x - 1`, `x * 2`, `-x`, `usize` wraparound, and `usize as i64` truncation.
@@ -24,6 +33,8 @@ All notable changes to **Rattle-ARM (`rattlec`)** are documented in this file.
   - Corrected documented runtime integer div-by-zero panic exit code from `101` to `102` matching ARM64/x86-64 backends.
 
 ### Added
+- **`std::process::exit(code: i32)` (`src/stdlib.rs`, `src/codegen/runtime_c.rs`, `src/module.rs`)**:
+  - Added the 12th standard library module `std::process` backed by `__rt_exit`, carrying `ensures { false }` so callers can exit safely with non-zero status codes without raw `extern "C"` / `unsafe` and rely on dead-path elimination after `exit(...)` during verification.
 - **Grouped `use` Imports (`src/ast.rs`, `src/parser.rs`, `src/module.rs`, `src/fmt.rs`)**:
   - Implemented `use path::{A, B as C, *};` (including `use std::{option, math};`, trailing commas, empty/alias validation, and `rattlec fmt` preservation), fixing `README.md`, `README.zh-CN.md`, and `docs/LANGUAGE_GUIDE.md` examples.
   - Added `tests/readme_examples.rs` to extract, verify, and run all fenced Rattle code blocks in `README.md` and `README.zh-CN.md` (default and `-O`).

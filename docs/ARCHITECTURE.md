@@ -164,6 +164,7 @@ On all 4 targets (`aarch64-apple-darwin`, `aarch64-unknown-linux-gnu`, `x86_64-a
 When linking an executable (`rattlec build`, `run`, or `test`), `src/codegen/linker.rs` writes `RT_RUNTIME_C` to a temporary `.c` file (cleaned up via RAII `TempFileGuard`) and links it with `clang -std=c99` (appending `-lm` automatically when `target.os == Os::Linux` to match macOS `libSystem`). All exported runtime symbols use bare C names so `clang` prefixes `_` on macOS Mach-O and leaves bare names on Linux ELF, matching `Target::sym(...)`. Both ARM64 and x86-64 backends append a trailing NUL byte (`0`) to every emitted `rt_str_{i}` string literal in `.rodata` / `__TEXT,__const` (keeping `str` fat-pointer `len` unchanged as `s.len()`), so `str_ptr("...")` works safely with C string functions.
 
 Runtime responsibilities:
+- **Process (`std::process`)**: `__rt_exit` (terminates with the given `i32` exit status).
 - **Args & Env**: `__rt_init_args`, `__rt_args_count`, `__rt_arg_ptr`, `__rt_arg_len`, `__rt_getenv_found`, `__rt_getenv_ptr`, `__rt_getenv_len`.
 - **Heap & Strings**: `__rt_alloc` (`calloc`, exits `104` on OOM), `__rt_realloc` (exits `104` on OOM), `__rt_free`, `__rt_memcpy` (`memmove`), `__rt_str_eq`, `__rt_str_hash` (FNV-1a), `__rt_i64_format`.
 - **I/O & Floats**: `__rt_print_f64` (`%.6g`), `__rt_eprint_str`, `__rt_stdin_read_line` (handles `EINTR`, strips `\r\n`).
@@ -174,7 +175,7 @@ Runtime responsibilities:
 
 ## Embedded Standard Library Modules (`src/stdlib.rs`)
 
-All 11 modules exposed by `get_std_module(name)` are pure `.rt` sources verified on import:
+All 12 modules exposed by `get_std_module(name)` are pure `.rt` sources verified on import:
 1. `std::option` — `OptionI64`, `OptionUsize`, generic `Option<T>`, generic `Result<T, E>`
 2. `std::math` — `abs_i64`, `min_i64`, `max_i64`, `clamp_i64`, `min_usize`, `max_usize`, `checked_div_i64`
 3. `std::mem` — `swap_i64`, `swap_usize`
@@ -186,3 +187,4 @@ All 11 modules exposed by `get_std_module(name)` are pure `.rt` sources verified
 9. `std::io` — `eprint_str`, `eprintln_str`, `read_line`
 10. `std::fs` — `write_string`, `read_to_string`, `exists`, `remove_file`
 11. `std::net` — IPv4 TCP `TcpListener` and `TcpStream`
+12. `std::process` — `exit(code: i32)` (with `ensures { false }`)

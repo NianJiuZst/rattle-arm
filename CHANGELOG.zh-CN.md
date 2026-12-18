@@ -5,6 +5,15 @@
 ## [未发布]
 
 ### 修复
+- **契约纯函数求值与 `__opaque` 可靠性修复（`src/typeck.rs`、`src/verifier.rs`）**：
+  - 移除 `eval_spec_val` 中将所有调用降级为 `Term::Uninterp(name, args.as_int())` 的不健全逻辑（此前将非整数参数折叠为 `__opaque`，导致 `ensures { a.len() == b.len() }` 被虚假证明且 `requires { n <= s.len() }` 失效）；改为受深度限制的纯单表达式内联（`MAX_SPEC_CALL_DEPTH = 8`），要求被调用方无 `requires`、无 `&mut` 参数、非 unit 返回、无语句且不含回绕整数运算。
+  - 在类型检查阶段拒绝契约中的 `&mut` 与 unit 返回调用；支持契约内 `MirExprKind::AddrOf` 并在进入被调用方 `LocalId` 空间前先解引用调用方 `RefLocal`；消除契约内 `__deref`/`__field`/`__arr`/`__len` 占位符静默混同。
+- **穷尽式 `merge_sym_val` 与引用合并（`src/verifier.rs`）**：
+  - 移除 `merge_sym_val` 的 `_ => then_v.clone()` 兜底分支（此前在 `If`/`Match` 中直接丢弃 `else` 分支上的 `RefParam`/`RefLocal`，导致 `if flag { *p = 0; } ensures { *p == 0 }` 被虚假证明且单边 `if` 后丢失 `b.len == n`）。现改为递归合并同名 `RefParam`、保留同目标 `RefLocal`，遇到不匹配形态时干净 havoc 或报错。
+- **`while` 循环 `break` 状态合并（`src/verifier.rs`）**：
+  - 将 `break;` 退出时无条件 havoc 差异局部变量替换为单一 `exit_tag` 选择器（`0..=k`，正常退出不可达时为 `1..=k`；`k > 8` 回退 havoc），在不错误重假设循环不变式的前提下完整保留调用后与不变式事实。
+- **跨模块诊断源文件定位（`src/span.rs`、`src/lexer.rs`、`src/parser.rs`、`src/module.rs`、`src/lib.rs`、`src/lsp.rs`、`src/generics.rs`）**：
+  - 新增 `SourceMap`、`Span.file_id` 与装箱 `Diagnostic.source`，在 `module`/`lib` 边界按定义文件解析外部 `.rt` 与 `<std::*>` 源码，使 CLI 报错与 `--emit-cert` 准确输出定义文件、行号与代码片段（LSP 不再将跨模块行号误映射到当前文档）。
 - **整数溢出验证可靠性（`src/verifier.rs`、`src/solver.rs`、`src/typeck.rs`）**：
   - 正式明确全部 5 种整数类型（`i64`、`i32`、`usize`、`u32`、`u8`）在运行时采用确定性定宽**二进制补码回绕算术**（规范/契约表达式在无界数学整数 `Z` 中求值）。
   - 将验证器位宽界（`int_width_bounds`、`wrap_int_const`、`push_int_bounds`、`narrow_int_result` 与数组读取 `term_to_symval`）扩展到 `i64` 与 `usize`，彻底修复 `fn increment(x: i64) -> i64 ensures { result > x } { x + 1 }`、`x - 1`、`x * 2`、`-x`、`usize` 回绕以及 `usize as i64` 截断的虚假验证漏洞。
@@ -24,6 +33,8 @@
   - 将文档中运行时整数除零 panic 退出码由 `101` 修正为与 ARM64/x86-64 后端一致的 `102`。
 
 ### 新增
+- **`std::process::exit(code: i32)`（`src/stdlib.rs`、`src/codegen/runtime_c.rs`、`src/module.rs`）**：
+  - 新增第 12 个标准库模块 `std::process`，底层通过 `__rt_exit` 退出并附带 `ensures { false }`，使应用无需手写 `extern "C"` / `unsafe` 即可返回非零退出码并在验证中消除 `exit(...)` 后的不可达分支。
 - **分组 `use` 导入（`src/ast.rs`、`src/parser.rs`、`src/module.rs`、`src/fmt.rs`）**：
   - 实现 `use path::{A, B as C, *};`（含 `use std::{option, math};`、尾随逗号、空组/别名合法性校验以及 `rattlec fmt` 原样保留），修复 `README.md`、`README.zh-CN.md` 与 `docs/LANGUAGE_GUIDE.md` 示例。
   - 新增 `tests/readme_examples.rs`，自动提取并验证/运行 `README.md` 与 `README.zh-CN.md` 中全部 Rattle 代码块（默认与 `-O` 双模式）。

@@ -19,9 +19,9 @@
 - **多整数位宽与硬件 IEEE-754 `f64`**：
   - 支持定宽整数 `u8`、`i32`、`u32`、`i64`、`usize`（验证器内建位宽范围不变式，后端精确执行截断与符号/零扩展）。
   - 支持硬件 IEEE-754 `f64` 字面量（含科学计数法）、四则运算、比较、显式 `as` 转换、`print_f64` / `println_f64` 与 `assert_approx_f64(a, b, eps)`。
-- **堆容器与完整 POSIX 系统标准库（全部 11 个 `std::*` 模块）**：
+- **堆容器与完整 POSIX 系统标准库（全部 12 个 `std::*` 模块）**：
   - 基于紧凑布局 `HeapPtr<T>` 实现的堆容器：`std::vec::Vec<T>`、`std::string::String` 以及开放寻址哈希表 `std::map::{HashMapI64<V>, StrMap<V>}`。
-  - 跨 ARM64 与 x86-64（macOS & Linux）的完整 POSIX 系统库：`std::env`（命令行参数与环境变量）、`std::io`（`eprint_str`、`eprintln_str`、`read_line`）、`std::fs`（`write_string`、`read_to_string`、`exists`、`remove_file`）与 IPv4 TCP `std::net`（`TcpListener`、`TcpStream`）。
+  - 跨 ARM64 与 x86-64（macOS & Linux）的完整 POSIX 系统库：`std::env`（命令行参数与环境变量）、`std::io`（`eprint_str`、`eprintln_str`、`read_line`）、`std::fs`（`write_string`、`read_to_string`、`exists`、`remove_file`）、IPv4 TCP `std::net`（`TcpListener`、`TcpStream`）与 `std::process`（`exit`）。
   - 完整保留并向后兼容 v0.2.0 的 `std::option`、`std::math`、`std::mem`、`std::slice`。
 - **作用域感知借用检查与悬垂引用拦截**：
   - 静态拒绝返回指向局部变量的引用或切片（覆盖 `return`、尾表达式以及经由 `let` 别名、`if`、`match`、块透传的悬垂路径），同时允许对输入引用/切片参数进行重借用与子切片返回。

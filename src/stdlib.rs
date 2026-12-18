@@ -1315,6 +1315,19 @@ impl TcpListener {
 }
 "#;
 
+const STD_PROCESS: &str = r#"
+extern "C" {
+    fn __rt_exit(code: i32)
+        ensures { false };
+}
+
+pub fn exit(code: i32)
+    ensures { false }
+{
+    unsafe { __rt_exit(code); };
+}
+"#;
+
 pub fn get_std_module(name: &str) -> Option<&'static str> {
     match name {
         "option" => Some(STD_OPTION),
@@ -1328,6 +1341,7 @@ pub fn get_std_module(name: &str) -> Option<&'static str> {
         "io" => Some(STD_IO),
         "fs" => Some(STD_FS),
         "net" => Some(STD_NET),
+        "process" => Some(STD_PROCESS),
         _ => None,
     }
 }

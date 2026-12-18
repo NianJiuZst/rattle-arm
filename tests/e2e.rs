@@ -2429,3 +2429,65 @@ fn cross_module_diagnostics_report_defining_file_and_cert_d4() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn std_process_exit_codes_and_diverging_contract_d5() {
+    let src = r#"
+use std::env::args_count;
+use std::process::exit;
+
+fn div_or_exit(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        exit(7);
+    }
+    a / b
+}
+
+fn main() {
+    if args_count() > 1 {
+        exit(42);
+    }
+    println_i64(div_or_exit(20, 4));
+}
+"#;
+    for opt in [false, true] {
+        let (code, stdout, stderr) = run_source_native("d5_exit_ok", src, false, opt);
+        assert_eq!(code, 0, "opt={opt}, stderr: {stderr}");
+        assert_eq!(stdout, "5\n");
+
+        let path = unique_tmp("d5_exit_42", "rt");
+        let bin = unique_tmp("d5_exit_42_bin", "out");
+        std::fs::write(&path, src).expect("write d5_exit_42");
+        let mut cmd = Command::new(rattlec_bin());
+        cmd.args(["build"]).arg(&path).arg("-o").arg(&bin);
+        if opt {
+            cmd.arg("-O");
+        }
+        let build = cmd.output().expect("build d5_exit_42");
+        assert!(
+            build.status.success(),
+            "build failed (opt={opt}): {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = Command::new(&bin).arg("trigger").output().expect("run d5");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&bin);
+        assert_eq!(run.status.code(), Some(42), "opt={opt}");
+    }
+
+    // Confirm `div_or_exit` eliminated its div-by-zero check via `exit`'s `ensures { false }`.
+    let path = unique_tmp("d5_div_elim", "rt");
+    std::fs::write(&path, src).expect("write d5_div_elim");
+    let chk = Command::new(rattlec_bin())
+        .arg("check")
+        .arg(&path)
+        .output()
+        .expect("check d5");
+    let _ = std::fs::remove_file(&path);
+    assert!(chk.status.success());
+    let stdout = String::from_utf8_lossy(&chk.stdout);
+    assert!(
+        stdout.contains("fn div_or_exit") && stdout.contains("1 div checks eliminated"),
+        "expected div check eliminated after exit(7):\n{stdout}"
+    );
+}

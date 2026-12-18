@@ -634,6 +634,9 @@ POSIX IPv4 TCP networking (`"localhost"` maps to `"127.0.0.1"`; `SO_NOSIGPIPE` o
   - `read_string(&self, max_bytes: usize) -> String`
   - `close(&mut self)` (idempotent)
 
+#### `std::process`
+- `exit(code: i32)` (terminates the process immediately with `code`; carries `ensures { false }` so callers can rely on unreachable paths after `exit(...)` during verification)
+
 ### 6.5 Built-in I/O and Container Intrinsics
 
 Always available in every module without `use`:
