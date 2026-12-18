@@ -112,7 +112,7 @@ impl<T, E> Result<T, E> {
 "#;
 
 pub const STD_MATH: &str = r#"
-use std::option::OptionI64;
+use std::option::{OptionI64, OptionUsize};
 
 #[total]
 pub fn abs_i64(x: i64) -> i64
@@ -174,6 +174,140 @@ pub fn checked_div_i64(a: i64, b: i64) -> OptionI64 {
         OptionI64::None
     } else {
         OptionI64::Some(a / b)
+    }
+}
+
+#[total]
+pub fn checked_add_i64(a: i64, b: i64) -> OptionI64
+    ensures {
+        match result {
+            OptionI64::Some(v) => v == a + b,
+            OptionI64::None => a + b > 9223372036854775807 || a + b < -9223372036854775808,
+        }
+    }
+{
+    if (b > 0 && a > 9223372036854775807 - b) || (b < 0 && a < -9223372036854775808 - b) {
+        OptionI64::None
+    } else {
+        OptionI64::Some(a + b)
+    }
+}
+
+#[total]
+pub fn checked_sub_i64(a: i64, b: i64) -> OptionI64
+    ensures {
+        match result {
+            OptionI64::Some(v) => v == a - b,
+            OptionI64::None => a - b > 9223372036854775807 || a - b < -9223372036854775808,
+        }
+    }
+{
+    if (b < 0 && a > 9223372036854775807 + b) || (b > 0 && a < -9223372036854775808 + b) {
+        OptionI64::None
+    } else {
+        OptionI64::Some(a - b)
+    }
+}
+
+#[total]
+pub fn checked_mul_i64(a: i64, b: i64) -> OptionI64
+    ensures {
+        (a == 0 || b == 0) ==> match result {
+            OptionI64::Some(v) => v == 0,
+            OptionI64::None => false,
+        }
+    }
+{
+    if a == 0 || b == 0 {
+        return OptionI64::Some(0);
+    }
+    if a > 0 && b > 0 {
+        if a > 9223372036854775807 / b {
+            return OptionI64::None;
+        }
+        return OptionI64::Some(a * b);
+    }
+    if a > 0 && b < 0 {
+        if b < -9223372036854775808 / a {
+            return OptionI64::None;
+        }
+        return OptionI64::Some(a * b);
+    }
+    if a < 0 && b > 0 {
+        if a < -9223372036854775808 / b {
+            return OptionI64::None;
+        }
+        return OptionI64::Some(a * b);
+    }
+    if a < 9223372036854775807 / b {
+        return OptionI64::None;
+    }
+    OptionI64::Some(a * b)
+}
+
+#[total]
+pub fn saturating_add_i64(a: i64, b: i64) -> i64
+    ensures {
+        (a + b > 9223372036854775807 ==> result == 9223372036854775807)
+            && (a + b < -9223372036854775808 ==> result == -9223372036854775808)
+            && (a + b >= -9223372036854775808 && a + b <= 9223372036854775807 ==> result == a + b)
+    }
+{
+    if b > 0 && a > 9223372036854775807 - b {
+        9223372036854775807
+    } else if b < 0 && a < -9223372036854775808 - b {
+        -9223372036854775808
+    } else {
+        a + b
+    }
+}
+
+#[total]
+pub fn saturating_sub_i64(a: i64, b: i64) -> i64
+    ensures {
+        (a - b > 9223372036854775807 ==> result == 9223372036854775807)
+            && (a - b < -9223372036854775808 ==> result == -9223372036854775808)
+            && (a - b >= -9223372036854775808 && a - b <= 9223372036854775807 ==> result == a - b)
+    }
+{
+    if b < 0 && a > 9223372036854775807 + b {
+        9223372036854775807
+    } else if b > 0 && a < -9223372036854775808 + b {
+        -9223372036854775808
+    } else {
+        a - b
+    }
+}
+
+#[total]
+pub fn checked_add_usize(a: usize, b: usize) -> OptionUsize
+    ensures {
+        match result {
+            OptionUsize::Some(v) => v == a + b,
+            OptionUsize::None => a + b > 18446744073709551615,
+        }
+    }
+{
+    if a > 18446744073709551615 - b {
+        OptionUsize::None
+    } else {
+        OptionUsize::Some(a + b)
+    }
+}
+
+#[total]
+pub fn checked_sub_usize(a: usize, b: usize) -> OptionUsize
+    ensures {
+        match result {
+            OptionUsize::Some(v) => v == a - b,
+            OptionUsize::None => a < b,
+        }
+    }
+{
+    if a < b {
+        OptionUsize::None
+    } else {
+        OptionUsize::Some(a - b)
     }
 }
 "#;
@@ -460,6 +594,8 @@ impl<T> Vec<T> {
 "#;
 
 pub const STD_STRING: &str = r#"
+use std::option::{OptionI64, OptionUsize};
+
 extern "C" {
     fn __rt_alloc(bytes: usize) -> HeapPtr<u8>;
     fn __rt_realloc(ptr: HeapPtr<u8>, new_bytes: usize) -> HeapPtr<u8>;
@@ -469,6 +605,7 @@ extern "C" {
     fn __rt_str_eq(a: HeapPtr<u8>, alen: usize, b: HeapPtr<u8>, blen: usize) -> i64;
     fn __rt_str_hash(p: HeapPtr<u8>, len: usize) -> usize;
     fn __rt_i64_format(v: i64, buf: HeapPtr<u8>, cap: usize) -> usize;
+    fn __rt_usize_format(v: usize, buf: HeapPtr<u8>, cap: usize) -> usize;
 }
 
 pub struct String {
@@ -582,6 +719,16 @@ impl String {
         unsafe { __rt_free(tmp); };
     }
 
+    pub fn push_usize(&mut self, v: usize) {
+        let tmp = unsafe { __rt_alloc(32) };
+        let n = unsafe { __rt_usize_format(v, tmp, 32) };
+        if n > 0 {
+            let s = unsafe { str_from_raw(tmp, n) };
+            self.push_str(s);
+        }
+        unsafe { __rt_free(tmp); };
+    }
+
     #[total]
     pub fn byte_at(&self, i: usize) -> u8
         requires { i < self.len }
@@ -601,6 +748,60 @@ impl String {
         let op = unsafe { str_ptr(other) };
         let rc = unsafe { __rt_str_eq(self.ptr, self.len, op, len(other)) };
         rc != 0
+    }
+
+    #[total]
+    pub fn starts_with(&self, prefix: str) -> bool {
+        let plen = len(prefix);
+        if plen > self.len {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < plen
+            invariant { i <= plen && plen <= self.len }
+            decreases { plen - i }
+        {
+            if self.byte_at(i) != str_byte_at(prefix, i) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    #[total]
+    pub fn ends_with(&self, suffix: str) -> bool {
+        let slen = len(suffix);
+        if slen > self.len {
+            return false;
+        }
+        let off = self.len - slen;
+        let mut i: usize = 0;
+        while i < slen
+            invariant { i <= slen && off + slen == self.len }
+            decreases { slen - i }
+        {
+            if self.byte_at(off + i) != str_byte_at(suffix, i) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    #[total]
+    pub fn find_byte(&self, b: u8) -> OptionUsize {
+        let mut i: usize = 0;
+        while i < self.len
+            invariant { i <= self.len }
+            decreases { self.len - i }
+        {
+            if self.byte_at(i) == b {
+                return OptionUsize::Some(i);
+            }
+            i += 1;
+        }
+        OptionUsize::None
     }
 
     pub fn hash(&self) -> usize {
@@ -633,6 +834,93 @@ pub fn str_byte_at(s: str, i: usize) -> u8
 {
     let p = unsafe { str_ptr(s) };
     unsafe { heap_read::<u8>(p, i) }
+}
+
+pub fn str_eq(a: str, b: str) -> bool {
+    let ap = unsafe { str_ptr(a) };
+    let bp = unsafe { str_ptr(b) };
+    let rc = unsafe { __rt_str_eq(ap, len(a), bp, len(b)) };
+    rc != 0
+}
+
+#[total]
+pub fn parse_i64(s: str) -> OptionI64 {
+    let n = len(s);
+    if n == 0 {
+        return OptionI64::None;
+    }
+    let first = str_byte_at(s, 0);
+    let mut neg = false;
+    let mut idx: usize = 0;
+    if first == b'-' {
+        neg = true;
+        idx = 1;
+    } else if first == b'+' {
+        idx = 1;
+    }
+    if idx == n {
+        return OptionI64::None;
+    }
+    let limit: usize = if neg {
+        9223372036854775808
+    } else {
+        9223372036854775807
+    };
+    let limit_div10: usize = limit / 10;
+    let limit_rem10: usize = limit % 10;
+    let mut acc: usize = 0;
+    while idx < n
+        invariant { idx <= n }
+        decreases { n - idx }
+    {
+        let b = str_byte_at(s, idx);
+        if b < b'0' || b > b'9' {
+            return OptionI64::None;
+        }
+        let digit: usize = (b - b'0') as usize;
+        if acc > limit_div10 || (acc == limit_div10 && digit > limit_rem10) {
+            return OptionI64::None;
+        }
+        acc = acc * 10 + digit;
+        idx += 1;
+    }
+    if neg {
+        if acc == 9223372036854775808 {
+            OptionI64::Some(-9223372036854775807 - 1)
+        } else {
+            OptionI64::Some(-(acc as i64))
+        }
+    } else {
+        OptionI64::Some(acc as i64)
+    }
+}
+
+#[total]
+pub fn parse_usize(s: str) -> OptionUsize {
+    let n = len(s);
+    if n == 0 {
+        return OptionUsize::None;
+    }
+    let limit_div10: usize = 1844674407370955161;
+    let limit_rem10: usize = 5;
+    let mut acc: usize = 0;
+    let mut idx: usize = 0;
+    while idx < n
+        invariant { idx <= n }
+        decreases { n - idx }
+    {
+        let b = str_byte_at(s, idx);
+        if b < b'0' || b > b'9' {
+            return OptionUsize::None;
+        }
+        let digit: usize = (b - b'0') as usize;
+        if acc > limit_div10 || (acc == limit_div10 && digit > limit_rem10) {
+            return OptionUsize::None;
+        }
+        acc = acc * 10 + digit;
+        idx += 1;
+    }
+    OptionUsize::Some(acc)
 }
 "#;
 
@@ -1151,6 +1439,10 @@ pub fn get_var(key: str) -> Option<String> {
     let s = unsafe { str_from_raw(vptr, vlen) };
     Option::<String>::Some(String::from_str(s))
 }
+
+pub fn var(name: str) -> Option<String> {
+    get_var(name)
+}
 "#;
 
 pub const STD_IO: &str = r#"
@@ -1438,6 +1730,21 @@ pub fn exit(code: i32)
 }
 "#;
 
+const STD_TIME: &str = r#"
+extern "C" {
+    fn __rt_monotonic_ms() -> i64;
+    fn __rt_sleep_ms(ms: i64);
+}
+
+pub fn monotonic_ms() -> i64 {
+    unsafe { __rt_monotonic_ms() }
+}
+
+pub fn sleep_ms(ms: i64) {
+    unsafe { __rt_sleep_ms(ms); };
+}
+"#;
+
 pub fn get_std_module(name: &str) -> Option<&'static str> {
     match name {
         "option" => Some(STD_OPTION),
@@ -1452,6 +1759,7 @@ pub fn get_std_module(name: &str) -> Option<&'static str> {
         "fs" => Some(STD_FS),
         "net" => Some(STD_NET),
         "process" => Some(STD_PROCESS),
+        "time" => Some(STD_TIME),
         _ => None,
     }
 }

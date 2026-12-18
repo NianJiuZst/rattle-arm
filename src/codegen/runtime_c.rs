@@ -22,6 +22,7 @@ pub const RT_RUNTIME_C: &str = r#"#if !defined(__APPLE__) && !defined(_POSIX_C_S
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ============================================================================
@@ -263,6 +264,18 @@ uint64_t __rt_str_hash(const uint8_t *p, uint64_t len) {
 uint64_t __rt_i64_format(int64_t v, uint8_t *buf, uint64_t cap) {
     char tmp[32];
     int n = snprintf(tmp, sizeof(tmp), "%" PRId64, v);
+    if (n <= 0 || buf == NULL || cap == 0) {
+        return 0;
+    }
+    uint64_t len = (uint64_t)n;
+    uint64_t out_len = (len < cap) ? len : cap;
+    memcpy(buf, tmp, (size_t)out_len);
+    return out_len;
+}
+
+uint64_t __rt_usize_format(uint64_t v, uint8_t *buf, uint64_t cap) {
+    char tmp[32];
+    int n = snprintf(tmp, sizeof(tmp), "%" PRIu64, v);
     if (n <= 0 || buf == NULL || cap == 0) {
         return 0;
     }
@@ -740,5 +753,30 @@ int64_t __rt_tcp_set_timeout_ms(int64_t fd, int64_t is_send, int64_t ms) {
     tv.tv_usec = (suseconds_t)((ms % 1000) * 1000);
     int opt = is_send ? SO_SNDTIMEO : SO_RCVTIMEO;
     return setsockopt((int)fd, SOL_SOCKET, opt, &tv, (socklen_t)sizeof(tv)) == 0 ? 1 : 0;
+}
+
+/* ============================================================================
+ * Time (std::time, POSIX monotonic clock & sleep)
+ * ============================================================================ */
+
+int64_t __rt_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec * INT64_C(1000) + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+void __rt_sleep_ms(int64_t ms) {
+    if (ms <= 0) {
+        return;
+    }
+    struct timespec req;
+    struct timespec rem;
+    req.tv_sec = (time_t)(ms / 1000);
+    req.tv_nsec = (long)((ms % 1000) * 1000000LL);
+    while (nanosleep(&req, &rem) == -1 && errno == EINTR) {
+        req = rem;
+    }
 }
 "#;

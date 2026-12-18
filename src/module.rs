@@ -233,7 +233,7 @@ impl ModuleLoader {
                 DiagStage::Parser,
                 Some(span),
                 format!(
-                    "unknown standard library module 'std::{name}' (available: std::math, std::slice, std::mem, std::option, std::vec, std::string, std::map, std::env, std::io, std::fs, std::net, std::process)"
+                    "unknown standard library module 'std::{name}' (available: std::math, std::slice, std::mem, std::option, std::vec, std::string, std::map, std::env, std::io, std::fs, std::net, std::process, std::time)"
                 ),
             )
         })?;

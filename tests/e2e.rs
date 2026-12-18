@@ -3333,3 +3333,275 @@ fn main() {
         assert!(!ok, "expected rejection for byte literal case '{label}'");
     }
 }
+
+#[test]
+fn round6_stdlib_string_math_env_time_e2e() {
+    let src = r#"use std::env::{get_var, var};
+use std::math::{
+    checked_add_i64, checked_add_usize, checked_mul_i64, checked_sub_i64, checked_sub_usize,
+    saturating_add_i64, saturating_sub_i64,
+};
+use std::option::{Option, OptionI64, OptionUsize};
+use std::process::exit;
+use std::string::{String, parse_i64, parse_usize, str_eq};
+use std::time::{monotonic_ms, sleep_ms};
+
+const I64_MIN: i64 = -9223372036854775808;
+const I64_MAX: i64 = 9223372036854775807;
+const U64_MAX: usize = 18446744073709551615;
+
+fn expect_true(cond: bool, code: i32) {
+    if !cond {
+        exit(code);
+    }
+}
+
+fn assert_opt_i64_some(o: OptionI64, want: i64, code: i32) {
+    match o {
+        OptionI64::Some(v) => expect_true(v == want, code),
+        OptionI64::None => exit(code),
+    }
+}
+
+fn assert_opt_i64_none(o: OptionI64, code: i32) {
+    match o {
+        OptionI64::Some(_v) => exit(code),
+        OptionI64::None => {}
+    }
+}
+
+fn assert_opt_usize_some(o: OptionUsize, want: usize, code: i32) {
+    match o {
+        OptionUsize::Some(v) => expect_true(v == want, code),
+        OptionUsize::None => exit(code),
+    }
+}
+
+fn assert_opt_usize_none(o: OptionUsize, code: i32) {
+    match o {
+        OptionUsize::Some(_v) => exit(code),
+        OptionUsize::None => {}
+    }
+}
+
+fn check_env_label(name: str, expected_mode: i64, expected_val: str, code: i32) {
+    let v = var(name);
+    let gv = get_var(name);
+    match v {
+        Option::<String>::None => {
+            expect_true(expected_mode == 0 && !gv.is_some(), code);
+        }
+        Option::<String>::Some(s) => {
+            expect_true(expected_mode == 1 && s.eq_str(expected_val), code);
+            let mut s_owned = s;
+            s_owned.free();
+            match gv {
+                Option::<String>::Some(gs) => {
+                    expect_true(gs.eq_str(expected_val), code);
+                    let mut gs_owned = gs;
+                    gs_owned.free();
+                }
+                Option::<String>::None => exit(code),
+            }
+        }
+    }
+}
+
+// Verify callers can discharge static proof obligations using std::math contracts.
+#[total]
+fn prove_math_contracts(a: i64, b: i64, u: usize, v: usize) {
+    if b > 0 && a <= I64_MAX - b {
+        let r = saturating_add_i64(a, b);
+        assert { r == a + b };
+    }
+    if b > 0 && a > I64_MAX - b {
+        let r = saturating_add_i64(a, b);
+        assert { r == I64_MAX };
+    }
+    if v > 0 && u <= U64_MAX - v {
+        match checked_add_usize(u, v) {
+            OptionUsize::Some(sum) => {
+                assert { sum == u + v };
+            }
+            OptionUsize::None => {
+                assert { false };
+            }
+        }
+    }
+}
+
+fn main() {
+    prove_math_contracts(10, 20, 3, 4);
+
+    // std::string
+    expect_true(str_eq("", ""), 1);
+    expect_true(str_eq("hello", "hello"), 2);
+    expect_true(!str_eq("hello", "world"), 3);
+    expect_true(!str_eq("hello", "hell"), 4);
+
+    let mut s = String::from_str("hello, rattle!");
+    expect_true(s.eq_str("hello, rattle!"), 5);
+    expect_true(s.starts_with("") && s.starts_with("hello") && !s.starts_with("world"), 6);
+    expect_true(s.starts_with("hello, rattle!") && !s.starts_with("hello, rattle!x"), 7);
+    expect_true(s.ends_with("") && s.ends_with("rattle!") && !s.ends_with("rattle"), 8);
+    expect_true(s.ends_with("hello, rattle!") && !s.ends_with("xhello, rattle!"), 9);
+    assert_opt_usize_some(s.find_byte(b'h'), 0, 10);
+    assert_opt_usize_some(s.find_byte(b','), 5, 11);
+    assert_opt_usize_some(s.find_byte(b'!'), 13, 12);
+    assert_opt_usize_none(s.find_byte(b'z'), 13);
+    s.clear();
+    expect_true(s.starts_with("") && s.ends_with("") && !s.starts_with("a") && !s.ends_with("a"), 14);
+    assert_opt_usize_none(s.find_byte(b'a'), 15);
+    s.push_usize(0);
+    expect_true(s.eq_str("0"), 16);
+    s.clear();
+    s.push_usize(U64_MAX);
+    expect_true(s.eq_str("18446744073709551615"), 17);
+    s.free();
+
+    assert_opt_i64_some(parse_i64("0"), 0, 20);
+    assert_opt_i64_some(parse_i64("-0"), 0, 21);
+    assert_opt_i64_some(parse_i64("00"), 0, 22);
+    assert_opt_i64_some(parse_i64("+42"), 42, 23);
+    assert_opt_i64_some(parse_i64("-42"), -42, 24);
+    assert_opt_i64_some(parse_i64("9223372036854775807"), I64_MAX, 25);
+    assert_opt_i64_some(parse_i64("-9223372036854775808"), I64_MIN, 26);
+    assert_opt_i64_none(parse_i64("9223372036854775808"), 27);
+    assert_opt_i64_none(parse_i64("-9223372036854775809"), 28);
+    assert_opt_i64_none(parse_i64(""), 29);
+    assert_opt_i64_none(parse_i64("+"), 30);
+    assert_opt_i64_none(parse_i64("-"), 31);
+    assert_opt_i64_none(parse_i64(" 1"), 32);
+    assert_opt_i64_none(parse_i64("1 "), 33);
+    assert_opt_i64_none(parse_i64("12a"), 34);
+    assert_opt_i64_none(parse_i64("++1"), 35);
+
+    assert_opt_usize_some(parse_usize("0"), 0, 40);
+    assert_opt_usize_some(parse_usize("00"), 0, 41);
+    assert_opt_usize_some(parse_usize("42"), 42, 42);
+    assert_opt_usize_some(parse_usize("18446744073709551615"), U64_MAX, 43);
+    assert_opt_usize_none(parse_usize("18446744073709551616"), 44);
+    assert_opt_usize_none(parse_usize("+1"), 45);
+    assert_opt_usize_none(parse_usize("-1"), 46);
+    assert_opt_usize_none(parse_usize(""), 47);
+    assert_opt_usize_none(parse_usize(" 1"), 48);
+    assert_opt_usize_none(parse_usize("1 "), 49);
+    assert_opt_usize_none(parse_usize("1a"), 50);
+
+    // std::math
+    assert_opt_i64_some(checked_add_i64(0, 0), 0, 60);
+    assert_opt_i64_some(checked_add_i64(I64_MAX, 0), I64_MAX, 61);
+    assert_opt_i64_some(checked_add_i64(I64_MAX, -1), I64_MAX - 1, 62);
+    assert_opt_i64_none(checked_add_i64(I64_MAX, 1), 63);
+    assert_opt_i64_some(checked_add_i64(I64_MIN, 0), I64_MIN, 64);
+    assert_opt_i64_some(checked_add_i64(I64_MIN, 1), I64_MIN + 1, 65);
+    assert_opt_i64_none(checked_add_i64(I64_MIN, -1), 66);
+    assert_opt_i64_some(checked_add_i64(I64_MIN, I64_MAX), -1, 67);
+
+    assert_opt_i64_some(checked_sub_i64(0, 0), 0, 70);
+    assert_opt_i64_some(checked_sub_i64(I64_MIN, 0), I64_MIN, 71);
+    assert_opt_i64_some(checked_sub_i64(I64_MIN, -1), I64_MIN + 1, 72);
+    assert_opt_i64_none(checked_sub_i64(I64_MIN, 1), 73);
+    assert_opt_i64_some(checked_sub_i64(I64_MAX, 0), I64_MAX, 74);
+    assert_opt_i64_none(checked_sub_i64(I64_MAX, -1), 75);
+    assert_opt_i64_none(checked_sub_i64(0, I64_MIN), 76);
+    assert_opt_i64_some(checked_sub_i64(-1, I64_MAX), I64_MIN, 77);
+    assert_opt_i64_none(checked_sub_i64(-2, I64_MAX), 78);
+
+    assert_opt_i64_some(checked_mul_i64(0, I64_MIN), 0, 80);
+    assert_opt_i64_some(checked_mul_i64(I64_MIN, 0), 0, 81);
+    assert_opt_i64_some(checked_mul_i64(0, I64_MAX), 0, 82);
+    assert_opt_i64_some(checked_mul_i64(I64_MAX, 0), 0, 83);
+    assert_opt_i64_some(checked_mul_i64(I64_MIN, 1), I64_MIN, 84);
+    assert_opt_i64_some(checked_mul_i64(1, I64_MIN), I64_MIN, 85);
+    assert_opt_i64_some(checked_mul_i64(I64_MAX, 1), I64_MAX, 86);
+    assert_opt_i64_some(checked_mul_i64(1, I64_MAX), I64_MAX, 87);
+    assert_opt_i64_some(checked_mul_i64(I64_MAX, -1), -I64_MAX, 88);
+    assert_opt_i64_some(checked_mul_i64(-1, I64_MAX), -I64_MAX, 89);
+    assert_opt_i64_none(checked_mul_i64(I64_MIN, -1), 90);
+    assert_opt_i64_none(checked_mul_i64(-1, I64_MIN), 91);
+    assert_opt_i64_none(checked_mul_i64(I64_MIN, I64_MIN), 92);
+    assert_opt_i64_none(checked_mul_i64(I64_MAX, I64_MAX), 93);
+    assert_opt_i64_none(checked_mul_i64(I64_MAX, 2), 94);
+    assert_opt_i64_none(checked_mul_i64(4611686018427387904, 2), 95);
+    assert_opt_i64_some(checked_mul_i64(4611686018427387904, -2), I64_MIN, 96);
+    assert_opt_i64_some(checked_mul_i64(-6, 7), -42, 97);
+    assert_opt_i64_some(checked_mul_i64(-6, -7), 42, 98);
+
+    expect_true(saturating_add_i64(I64_MAX, 1) == I64_MAX, 100);
+    expect_true(saturating_add_i64(I64_MAX, I64_MAX) == I64_MAX, 101);
+    expect_true(saturating_add_i64(I64_MIN, -1) == I64_MIN, 102);
+    expect_true(saturating_add_i64(I64_MIN, I64_MIN) == I64_MIN, 103);
+    expect_true(saturating_add_i64(10, -3) == 7, 104);
+
+    expect_true(saturating_sub_i64(I64_MIN, 1) == I64_MIN, 110);
+    expect_true(saturating_sub_i64(I64_MIN, I64_MAX) == I64_MIN, 111);
+    expect_true(saturating_sub_i64(I64_MAX, -1) == I64_MAX, 112);
+    expect_true(saturating_sub_i64(0, I64_MIN) == I64_MAX, 113);
+    expect_true(saturating_sub_i64(10, 3) == 7, 114);
+
+    assert_opt_usize_some(checked_add_usize(0, 0), 0, 120);
+    assert_opt_usize_some(checked_add_usize(U64_MAX, 0), U64_MAX, 121);
+    assert_opt_usize_none(checked_add_usize(U64_MAX, 1), 122);
+    assert_opt_usize_none(checked_add_usize(U64_MAX, U64_MAX), 123);
+    assert_opt_usize_some(checked_sub_usize(0, 0), 0, 124);
+    assert_opt_usize_some(checked_sub_usize(U64_MAX, U64_MAX), 0, 125);
+    assert_opt_usize_some(checked_sub_usize(U64_MAX, 1), U64_MAX - 1, 126);
+    assert_opt_usize_none(checked_sub_usize(0, 1), 127);
+    assert_opt_usize_none(checked_sub_usize(1, U64_MAX), 128);
+
+    // std::env
+    check_env_label("RATTLE_R6_UNSET", 0, "", 130);
+    check_env_label("RATTLE_R6_EMPTY", 1, "", 131);
+    check_env_label("RATTLE_R6_VAL", 1, "hello-r6", 132);
+
+    // std::time
+    let t0 = monotonic_ms();
+    sleep_ms(-10);
+    sleep_ms(0);
+    let t1 = monotonic_ms();
+    expect_true(t1 >= t0, 140);
+    sleep_ms(25);
+    let t2 = monotonic_ms();
+    expect_true(t2 >= t1 && t2 - t1 >= 15, 141);
+
+    println_i64(42);
+}
+"#;
+
+    let src_path = unique_tmp("round6_stdlib", "rt");
+    std::fs::write(&src_path, src).expect("write round6_stdlib.rt");
+
+    for opt in [false, true] {
+        let bin_path = unique_tmp(if opt { "round6_stdlib_opt" } else { "round6_stdlib_def" }, "bin");
+        let mut build = Command::new(rattlec_bin());
+        build.arg("build");
+        if opt {
+            build.arg("-O");
+        }
+        build.arg(&src_path).arg("-o").arg(&bin_path);
+        let bout = build.output().expect("build round6_stdlib");
+        assert!(
+            bout.status.success(),
+            "build failed (opt={opt}):\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&bout.stdout),
+            String::from_utf8_lossy(&bout.stderr)
+        );
+        let run = Command::new(&bin_path)
+            .env_remove("RATTLE_R6_UNSET")
+            .env("RATTLE_R6_EMPTY", "")
+            .env("RATTLE_R6_VAL", "hello-r6")
+            .output()
+            .expect("run round6_stdlib");
+        let _ = std::fs::remove_file(&bin_path);
+        assert_eq!(
+            run.status.code(),
+            Some(0),
+            "runtime failed (opt={opt}), stderr:\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "42\n");
+    }
+
+    let _ = std::fs::remove_file(&src_path);
+}
