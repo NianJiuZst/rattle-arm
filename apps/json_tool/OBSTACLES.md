@@ -19,19 +19,18 @@ Encountered while implementing, formally verifying, compiling (default and `-O`)
 (Already tracked with minimal repros under `apps/csv_stats/repros/` — no duplicate repros added.)
 
 - **Cross-module verify error spans (`#D4`)**: **RESOLVED** in `94b0c52` — diagnostics in `value::JsonDoc::push_string` and `parser::parse_array` now report `src/value.rt` and `src/parser.rt` directly.
-- **Method calls in contracts (`#D1`)**: **RESOLVED** for `self`, params, and locals (`self.strings.len()`, `ls.len()`, `s.len()`, `seg.len()`, `src_items.len()`, `src_members.len()`). **New gap found**: `result.nodes.len()` inside `JsonDoc::new`'s `ensures` fails with `error[typeck]: undefined variable 'result'` — isolated in `apps/csv_stats/repros/result_field_method_in_ensures.rt`.
+- **Method calls in contracts (`#D1` & `#D11`) + Field visibility (`#D10`)**: **RESOLVED** in `b685b0e` — `result.nodes.len()` / `result.items.len()` / `result.members.len()` / `result.strings.len()` now verify cleanly in `JsonDoc::new`, and `FieldDef.is_pub` is enforced across modules.
 - **No `std::process::exit` (`#D5`)**: **RESOLVED** in `94b0c52` — `src/main.rt` now uses `use std::process::exit;`. The entire `apps/json_tool/` package has **0 `unsafe`**, **0 app-level FFI**, and **0 `assume`**.
 
 ---
 
-## 3. New Stdlib & Language Ergonomics Observations
+## 3. Stdlib & Language Ergonomics Notes (Updated on `b685b0e`)
 
-### 3.1 No safe byte read on `str` (`str_byte_at`) or slice comparison
-- Without `unsafe { str_ptr(lit); heap_read::<u8>(...) }`, matching keywords (`"true"`, `"false"`, `"null"`) in `parser::match_literal` allocates a temporary `String::from_str(lit)` and frees it on each keyword token.
-- Adding a safe built-in/stdlib `str_byte_at(s: str, i: usize) -> u8` (`requires { i < len(s) }`) or `str_starts_with_at(s: str, offset: usize, prefix: str) -> bool` would remove those temporary allocations cleanly.
+### 3.1 `std::string::str_byte_at` — **RESOLVED**
+- `parser::match_literal` now uses safe, zero-allocation `std::string::str_byte_at(lit, i)` instead of allocating a temporary `String::from_str(lit)` per keyword.
 
-### 3.2 `std::string::String::push_str` copies byte-by-byte instead of `__rt_memcpy`
-- `String::from_str` (`src/stdlib.rs:497`) uses `__rt_memcpy`, whereas `String::push_str` (`src/stdlib.rs:552-556`) loops calling `heap_read::<u8>` + `heap_write::<u8>` per byte. Switching `push_str` to `__rt_memcpy` would speed up string assembly in formatters and builders.
+### 3.2 `std::string::String::push_str` memcpy — **RESOLVED**
+- `String::push_str` now uses overflow-checked `__rt_memcpy_at` instead of a byte-by-byte loop (`b685b0e`).
 
 ### 3.3 No `char` or byte literals (`b'"'`, `b'{'`)
 - Byte constants (`B_QUOTE = 34`, `B_LBRACE = 123`, surrogate bounds `55296..=56319`, etc.) are expressed as decimal `u8`/`usize` integers.

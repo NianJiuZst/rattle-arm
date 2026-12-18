@@ -168,6 +168,5 @@ anomalies: 6
 
 ## Safety & Zero-FFI Status
 
-- Upgraded in Round 2 to use `std::process::exit`, grouped `use` imports, pure `.len()` method calls in contracts (`self`, params, locals, and invariants), `if`-branch `Vec::set` inside `accumulate_row` (`#D2`), and direct `break;` in `analyze_csv` (`#D3`).
+- Upgraded to use `std::process::exit`, grouped `use` imports, pure `.len()` method calls in all contracts (including `result.*.len()` under `#D10`/`#D11`), `if`-branch `Vec::set` inside `accumulate_row` (`#D2`), and direct `break;` in `analyze_csv` (`#D3`).
 - Contains **zero `unsafe`**, **zero `extern "C"`**, **zero `assume`**, and **zero `--unproved`** across the entire package.
-- Note: `CsvStats::new` and `analyze_csv` temporarily keep `result.*.len` in `ensures` due to `repros/result_field_method_in_ensures.rt` (`result.v.len()` hits `undefined variable 'result'` in `typeck`).

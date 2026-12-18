@@ -108,6 +108,5 @@ Object keys are **not** counted as `strings` values; `total_values` equals the s
 
 ## Safety & Zero-FFI Status
 
-- Upgraded in Round 2 to use `std::process::exit` and pure `.len()` method calls in contracts across `src/value.rt`, `src/parser.rt`, and `src/format.rt`.
+- Upgraded to use `std::process::exit`, pure `.len()` method calls in all contracts (including `result.*.len()` under `#D10`/`#D11`), and safe zero-allocation `std::string::str_byte_at` in `parser::match_literal`.
 - Contains **zero `unsafe`**, **zero `extern "C"`**, **zero `assume`**, and **zero `--unproved`** across the entire package.
-- Note: `JsonDoc::new` temporarily keeps `result.*.len` in `ensures` due to `apps/csv_stats/repros/result_field_method_in_ensures.rt` (`result.v.len()` fails with `undefined variable 'result'` in `typeck`).

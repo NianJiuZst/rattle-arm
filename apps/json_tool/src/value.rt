@@ -38,10 +38,10 @@ pub struct JsonDoc {
 impl JsonDoc {
     pub fn new() -> JsonDoc
         ensures {
-            result.nodes.len == 0
-                && result.items.len == 0
-                && result.members.len == 0
-                && result.strings.len == 0
+            result.nodes.len() == 0
+                && result.items.len() == 0
+                && result.members.len() == 0
+                && result.strings.len() == 0
         }
     {
         JsonDoc {

@@ -8,7 +8,7 @@
 // - Reports 1-based `line:col` where `col` is the 1-based byte offset on the line
 //   and `line` increments on `\n` (`\r\n` counts as one line break).
 
-use std::string::String;
+use std::string::{String, str_byte_at};
 use std::vec::Vec;
 use value::{
     JsonDoc, JsonMember, JsonNode, VAL_ARRAY, VAL_BOOL, VAL_NULL, VAL_NUMBER, VAL_OBJECT,
@@ -280,23 +280,19 @@ fn parse_string_value(src: &String, st: &mut ParserState, err: &mut ParseError, 
 
 fn match_literal(src: &String, st: &mut ParserState, lit: str) -> bool {
     let n = src.len();
-    let mut ls = String::from_str(lit);
-    let m = ls.len();
+    let m = len(lit);
     if n < m || st.pos > n - m {
-        ls.free();
         return false;
     }
     let mut i: usize = 0;
     while i < m
-        invariant { i <= m && ls.len() == m }
+        invariant { i <= m && st.pos <= n - m && n == src.len() }
     {
-        if src.byte_at(st.pos + i) != ls.byte_at(i) {
-            ls.free();
+        if src.byte_at(st.pos + i) != str_byte_at(lit, i) {
             return false;
         }
         i += 1;
     }
-    ls.free();
     st.pos += m;
     st.col += m;
     true

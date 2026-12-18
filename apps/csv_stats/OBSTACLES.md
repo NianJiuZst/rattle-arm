@@ -92,7 +92,7 @@ Encountered while building, formally verifying, compiling (default and `-O`), an
 ## 4. Round 2 Loop-Closure Status (on `94b0c52`)
 
 - **RESOLVED — `1.1` Cross-module verify spans (`#D4`)**: Verified diagnostics now accurately point to `src/parser.rt` and `src/value.rt`.
-- **RESOLVED (partial) — `1.2` Method calls in contracts (`#D1`)**: `.len()` now works in `requires`, `ensures`, and `invariant` for `self`, params, and locals (`self.headers.len()`, `stats.empty_counts.len()`, `row_empty.len()`). **New gap found**: calling a method on a field of `result` inside `ensures` (e.g. `result.v.len()`) fails with `error[typeck]: undefined variable 'result'` — isolated in `repros/result_field_method_in_ensures.rt`.
+- **RESOLVED — `1.2` Method calls in contracts (`#D1` & `#D11`) + Field visibility (`#D10`)**: `.len()` now works in `requires`, `ensures`, and `invariant` for `self`, params, locals, and `result` fields (`result.headers.len()`, `result.empty_counts.len()`, `result.anomalies.len()`), and `b685b0e` enforces `FieldDef.is_pub` across modules. (Historical repro preserved in `repros/result_field_method_in_ensures.rt`.)
 - **RESOLVED — `1.3` `&mut` call in one-sided `if` inside loop (`#D2`)**: `accumulate_row` now uses `if row_empty.at(col) == 1 { ... empty_counts.set(...); }` directly.
 - **RESOLVED — `1.4` `break;` drops loop invariant (`#D3`)**: `analyze_csv` now uses direct `break;` on `RECORD_UNCLOSED_QUOTE` instead of `hit_eof_error`.
 - **RESOLVED — `1.5` Grouped `use` syntax**: Adopted in `src/main.rt` (`use parser::{...};`, `use std::env::{...};`, `use std::io::{...};`).

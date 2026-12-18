@@ -38,7 +38,7 @@ pub struct CsvStats {
 
 impl CsvStats {
     pub fn new() -> CsvStats
-        ensures { result.headers.len == 0 && result.empty_counts.len == 0 && result.anomalies.len == 0 }
+        ensures { result.headers.len() == 0 && result.empty_counts.len() == 0 && result.anomalies.len() == 0 }
     {
         CsvStats {
             headers: Vec::<String>::new(),
@@ -287,7 +287,7 @@ fn accumulate_row(row_empty: &Vec<u8>, empty_counts: &mut Vec<usize>, col_count:
 }
 
 pub fn analyze_csv(data: &String) -> CsvStats
-    ensures { result.empty_counts.len == result.headers.len }
+    ensures { result.empty_counts.len() == result.headers.len() }
 {
     let mut stats = CsvStats::new();
     let n = data.len();
