@@ -66,7 +66,6 @@ Exit codes:
 ## Build & Test
 
 ```bash
-export PATH="/Users/maqianli/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"
 ./target/release/rattlec check apps/http_server
 ./target/release/rattlec test apps/http_server
 ./target/release/rattlec test apps/http_server -O

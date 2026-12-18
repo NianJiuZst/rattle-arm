@@ -56,4 +56,5 @@ jobs:
           bash apps/http_server/run_tests.sh
           bash apps/json_tool/run_tests.sh
           bash apps/kv_store/run_tests.sh
+          bash apps/rattle_lint/run_tests.sh
           bash apps/text_diff/run_tests.sh

@@ -8,9 +8,9 @@
 - **LSP 跳转定义与代码补全（`src/lsp.rs`、`src/stdlib.rs`、`tests/lsp_e2e.rs`）**：
   - 新增 `definitionProvider: true`（`textDocument/definition`），支持同文件与跨模块（外部 `.rt` 文件）的函数、结构体、枚举、变体、常量、`impl` 方法、模块及 `use` 导入跳转。
   - 新增 `completionProvider`（`textDocument/completion`，触发字符 `[".", ":"]`），提供关键字、基础类型、内建函数、当前作用域符号、全部 13 个 `std::*` 模块与解析后的公开导出、枚举变体/关联函数，以及基于接收者类型的 `.` 字段与方法补全（编辑中途语法未闭合时自动回退至 `last_good_ast`）。
-- **`rattlec test --filter <pattern>` 与全部 6 个应用 CI（`src/main.rs`、`src/lib.rs`、`src/mir.rs`、`.github/workflows/ci.yml`、`tests/cli_e2e.rs`）**：
+- **`rattlec test --filter <pattern>` 与全部 7 个应用 CI（`src/main.rs`、`src/lib.rs`、`src/mir.rs`、`.github/workflows/ci.yml`、`tests/cli_e2e.rs`）**：
   - 为 `rattlec test` 新增子串过滤 `--filter <pattern>`（保留既有公共 API 兼容性，新增 `compile_test_runner_filtered` / `build_test_executable_filtered`，匹配 0 项时清晰提示并正常退出 `0`）。
-  - 在 `.github/workflows/ci.yml` 中接入 `apps/text_diff/run_tests.sh`，在 3 平台矩阵上运行全部 6 个已验证应用测试套。
+  - 在 `.github/workflows/ci.yml` 中接入全部 7 个已验证应用（`csv_stats`、`expr_lang`、`http_server`、`json_tool`、`kv_store`、`rattle_lint`、`text_diff`），在 3 平台矩阵上原生运行。
 - **字节字面量（`u8`）（`src/lexer.rs`、`src/ast.rs`、`src/parser.rs`、`src/module.rs`、`src/generics.rs`、`src/typeck.rs`、`src/fmt.rs`）**：
   - 新增严格 `u8` 类型的字节字面量（`b'a'`、`\n`、`\r`、`\t`、`\0`、`\\`、`\'`、`"`、`\"` 与 `\xNN` 十六进制转义），支持 `const`、运行时表达式、`match` 模式、`for` 区间推导与契约，并在 `rattlec fmt` 中规范输出 `b'...'` 且修复注释扫描器遇到 `b'"'` 的边界。
   - 直接降级到既有 `MirExprKind::UsizeLit` / `MirPattern::UsizeLit`（无需改动 MIR/验证器/优化器/后端）；在词法阶段拒绝空、多字符、非 ASCII、未转义控制字符、非法转义、不完整 `\x` 及未闭合字面量。
@@ -23,6 +23,11 @@
   - 在 `ubuntu-latest`、`ubuntu-24.04-arm` 与 `macos-15` 上新增 `cargo test --release -- --nocapture`、`cargo build --release`，并原生执行全部 5 个已验证应用的 `apps/*/run_tests.sh` 差分测试套。
 
 ### 修复
+- **验证器、借用检查器、`#[total]` 终止性与证书深度加固（`src/verifier.rs`、`src/typeck.rs`、`src/cert.rs`）**：
+  - 引入 `SymVal::RefSubPlace` 追踪子位置可变引用根对象，并在循环、`match`、数组（`ArrayLit`/`ArrayRepeat`）、`&WrapMut`/`WrapMut` 函数调用及聚合体包裹 `RefParam` 中传递性 havoc 嵌套 `&mut` 目标，彻底封堵无需 `unsafe` 即可触发越界 `SIGSEGV` 的验证器漏洞（`S1`、`S2`）。
+  - 修复 `&mut *p` 重借用别名冲突（`S3`），递归拒绝通过结构体、枚举、数组及局部衍生 `str` 返回悬垂引用（`M1`），并为聚合体包裹借用（`M3`）与 `String::as_str()` 堆 UAF（`M2(a)`）补齐含词法 NLL 释放的活跃借用检查。
+  - 在 `typeck.rs` 与 `verifier.rs` 中基于 Tarjan 强连通分量（SCC）强制校验 `#[total]` 调用闭包与递归下降度量，拒绝无严格下降 `decreases` 的互递归及 `#[total]` 调用非 `#[total]` 函数，同时支持已证明严格下降的合法互递归（`S4`）。
+  - 在验证报告与 JSON 证书（`schema_version: "1.1"`）中显式暴露非 `std::*` 的 `unsafe_blocks`（`summary.user_unsafe_blocks_count`）及用户 `extern "C"` 未验证 `ensures` 契约，并将其状态标记为 `"proved_with_assumptions"`，杜绝静默上报 `"proved"`（`S5`）。
 - **`rattlec fmt` 注释与空行保留（`src/fmt.rs`）**：
   - 使用基于 `Span` 的 `TriviaCursor` 替代仅保留文件头注释的实现，幂等保留文件头、前置、行尾、契约/函数体之间、`else` 前、`match` 分支、嵌套 `/* ... */` 块注释、空块及文件末尾注释，并保留有意空行（连续 2 个及以上空行折叠为 1 个）（`#D6`）。
 - **短路 `&&` / `||` 右侧状态与控制流可靠性修复（`src/verifier.rs`）**：

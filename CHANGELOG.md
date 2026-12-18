@@ -8,9 +8,9 @@ All notable changes to **Rattle-ARM (`rattlec`)** are documented in this file.
 - **LSP Go-to-Definition & Completion (`src/lsp.rs`, `src/stdlib.rs`, `tests/lsp_e2e.rs`)**:
   - Added `definitionProvider: true` (`textDocument/definition`) resolving functions, structs, enums, variants, constants, `impl` methods, modules, and `use` imports (same-file and external `.rt` modules).
   - Added `completionProvider` (`textDocument/completion`, trigger characters `[".", ":"]`) for keywords, primitives, builtins, in-scope items, all 13 `std::*` modules and parsed `pub` exports, enum variants / associated functions, and receiver-typed `.` fields & methods with `last_good_ast` fallback during mid-edit parse errors.
-- **`rattlec test --filter <pattern>` & 6-App CI (`src/main.rs`, `src/lib.rs`, `src/mir.rs`, `.github/workflows/ci.yml`, `tests/cli_e2e.rs`)**:
+- **`rattlec test --filter <pattern>` & 7-App CI (`src/main.rs`, `src/lib.rs`, `src/mir.rs`, `.github/workflows/ci.yml`, `tests/cli_e2e.rs`)**:
   - Added substring `--filter <pattern>` to `rattlec test` (with backward-compatible `compile_test_runner_filtered` / `build_test_executable_filtered` APIs and clean exit `0` message when 0 tests match).
-  - Added `apps/text_diff/run_tests.sh` to `.github/workflows/ci.yml` so all 6 verified apps run on the 3-OS matrix.
+  - Wired all 7 verified applications (`csv_stats`, `expr_lang`, `http_server`, `json_tool`, `kv_store`, `rattle_lint`, `text_diff`) into `.github/workflows/ci.yml` across `ubuntu-latest`, `ubuntu-24.04-arm`, and `macos-15`.
 - **Byte Literals (`u8`) (`src/lexer.rs`, `src/ast.rs`, `src/parser.rs`, `src/module.rs`, `src/generics.rs`, `src/typeck.rs`, `src/fmt.rs`)**:
   - Added strictly typed `u8` byte literals (`b'a'`, `\n`, `\r`, `\t`, `\0`, `\\`, `\'`, `"`, `\"`, and `\xNN` hex escapes) supporting `const`, runtime expressions, `match` patterns, `for`-range inference, and contracts, with canonical `rattlec fmt` formatting and comment-scanner support (`b'"'` followed by comments).
   - Lowered directly to existing `MirExprKind::UsizeLit` / `MirPattern::UsizeLit` (no MIR, verifier, optimizer, or backend changes); rejects empty, multi-character, non-ASCII, unescaped control, bad escape, malformed `\x`, and unterminated literals.
@@ -23,6 +23,11 @@ All notable changes to **Rattle-ARM (`rattlec`)** are documented in this file.
   - Added `cargo test --release -- --nocapture`, `cargo build --release`, and native execution of all five verified `apps/*/run_tests.sh` suites across `ubuntu-latest`, `ubuntu-24.04-arm`, and `macos-15`.
 
 ### Fixed
+- **Deep Soundness, Borrow-Checker, `#[total]`, and Certificate Hardening (`src/verifier.rs`, `src/typeck.rs`, `src/cert.rs`)**:
+  - Tracked mutable sub-place references (`SymVal::RefSubPlace`) and transitive nested `&mut` references across loops, `match`, arrays (`ArrayLit`/`ArrayRepeat`), `&WrapMut` / `WrapMut` calls, and `RefParam` aggregates, eliminating verified bounds-check-removed OOB `SIGSEGV` bugs (`S1`, `S2`).
+  - Fixed `&mut *p` reborrow aliasing (`S3`), recursively rejected dangling returns through structs, enums, arrays, and local-derived `str` (`M1`), enforced `active_borrows` for aggregate-wrapped borrows (`M3`) and `String::as_str()` heap UAF (`M2(a)`) with lexical NLL last-use release.
+  - Enforced Tarjan call-graph SCC termination and `#[total]` callee closure in `typeck.rs` & `verifier.rs`, rejecting mutual recursion without strictly decreasing `decreases` measures and `#[total]` calling non-`#[total]` functions while supporting verified decreasing mutual recursion (`S4`).
+  - Surfaced non-`std::*` `unsafe_blocks` (`summary.user_unsafe_blocks_count`, per-function `unsafe_blocks`) and unchecked user `extern "C"` `ensures` contracts in `trusted_assumptions`, setting `status: "proved_with_assumptions"` so bare `unsafe` and FFI assumptions are never hidden as `"proved"` (`S5`).
 - **Comment & Blank-Line Preservation in `rattlec fmt` (`src/fmt.rs`)**:
   - Replaced leading-only comment stripping with a span-driven `TriviaCursor` preserving file-header, leading, trailing, contract/pre-body, pre-`else`, `match`-arm, nested `/* ... */` block, empty-block, and EOF comments plus intentional blank lines (collapsing 2+ blank lines to 1) idempotently (`#D6`).
 - **Short-Circuit `&&` / `||` RHS State & Flow Soundness (`src/verifier.rs`)**:
