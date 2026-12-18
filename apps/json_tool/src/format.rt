@@ -24,7 +24,7 @@ pub fn format_escaped_string(s: &String, out: &mut String) {
     let n = s.len();
     let mut i: usize = 0;
     while i < n
-        invariant { i <= n && s.len == n }
+        invariant { i <= n && s.len() == n }
     {
         let b = s.byte_at(i);
         if b == 34 {
@@ -195,7 +195,7 @@ fn parse_array_index(seg: &String, count: usize) -> i64 {
     let mut val: usize = 0;
     let mut i: usize = 0;
     while i < m
-        invariant { i <= m && seg.len == m }
+        invariant { i <= m && seg.len() == m }
     {
         let b = seg.byte_at(i);
         if b < 48 || b > 57 {

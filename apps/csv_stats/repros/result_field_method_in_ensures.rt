@@ -1,0 +1,20 @@
+// Repro: calling a pure method on a field of `result` (e.g. `result.v.len()`)
+// inside `ensures` fails at typecheck with `undefined variable 'result'`, even
+// though `self.v.len()`, `v.len()`, and `result.v.len` all succeed.
+// Command: rattlec check apps/csv_stats/repros/result_field_method_in_ensures.rt
+// Expected: Verification succeeds (same as `result.v.len == 0`).
+// Actual:   `error[typeck]: undefined variable 'result'` pointing at `result`.
+
+use std::vec::Vec;
+
+struct S {
+    v: Vec<usize>,
+}
+
+impl S {
+    pub fn new() -> S
+        ensures { result.v.len() == 0 }
+    {
+        S { v: Vec::<usize>::new() }
+    }
+}

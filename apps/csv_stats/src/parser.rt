@@ -51,12 +51,12 @@ impl CsvStats {
     }
 
     pub fn free_headers(&mut self)
-        ensures { self.headers.len == 0 && self.empty_counts.len == old(self.empty_counts.len) }
+        ensures { self.headers.len() == 0 && self.empty_counts.len() == old(self.empty_counts.len()) }
     {
         let hlen = self.headers.len();
         let mut i: usize = 0;
         while i < hlen
-            invariant { i <= hlen && self.headers.len == hlen }
+            invariant { i <= hlen && self.headers.len() == hlen }
         {
             let mut h = self.headers.at(i);
             h.free();
@@ -271,17 +271,17 @@ fn push_quote_anomaly(anomalies: &mut Vec<Anomaly>, record_num: usize, start_lin
 }
 
 fn accumulate_row(row_empty: &Vec<u8>, empty_counts: &mut Vec<usize>, col_count: usize)
-    requires { row_empty.len == col_count && empty_counts.len == col_count }
-    ensures { empty_counts.len == col_count }
+    requires { row_empty.len() == col_count && empty_counts.len() == col_count }
+    ensures { empty_counts.len() == col_count }
 {
     let mut col: usize = 0;
     while col < col_count
-        invariant { col <= col_count && row_empty.len == col_count && empty_counts.len == col_count }
+        invariant { col <= col_count && row_empty.len() == col_count && empty_counts.len() == col_count }
     {
-        let flag = row_empty.at(col);
-        let prev = empty_counts.at(col);
-        let next = if flag == 1 { prev + 1 } else { prev };
-        empty_counts.set(col, next);
+        if row_empty.at(col) == 1 {
+            let prev = empty_counts.at(col);
+            empty_counts.set(col, prev + 1);
+        }
         col += 1;
     }
 }
@@ -311,7 +311,7 @@ pub fn analyze_csv(data: &String) -> CsvStats
     let col_count = stats.headers.len();
     let mut ci: usize = 0;
     while ci < col_count
-        invariant { ci <= col_count && stats.empty_counts.len == ci && stats.headers.len == col_count }
+        invariant { ci <= col_count && stats.empty_counts.len() == ci && stats.headers.len() == col_count }
     {
         stats.empty_counts.push(0);
         ci += 1;
@@ -323,9 +323,8 @@ pub fn analyze_csv(data: &String) -> CsvStats
     // the verifier invariant `stats.headers.len == col_count` trivial.
     let mut dummy_headers = Vec::<String>::new();
     let mut record_num: usize = 0;
-    let mut hit_eof_error: bool = false;
-    while cur.pos < n && !hit_eof_error
-        invariant { stats.empty_counts.len == col_count && stats.headers.len == col_count }
+    while cur.pos < n
+        invariant { stats.empty_counts.len() == col_count && stats.headers.len() == col_count }
     {
         record_num += 1;
         stats.total_rows += 1;
@@ -336,7 +335,7 @@ pub fn analyze_csv(data: &String) -> CsvStats
             stats.anomalous_rows += 1;
             push_quote_anomaly(&mut stats.anomalies, record_num, start_line, status);
             if status == RECORD_UNCLOSED_QUOTE {
-                hit_eof_error = true;
+                break;
             }
         } else {
             let got_cols = row_empty.len();

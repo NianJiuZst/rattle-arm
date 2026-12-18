@@ -1,29 +1,17 @@
 // CLI entry point for `csv_stats`: computes deterministic statistics for a CSV file.
-//
-// FFI note: Rattle-ARM v0.3.0 stdlib does not expose `std::process::exit`, so we
-// bind libc `exit(i32)` directly solely to return non-zero exit codes on invalid
-// CLI usage (2) or file read failures (1). Remove this extern block once
-// `std::process::exit` is added to the standard library.
 
 mod parser;
 
-use parser::AnomalyKind;
-use parser::CsvStats;
-use parser::analyze_csv;
-use std::env::arg_at;
-use std::env::args_count;
+use parser::{AnomalyKind, CsvStats, analyze_csv};
+use std::env::{arg_at, args_count};
 use std::fs::read_to_string;
-use std::io::eprint_str;
-use std::io::eprintln_str;
+use std::io::{eprint_str, eprintln_str};
 use std::option::Option;
+use std::process::exit;
 use std::string::String;
 
-extern "C" {
-    fn exit(code: i32);
-}
-
 fn print_report(path: str, stats: &CsvStats)
-    requires { stats.empty_counts.len == stats.headers.len }
+    requires { stats.empty_counts.len() == stats.headers.len() }
 {
     print_str("file: ");
     println_str(path);
@@ -101,7 +89,7 @@ fn main() {
     let argc = args_count();
     if argc != 2 {
         eprintln_str("error: usage: csv_stats <file.csv>");
-        unsafe { exit(2); };
+        exit(2);
     }
 
     let mut path = arg_at(1);
@@ -118,7 +106,7 @@ fn main() {
             eprint_str("error: failed to read file: ");
             eprintln_str(path.as_str());
             path.free();
-            unsafe { exit(1); };
+            exit(1);
         }
     }
 }

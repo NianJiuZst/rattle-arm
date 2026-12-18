@@ -18,9 +18,9 @@ Encountered while implementing, formally verifying, compiling (default and `-O`)
 
 (Already tracked with minimal repros under `apps/csv_stats/repros/` — no duplicate repros added.)
 
-- **Cross-module verify error spans (`#D4`)**: Verification failures in `value::JsonDoc::push_string` pointed to `apps/json_tool/src/main.rt:50:22`, and failures in `parser::parse_array` pointed to `apps/json_tool/src/main.rt:204:1`.
-- **Method calls ignored in contracts / private `.len` field bypass (`#D1`)**: `requires { n == src.len }` still requires reading the private `String::len` field directly rather than `src.len()`. Ultimately removed `st.n` from `ParserState` altogether to avoid extra invariants.
-- **No `std::process::exit` (`#D5`)**: Still requires `extern "C" { fn exit(code: i32); }` in `src/main.rt` to return exit codes `1` and `2`.
+- **Cross-module verify error spans (`#D4`)**: **RESOLVED** in `94b0c52` — diagnostics in `value::JsonDoc::push_string` and `parser::parse_array` now report `src/value.rt` and `src/parser.rt` directly.
+- **Method calls in contracts (`#D1`)**: **RESOLVED** for `self`, params, and locals (`self.strings.len()`, `ls.len()`, `s.len()`, `seg.len()`, `src_items.len()`, `src_members.len()`). **New gap found**: `result.nodes.len()` inside `JsonDoc::new`'s `ensures` fails with `error[typeck]: undefined variable 'result'` — isolated in `apps/csv_stats/repros/result_field_method_in_ensures.rt`.
+- **No `std::process::exit` (`#D5`)**: **RESOLVED** in `94b0c52` — `src/main.rt` now uses `use std::process::exit;`. The entire `apps/json_tool/` package has **0 `unsafe`**, **0 app-level FFI**, and **0 `assume`**.
 
 ---
 

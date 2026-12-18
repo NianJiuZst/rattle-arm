@@ -166,7 +166,8 @@ anomalies: 6
   - record 8 (line 9): unclosed_quote: reached EOF inside quoted field
 ```
 
-## Temporary FFI Usage
+## Safety & Zero-FFI Status
 
-- `apps/csv_stats/src/main.rt` declares `extern "C" { fn exit(code: i32); }` solely because Rattle-ARM v0.3.0 does not include `std::process::exit`.
-- Remove that `extern "C"` block and replace `unsafe { exit(...); }` once `std::process::exit` is added to the standard library.
+- Upgraded in Round 2 to use `std::process::exit`, grouped `use` imports, pure `.len()` method calls in contracts (`self`, params, locals, and invariants), `if`-branch `Vec::set` inside `accumulate_row` (`#D2`), and direct `break;` in `analyze_csv` (`#D3`).
+- Contains **zero `unsafe`**, **zero `extern "C"`**, **zero `assume`**, and **zero `--unproved`** across the entire package.
+- Note: `CsvStats::new` and `analyze_csv` temporarily keep `result.*.len` in `ensures` due to `repros/result_field_method_in_ensures.rt` (`result.v.len()` hits `undefined variable 'result'` in `typeck`).

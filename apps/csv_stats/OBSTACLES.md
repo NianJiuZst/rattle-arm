@@ -85,4 +85,15 @@ Encountered while building, formally verifying, compiling (default and `-O`), an
 - **No `-O` regressions**: Default and `-O` builds produced byte-for-byte identical outputs and exit codes across all 8 sample CSVs and all 3 CLI error cases.
 - **UTF-8, `Vec<String>`, `Vec<Anomaly>` (struct with enum), `std::fs`, and `std::env` all worked cleanly out of the box** with zero compiler crashes or miscompilations.
 - **Zero `assume` / zero `--unproved`**: `rattlec check apps/csv_stats` discharges all 107 proof obligations.
-- **Follow-up verifier win (wrapping overflow check)**: When cross-tested against compiler commit `489800a`, the sound overflow verifier caught a genuine `usize` wrap-around out-of-bounds bug in `parser::is_crlf` (`if pos + 1 < n` wraps to `0 < n` when `pos == u64::MAX`). Fixed both `is_crlf` and the escaped-quote lookahead in `parse_record` to use `n >= 2 && pos < n - 1`. (Note: after fixing `is_crlf`, `489800a` still falsely rejects `src/parser.rt:197` `if cur.pos < n { let next_b = data.byte_at(cur.pos); }` with `*cur#43.pos in [24, 18446744073709551591]` and `*data.len = 24` — a solver regression triggered by the new `u64::MAX` bounds on `usize` fields; clean `d154f14` still discharges all 107 obligations.)
+- **Follow-up verifier win (wrapping overflow check)**: When cross-tested against compiler commit `489800a`, the sound overflow verifier caught a genuine `usize` wrap-around out-of-bounds bug in `parser::is_crlf` (`if pos + 1 < n` wraps to `0 < n` when `pos == u64::MAX`). Fixed both `is_crlf` and the escaped-quote lookahead in `parse_record` to use `n >= 2 && pos < n - 1`. (Note: after fixing `is_crlf`, `489800a` still falsely rejected `src/parser.rt:197`, which was subsequently resolved in `840a8d3`.)
+
+---
+
+## 4. Round 2 Loop-Closure Status (on `94b0c52`)
+
+- **RESOLVED — `1.1` Cross-module verify spans (`#D4`)**: Verified diagnostics now accurately point to `src/parser.rt` and `src/value.rt`.
+- **RESOLVED (partial) — `1.2` Method calls in contracts (`#D1`)**: `.len()` now works in `requires`, `ensures`, and `invariant` for `self`, params, and locals (`self.headers.len()`, `stats.empty_counts.len()`, `row_empty.len()`). **New gap found**: calling a method on a field of `result` inside `ensures` (e.g. `result.v.len()`) fails with `error[typeck]: undefined variable 'result'` — isolated in `repros/result_field_method_in_ensures.rt`.
+- **RESOLVED — `1.3` `&mut` call in one-sided `if` inside loop (`#D2`)**: `accumulate_row` now uses `if row_empty.at(col) == 1 { ... empty_counts.set(...); }` directly.
+- **RESOLVED — `1.4` `break;` drops loop invariant (`#D3`)**: `analyze_csv` now uses direct `break;` on `RECORD_UNCLOSED_QUOTE` instead of `hit_eof_error`.
+- **RESOLVED — `1.5` Grouped `use` syntax**: Adopted in `src/main.rt` (`use parser::{...};`, `use std::env::{...};`, `use std::io::{...};`).
+- **RESOLVED — `2.1` No `std::process::exit` (`#D5`)**: Removed `extern "C" { fn exit(code: i32); }` and all `unsafe` blocks; `apps/csv_stats/src/` now has **0 `unsafe`**, **0 app-level FFI**, and **0 `assume`**.

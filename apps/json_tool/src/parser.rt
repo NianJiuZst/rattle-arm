@@ -288,7 +288,7 @@ fn match_literal(src: &String, st: &mut ParserState, lit: str) -> bool {
     }
     let mut i: usize = 0;
     while i < m
-        invariant { i <= m && ls.len == m }
+        invariant { i <= m && ls.len() == m }
     {
         if src.byte_at(st.pos + i) != ls.byte_at(i) {
             ls.free();
@@ -395,7 +395,7 @@ fn append_items(dst: &mut Vec<usize>, src_items: &Vec<usize>) -> usize {
     let m = src_items.len();
     let mut i: usize = 0;
     while i < m
-        invariant { i <= m && src_items.len == m }
+        invariant { i <= m && src_items.len() == m }
     {
         dst.push(src_items.at(i));
         i += 1;
@@ -408,7 +408,7 @@ fn append_members(dst: &mut Vec<JsonMember>, src_members: &Vec<JsonMember>) -> u
     let m = src_members.len();
     let mut i: usize = 0;
     while i < m
-        invariant { i <= m && src_members.len == m }
+        invariant { i <= m && src_members.len() == m }
     {
         dst.push(src_members.at(i));
         i += 1;

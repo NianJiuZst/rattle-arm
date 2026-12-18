@@ -69,7 +69,7 @@ impl JsonDoc {
         let slen = self.strings.len();
         let mut i: usize = 0;
         while i < slen
-            invariant { i <= slen && self.strings.len == slen }
+            invariant { i <= slen && self.strings.len() == slen }
         {
             let mut s = self.strings.at(i);
             s.free();

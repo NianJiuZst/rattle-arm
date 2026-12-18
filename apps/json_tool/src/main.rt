@@ -1,10 +1,5 @@
 // CLI entry point for `json_tool`: strict RFC-8259 JSON validator, stats,
 // canonical compact formatter, and dot-path query tool.
-//
-// FFI note: Rattle-ARM v0.3.0 stdlib does not yet expose `std::process::exit`,
-// so we bind libc `exit(i32)` solely to return non-zero exit codes on invalid
-// CLI usage (2), unreadable files (1), parse errors (1), and missing paths (1).
-// Remove this extern block once `std::process::exit` is added to the stdlib.
 
 mod value;
 mod parser;
@@ -16,16 +11,13 @@ use std::env::{arg_at, args_count};
 use std::fs::read_to_string;
 use std::io::{eprint_str, eprintln_str};
 use std::option::Option;
+use std::process::exit;
 use std::string::String;
 use value::{JsonDoc, JsonStats, VAL_ARRAY, VAL_BOOL, VAL_NULL, VAL_NUMBER, VAL_OBJECT, VAL_STRING};
 
-extern "C" {
-    fn exit(code: i32);
-}
-
 fn fail_usage() {
     eprintln_str("error: usage: json_tool <validate|stats|format|get> <file.json> [path]");
-    unsafe { exit(2); };
+    exit(2);
 }
 
 fn type_name(kind: u8) -> str {
@@ -113,7 +105,7 @@ fn main() {
             eprintln_str(path.as_str());
             path.free();
             cmd.free();
-            unsafe { exit(1); };
+            exit(1);
         }
         Option::<String>::Some(raw) => {
             let mut src = raw;
@@ -127,7 +119,7 @@ fn main() {
                 src.free();
                 path.free();
                 cmd.free();
-                unsafe { exit(1); };
+                exit(1);
             }
 
             let mut failed: bool = false;
@@ -167,7 +159,7 @@ fn main() {
             path.free();
             cmd.free();
             if failed {
-                unsafe { exit(1); };
+                exit(1);
             }
         }
     }

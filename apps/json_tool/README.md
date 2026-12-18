@@ -106,7 +106,8 @@ Object keys are **not** counted as `strings` values; `total_values` equals the s
 ./apps/json_tool/run_tests.sh
 ```
 
-## Temporary FFI Usage
+## Safety & Zero-FFI Status
 
-- `apps/json_tool/src/main.rt` binds `extern "C" { fn exit(code: i32); }` solely to return exit codes `1` and `2` because Rattle-ARM v0.3.0 does not yet include `std::process::exit`. Core modules (`src/value.rt`, `src/parser.rt`, `src/format.rt`) contain zero `unsafe` blocks and zero `extern "C"` calls.
-- Remove the `extern "C"` block once `std::process::exit` ships in the standard library.
+- Upgraded in Round 2 to use `std::process::exit` and pure `.len()` method calls in contracts across `src/value.rt`, `src/parser.rt`, and `src/format.rt`.
+- Contains **zero `unsafe`**, **zero `extern "C"`**, **zero `assume`**, and **zero `--unproved`** across the entire package.
+- Note: `JsonDoc::new` temporarily keeps `result.*.len` in `ensures` due to `apps/csv_stats/repros/result_field_method_in_ensures.rt` (`result.v.len()` fails with `undefined variable 'result'` in `typeck`).
