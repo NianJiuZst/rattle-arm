@@ -29,8 +29,14 @@ pub fn render_certificate_json(
         .iter()
         .map(|f| f.trusted_assumptions.len())
         .sum();
+    let user_unsafe_total: usize = report
+        .functions
+        .iter()
+        .filter(|f| !f.name.starts_with("std::"))
+        .map(|f| f.unsafe_blocks)
+        .sum();
     let ffi_total: usize = report.functions.iter().map(|f| f.ffi_calls.len()).sum();
-    let status = if trusted_total > 0 {
+    let status = if trusted_total > 0 || user_unsafe_total > 0 {
         "proved_with_assumptions"
     } else {
         "proved"
@@ -73,6 +79,10 @@ pub fn render_certificate_json(
         report.total_div_eliminated
     );
     let _ = writeln!(out, "    \"trusted_assumptions_count\": {trusted_total},");
+    let _ = writeln!(
+        out,
+        "    \"user_unsafe_blocks_count\": {user_unsafe_total},"
+    );
     let _ = writeln!(out, "    \"ffi_calls_count\": {ffi_total}");
     out.push_str("  },\n");
 
@@ -81,10 +91,11 @@ pub fn render_certificate_json(
     } else {
         out.push_str("  \"functions\": [\n");
         for (idx, func) in report.functions.iter().enumerate() {
-            let fn_status = if func.trusted_assumptions.is_empty() {
-                "proved"
-            } else {
+            let fn_has_user_unsafe = !func.name.starts_with("std::") && func.unsafe_blocks > 0;
+            let fn_status = if !func.trusted_assumptions.is_empty() || fn_has_user_unsafe {
                 "proved_with_assumptions"
+            } else {
+                "proved"
             };
             out.push_str("    {\n");
             let _ = writeln!(out, "      \"name\": \"{}\",", escape_json_str(&func.name));
@@ -105,6 +116,7 @@ pub fn render_certificate_json(
                 "      \"div_checks_eliminated\": {},",
                 func.div_checks_eliminated
             );
+            let _ = writeln!(out, "      \"unsafe_blocks\": {},", func.unsafe_blocks);
             if func.trusted_assumptions.is_empty() {
                 out.push_str("      \"trusted_assumptions\": [],\n");
             } else {
@@ -214,6 +226,7 @@ fn render_non_verified_certificate_json(
     out.push_str("    \"bounds_checks_eliminated\": 0,\n");
     out.push_str("    \"div_checks_eliminated\": 0,\n");
     out.push_str("    \"trusted_assumptions_count\": 0,\n");
+    out.push_str("    \"user_unsafe_blocks_count\": 0,\n");
     out.push_str("    \"ffi_calls_count\": 0\n");
     out.push_str("  },\n");
     out.push_str("  \"functions\": []\n");

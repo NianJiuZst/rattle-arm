@@ -12,6 +12,7 @@ pub struct FnVerifySummary {
     pub obligations_proved: usize,
     pub bounds_checks_eliminated: usize,
     pub div_checks_eliminated: usize,
+    pub unsafe_blocks: usize,
     pub trusted_assumptions: Vec<String>,
     pub ffi_calls: Vec<String>,
 }
@@ -43,6 +44,9 @@ impl VerificationReport {
                 f.bounds_checks_eliminated,
                 f.div_checks_eliminated
             ));
+            if !f.name.starts_with("std::") && f.unsafe_blocks > 0 {
+                out.push_str(&format!("    ! unsafe block(s): {}\n", f.unsafe_blocks));
+            }
             for assume in &f.trusted_assumptions {
                 out.push_str(&format!("    ! trusted assumption (unsafe): {assume}\n"));
             }
@@ -372,6 +376,7 @@ impl<'a> FnVerifier<'a> {
             summary: FnVerifySummary {
                 name: func.name.clone(),
                 is_total: func.is_total,
+                unsafe_blocks: count_unsafe_blocks_block(&func.body),
                 ..Default::default()
             },
             proved_checks: HashSet::new(),
@@ -1278,13 +1283,13 @@ impl<'a> FnVerifier<'a> {
                     }
                 }
             }
-            MirExprKind::EnumLit { payload, .. } => {
-                if let Some(p) = payload {
-                    if self.ty_contains_mut_ref(&p.ty) {
-                        collect_referenced_locals_expr(p, out);
-                    } else {
-                        self.collect_mut_ref_uses_expr(p, out);
-                    }
+            MirExprKind::EnumLit {
+                payload: Some(p), ..
+            } => {
+                if self.ty_contains_mut_ref(&p.ty) {
+                    collect_referenced_locals_expr(p, out);
+                } else {
+                    self.collect_mut_ref_uses_expr(p, out);
                 }
             }
             MirExprKind::AddrOf { place, mutable } => {
@@ -2482,6 +2487,12 @@ impl<'a> FnVerifier<'a> {
                         &ext_pre_state,
                         Some(&ret_val),
                     )?;
+                    if !ext.name.starts_with("std::") {
+                        let entry = format!("extern fn {} ensures: {ens_f}", ext.name);
+                        if !self.summary.trusted_assumptions.contains(&entry) {
+                            self.summary.trusted_assumptions.push(entry);
+                        }
+                    }
                     push_simplified_fact(&mut state.path, ens_f);
                 }
 
@@ -4073,6 +4084,129 @@ fn collect_place_root(place: &MirPlace, out: &mut BTreeSet<LocalId>) {
     }
 }
 
+fn count_unsafe_blocks_block(block: &MirBlock) -> usize {
+    let mut n = usize::from(block.is_unsafe);
+    for stmt in &block.stmts {
+        match stmt {
+            MirStmt::Let { init, .. } | MirStmt::Expr(init) => {
+                n += count_unsafe_blocks_expr(init);
+            }
+            MirStmt::Assign { place, value, .. } => {
+                n += count_unsafe_blocks_place(place);
+                n += count_unsafe_blocks_expr(value);
+            }
+            MirStmt::Return { value: Some(v), .. } => n += count_unsafe_blocks_expr(v),
+            MirStmt::While {
+                cond, body, step, ..
+            } => {
+                n += count_unsafe_blocks_expr(cond);
+                n += count_unsafe_blocks_block(body);
+                if let Some(s) = step {
+                    n += count_unsafe_blocks_block(s);
+                }
+            }
+            MirStmt::Return { value: None, .. }
+            | MirStmt::Break { .. }
+            | MirStmt::Continue { .. }
+            | MirStmt::Assert { .. }
+            | MirStmt::Assume { .. } => {}
+        }
+    }
+    if let Some(t) = &block.tail {
+        n += count_unsafe_blocks_expr(t);
+    }
+    n
+}
+
+fn count_unsafe_blocks_place(place: &MirPlace) -> usize {
+    match &place.kind {
+        MirPlaceKind::Local(_) => 0,
+        MirPlaceKind::Deref(e) => count_unsafe_blocks_expr(e),
+        MirPlaceKind::Field { base, .. } => count_unsafe_blocks_place(base),
+        MirPlaceKind::Index { base, index, .. } => {
+            count_unsafe_blocks_place(base) + count_unsafe_blocks_expr(index)
+        }
+    }
+}
+
+fn count_unsafe_blocks_expr(expr: &MirExpr) -> usize {
+    match &expr.kind {
+        MirExprKind::Block(b) => count_unsafe_blocks_block(b),
+        MirExprKind::If {
+            cond,
+            then_block,
+            else_expr,
+        } => {
+            count_unsafe_blocks_expr(cond)
+                + count_unsafe_blocks_block(then_block)
+                + else_expr.as_deref().map_or(0, count_unsafe_blocks_expr)
+        }
+        MirExprKind::Match { scrutinee, arms } => {
+            count_unsafe_blocks_expr(scrutinee)
+                + arms
+                    .iter()
+                    .map(|a| count_unsafe_blocks_expr(&a.body))
+                    .sum::<usize>()
+        }
+        MirExprKind::Binary { lhs, rhs, .. }
+        | MirExprKind::Index {
+            base: lhs,
+            index: rhs,
+            ..
+        }
+        | MirExprKind::HeapRealloc {
+            ptr: lhs,
+            new_count: rhs,
+            ..
+        }
+        | MirExprKind::HeapRead {
+            ptr: lhs,
+            index: rhs,
+            ..
+        }
+        | MirExprKind::StrFromRaw { ptr: lhs, len: rhs } => {
+            count_unsafe_blocks_expr(lhs) + count_unsafe_blocks_expr(rhs)
+        }
+        MirExprKind::Unary { expr: inner, .. }
+        | MirExprKind::Cast { expr: inner, .. }
+        | MirExprKind::Deref(inner)
+        | MirExprKind::Field { base: inner, .. }
+        | MirExprKind::Len(inner)
+        | MirExprKind::ArrayRepeat { elem: inner, .. }
+        | MirExprKind::Old(inner)
+        | MirExprKind::HeapAlloc { count: inner, .. }
+        | MirExprKind::HeapFree { ptr: inner }
+        | MirExprKind::HeapIsNull { ptr: inner }
+        | MirExprKind::StrPtr(inner) => count_unsafe_blocks_expr(inner),
+        MirExprKind::HeapWrite {
+            ptr, index, value, ..
+        } => {
+            count_unsafe_blocks_expr(ptr)
+                + count_unsafe_blocks_expr(index)
+                + count_unsafe_blocks_expr(value)
+        }
+        MirExprKind::SubSlice {
+            base, start, end, ..
+        } => {
+            count_unsafe_blocks_expr(base)
+                + count_unsafe_blocks_expr(start)
+                + count_unsafe_blocks_expr(end)
+        }
+        MirExprKind::AddrOf { place, .. } | MirExprKind::ArrayToSlice { place, .. } => {
+            count_unsafe_blocks_place(place)
+        }
+        MirExprKind::Call { args, .. }
+        | MirExprKind::ExternCall { args, .. }
+        | MirExprKind::BuiltinCall { args, .. }
+        | MirExprKind::ArrayLit(args) => args.iter().map(count_unsafe_blocks_expr).sum(),
+        MirExprKind::StructLit { fields, .. } => fields.iter().map(count_unsafe_blocks_expr).sum(),
+        MirExprKind::EnumLit {
+            payload: Some(p), ..
+        } => count_unsafe_blocks_expr(p),
+        _ => 0,
+    }
+}
+
 fn collect_expr_root_local(expr: &MirExpr, out: &mut BTreeSet<LocalId>) {
     match &expr.kind {
         MirExprKind::Local(lid) => {
@@ -4206,10 +4340,10 @@ fn collect_referenced_locals_expr(expr: &MirExpr, out: &mut BTreeSet<LocalId>) {
                 collect_referenced_locals_expr(f, out);
             }
         }
-        MirExprKind::EnumLit { payload, .. } => {
-            if let Some(p) = payload {
-                collect_referenced_locals_expr(p, out);
-            }
+        MirExprKind::EnumLit {
+            payload: Some(p), ..
+        } => {
+            collect_referenced_locals_expr(p, out);
         }
         MirExprKind::Match { scrutinee, arms } => {
             collect_referenced_locals_expr(scrutinee, out);

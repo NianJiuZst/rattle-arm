@@ -4235,3 +4235,115 @@ fn main() -> i64 {
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(stdout, "true\nfalse\ntrue\n");
 }
+
+#[test]
+fn certificate_honesty_for_unsafe_blocks_and_extern_c_contracts_s5() {
+    let emit_cert = |name: &str, src: &str| -> (String, String) {
+        let src_path = unique_tmp(name, "rt");
+        let cert_path = unique_tmp(&format!("{name}_cert"), "json");
+        std::fs::write(&src_path, src).expect("write src");
+        let out = Command::new(rattlec_bin())
+            .arg("check")
+            .arg("--emit-cert")
+            .arg(&cert_path)
+            .arg(&src_path)
+            .output()
+            .expect("run rattlec check --emit-cert");
+        let _ = std::fs::remove_file(&src_path);
+        assert!(
+            out.status.success(),
+            "{name} check failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let cert = std::fs::read_to_string(&cert_path).expect("read cert");
+        let _ = std::fs::remove_file(&cert_path);
+        (String::from_utf8_lossy(&out.stdout).into_owned(), cert)
+    };
+
+    // 1. Unchecked non-std `extern "C"` `ensures` contract must surface in `trusted_assumptions`
+    //    and downgrade both function & overall status to `proved_with_assumptions`.
+    let ffi_bogus = r#"
+extern "C" {
+    fn abs(x: i32) -> i32
+        ensures { result == 1 && result == 2 };
+}
+fn boom() -> i32 {
+    let r = unsafe { abs(-5) };
+    assert { false };
+    r
+}
+fn main() -> i64 { println_i64(boom() as i64); 0 }
+"#;
+    let (stdout, cert) = emit_cert("r20_extern_c_contract", ffi_bogus);
+    assert!(
+        stdout.contains("! trusted assumption (unsafe): extern fn abs ensures:"),
+        "stdout:\n{stdout}"
+    );
+    assert!(stdout.contains("! unsafe block(s): 1"), "stdout:\n{stdout}");
+    assert!(
+        cert.contains("\"schema_version\": \"1.1\""),
+        "cert:\n{cert}"
+    );
+    assert!(
+        cert.contains("\"status\": \"proved_with_assumptions\""),
+        "cert:\n{cert}"
+    );
+    assert!(
+        cert.contains("\"trusted_assumptions_count\": 1"),
+        "cert:\n{cert}"
+    );
+    assert!(
+        cert.contains("\"user_unsafe_blocks_count\": 1"),
+        "cert:\n{cert}"
+    );
+    assert!(cert.contains("\"unsafe_blocks\": 1"), "cert:\n{cert}");
+    assert!(
+        cert.contains("extern fn abs ensures:"),
+        "missing FFI ensures contract in cert:\n{cert}"
+    );
+
+    // 2. Bare `unsafe { ... }` block (no `assume`, no `extern`) must NOT report `"status": "proved"`.
+    let bare_unsafe = r#"
+fn main() -> i64 {
+    let x: i64 = unsafe {
+        let y: i64 = 1 + 1;
+        y
+    };
+    println_i64(x);
+    0
+}
+"#;
+    let (stdout, cert) = emit_cert("6b_unsafe_block_only", bare_unsafe);
+    assert!(stdout.contains("! unsafe block(s): 1"), "stdout:\n{stdout}");
+    assert!(
+        cert.contains("\"status\": \"proved_with_assumptions\""),
+        "cert:\n{cert}"
+    );
+    assert!(
+        cert.contains("\"user_unsafe_blocks_count\": 1"),
+        "cert:\n{cert}"
+    );
+    assert!(cert.contains("\"unsafe_blocks\": 1"), "cert:\n{cert}");
+
+    // 3. Pure Rattle using `std::*` (including `std::string` & `std::process::exit`) stays `"proved"`.
+    let pure_std = r#"
+use std::string::String;
+use std::process::exit;
+fn main() {
+    let mut s = String::from_str("ok");
+    println_str(s.as_str());
+    s.free();
+    exit(0);
+}
+"#;
+    let (_, cert) = emit_cert("pure_std_proved", pure_std);
+    assert!(cert.contains("\"status\": \"proved\""), "cert:\n{cert}");
+    assert!(
+        cert.contains("\"trusted_assumptions_count\": 0"),
+        "cert:\n{cert}"
+    );
+    assert!(
+        cert.contains("\"user_unsafe_blocks_count\": 0"),
+        "cert:\n{cert}"
+    );
+}
