@@ -3216,3 +3216,120 @@ fn main() {}
         "formatted source with comments failed check: {stderr}\n{f1}"
     );
 }
+
+#[test]
+fn byte_literals_e2e_fmt_and_rejections() {
+    let src = r#"const LF: u8 = b'\n';
+const QUOTE: u8 = b'"'; // double quote byte comment
+const ESC_QUOTE: u8 = b'\"'; // escaped double quote comment
+const APOS: u8 = b'\''; // single quote byte comment
+const BACKSLASH: u8 = b'\\'; /* block comment after backslash byte */
+const DIGIT_SPAN: u8 = b'9' - b'0' + 1;
+
+#[total]
+fn classify_byte(b: u8) -> i64
+    ensures { b == b'\n' ==> result == 10 }
+{
+    match b {
+        b'\n' => 10,
+        b'\r' => 13,
+        b'\t' => 9,
+        b'\0' => 0,
+        b'\\' => 92,
+        b'\'' => 39,
+        b'"' => 34,
+        b'\x41' => 65,
+        b'\x7F' => 127,
+        b'\x80' => 128,
+        b'\xFF' => 255,
+        _ => -1,
+    }
+}
+
+#[total]
+fn is_ascii_digit(b: u8) -> bool
+    ensures { result == (b >= b'0' && b <= b'9') }
+{
+    b >= b'0' && b <= b'9'
+}
+
+fn main() {
+    let a: u8 = b'a';
+    let b1 = b'a' + 1;
+    let b2 = 1 + b'a';
+    assert { a == 97 && 97 == a && b1 == b'b' && b2 == b'b' };
+    assert { LF == 10 && QUOTE == 34 && ESC_QUOTE == 34 && APOS == 39 && BACKSLASH == 92 };
+    assert { DIGIT_SPAN == 10 };
+    assert { is_ascii_digit(b'5') && !is_ascii_digit(b'a') };
+    let mut sum: i64 = 0;
+    for c in b'0'..b'4' {
+        sum += (c - b'0') as i64;
+    }
+    println_i64(sum);
+    println_i64(classify_byte(b'\n'));
+    println_i64(classify_byte(b'\r'));
+    println_i64(classify_byte(b'\t'));
+    println_i64(classify_byte(b'\0'));
+    println_i64(classify_byte(b'\\'));
+    println_i64(classify_byte(b'\''));
+    println_i64(classify_byte(b'"'));
+    println_i64(classify_byte(b'A'));
+    println_i64(classify_byte(b'\x7f'));
+    println_i64(classify_byte(b'\x80'));
+    println_i64(classify_byte(b'\xff'));
+    println_i64(classify_byte(b'\x01'));
+    println_i64(b'\x0A' as i64);
+}
+"#;
+
+    let f1 = rattle_arm::fmt::format_source(src).expect("format byte literals 1");
+    let f2 = rattle_arm::fmt::format_source(&f1).expect("format byte literals 2");
+    assert_eq!(f1, f2, "byte literal formatting must be idempotent:\n{f1}");
+    for expected in [
+        "const QUOTE: u8 = b'\"'; // double quote byte comment",
+        "const ESC_QUOTE: u8 = b'\"'; // escaped double quote comment",
+        "const APOS: u8 = b'\\''; // single quote byte comment",
+        "const BACKSLASH: u8 = b'\\\\'; /* block comment after backslash byte */",
+        "b'A' => 65,",
+        "b'\\x7f' => 127,",
+        "b'\\x80' => 128,",
+        "b'\\xff' => 255,",
+        "println_i64(b'\\n' as i64);",
+    ] {
+        assert!(f1.contains(expected), "expected '{expected}' in:\n{f1}");
+    }
+
+    for opt in [false, true] {
+        let (code, stdout, stderr) = run_source_native("byte_lits", &f1, false, opt);
+        assert_eq!(code, 0, "opt={opt}, stderr:\n{stderr}");
+        assert_eq!(
+            stdout,
+            "6\n10\n13\n9\n0\n92\n39\n34\n65\n127\n128\n255\n-1\n10\n"
+        );
+    }
+
+    let bad_cases = [
+        ("empty", "fn main() { let _x = b''; }"),
+        ("multi_char", "fn main() { let _x = b'ab'; }"),
+        ("non_ascii_e", "fn main() { let _x = b'é'; }"),
+        ("non_ascii_cjk", "fn main() { let _x = b'中'; }"),
+        ("bad_escape", "fn main() { let _x = b'\\q'; }"),
+        ("short_hex", "fn main() { let _x = b'\\x4'; }"),
+        ("bad_hex", "fn main() { let _x = b'\\xZZ'; }"),
+        ("raw_newline", "fn main() { let _x = b'\n'; }"),
+        ("unterminated", "fn main() { let _x = b'a"),
+        ("type_mismatch", "fn main() { let _x: i64 = b'a'; }"),
+        (
+            "neg_pattern",
+            "fn f(b: u8) -> i64 { match b { -b'a' => 1, _ => 0 } } fn main() { f(1); }",
+        ),
+        (
+            "pat_type_mismatch",
+            "fn f(x: i64) -> i64 { match x { b'a' => 1, _ => 0 } } fn main() { f(1); }",
+        ),
+    ];
+    for (label, bad_src) in bad_cases {
+        let (ok, _, _) = check_source_cli(&format!("byte_bad_{label}"), bad_src);
+        assert!(!ok, "expected rejection for byte literal case '{label}'");
+    }
+}

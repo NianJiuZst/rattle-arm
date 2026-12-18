@@ -1472,6 +1472,13 @@ impl Parser {
                     span: tok.span,
                 })
             }
+            TokenKind::Byte(b) => {
+                self.advance();
+                Ok(Expr {
+                    kind: ExprKind::ByteLit(b),
+                    span: tok.span,
+                })
+            }
             TokenKind::Float(s) => {
                 self.advance();
                 let v = s.parse::<f64>().map_err(|_| {
@@ -1884,6 +1891,13 @@ impl Parser {
                 self.advance();
                 Ok(Pattern {
                     kind: PatternKind::IntLit(v),
+                    span: tok.span,
+                })
+            }
+            TokenKind::Byte(b) => {
+                self.advance();
+                Ok(Pattern {
+                    kind: PatternKind::ByteLit(b),
                     span: tok.span,
                 })
             }

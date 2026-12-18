@@ -299,6 +299,7 @@ fn stmt_has_user_generic(s: &Stmt) -> bool {
 fn expr_has_user_generic(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::IntLit(_)
+        | ExprKind::ByteLit(_)
         | ExprKind::FloatLit(_)
         | ExprKind::BoolLit(_)
         | ExprKind::StrLit(_)
@@ -1492,6 +1493,7 @@ impl Monomorphizer {
     ) -> Result<Expr, Diagnostic> {
         let kind = match &e.kind {
             ExprKind::IntLit(v) => ExprKind::IntLit(*v),
+            ExprKind::ByteLit(b) => ExprKind::ByteLit(*b),
             ExprKind::FloatLit(v) => ExprKind::FloatLit(*v),
             ExprKind::BoolLit(b) => ExprKind::BoolLit(*b),
             ExprKind::StrLit(s) => ExprKind::StrLit(s.clone()),
@@ -2221,6 +2223,7 @@ impl Monomorphizer {
         let kind = match &pat.kind {
             PatternKind::Wildcard => PatternKind::Wildcard,
             PatternKind::IntLit(v) => PatternKind::IntLit(*v),
+            PatternKind::ByteLit(b) => PatternKind::ByteLit(*b),
             PatternKind::BoolLit(b) => PatternKind::BoolLit(*b),
             PatternKind::Variant {
                 enum_name,
@@ -2602,6 +2605,7 @@ impl Monomorphizer {
     ) -> Option<TypeExpr> {
         match &expr.kind {
             ExprKind::IntLit(_) => Some(named_type("i64", expr.span)),
+            ExprKind::ByteLit(_) => Some(named_type("u8", expr.span)),
             ExprKind::FloatLit(_) => Some(named_type("f64", expr.span)),
             ExprKind::BoolLit(_) => Some(named_type("bool", expr.span)),
             ExprKind::StrLit(_) => Some(named_type("str", expr.span)),

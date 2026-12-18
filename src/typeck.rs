@@ -416,6 +416,7 @@ impl TypeChecker {
                     "u8 const out of range",
                 )
             }),
+            (ExprKind::ByteLit(b), Ty::U8) => Ok(ConstVal::U8(*b)),
             (ExprKind::FloatLit(v), Ty::F64) => Ok(ConstVal::F64(*v)),
             (ExprKind::BoolLit(b), Ty::Bool) => Ok(ConstVal::Bool(*b)),
             (ExprKind::Ident(name), _) => {
@@ -2368,6 +2369,11 @@ impl<'a> FnChecker<'a> {
                     })
                 }
             },
+            ExprKind::ByteLit(b) => Ok(MirExpr {
+                kind: MirExprKind::UsizeLit(u64::from(*b)),
+                ty: Ty::U8,
+                span: expr.span,
+            }),
             ExprKind::FloatLit(v) => Ok(MirExpr {
                 kind: MirExprKind::FloatLit(*v),
                 ty: Ty::F64,
@@ -3324,6 +3330,7 @@ impl<'a> FnChecker<'a> {
                     })?;
                     MirPattern::UsizeLit(u64::from(uv))
                 }
+                (PatternKind::ByteLit(b), Ty::U8) => MirPattern::UsizeLit(u64::from(*b)),
                 (
                     PatternKind::Variant {
                         enum_name,

@@ -774,6 +774,7 @@ impl<'a> ModuleResolveEnv<'a> {
     ) -> Result<Expr, Diagnostic> {
         let kind = match &e.kind {
             ExprKind::IntLit(v) => ExprKind::IntLit(*v),
+            ExprKind::ByteLit(b) => ExprKind::ByteLit(*b),
             ExprKind::FloatLit(v) => ExprKind::FloatLit(*v),
             ExprKind::BoolLit(b) => ExprKind::BoolLit(*b),
             ExprKind::StrLit(s) => ExprKind::StrLit(s.clone()),

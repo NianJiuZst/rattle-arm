@@ -41,6 +41,7 @@ pub enum TokenKind {
     Int(i128),
     Float(String),
     Str(String),
+    Byte(u8),
 
     // Punctuation
     LParen,
@@ -327,6 +328,111 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
             continue;
         }
 
+        // Byte literal: b'a', b'\n', b'\r', b'\t', b'\0', b'\\', b'\'', b'"', b'\xNN'
+        if b == b'b' && pos + 1 < bytes.len() && bytes[pos + 1] == b'\'' {
+            pos += 2;
+            if pos >= bytes.len() {
+                return Err(Diagnostic::new(
+                    DiagStage::Lexer,
+                    Some(Span::new(start, pos)),
+                    "unterminated byte literal",
+                ));
+            }
+            if bytes[pos] == b'\'' {
+                return Err(Diagnostic::new(
+                    DiagStage::Lexer,
+                    Some(Span::new(start, pos + 1)),
+                    "empty byte literal",
+                ));
+            }
+            let val: u8 = if bytes[pos] == b'\\' {
+                pos += 1;
+                if pos >= bytes.len() {
+                    return Err(Diagnostic::new(
+                        DiagStage::Lexer,
+                        Some(Span::new(start, pos)),
+                        "unterminated byte literal",
+                    ));
+                }
+                let esc = match bytes[pos] {
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'0' => b'\0',
+                    b'\\' => b'\\',
+                    b'\'' => b'\'',
+                    b'"' => b'"',
+                    b'x' => {
+                        if pos + 2 >= bytes.len() {
+                            return Err(Diagnostic::new(
+                                DiagStage::Lexer,
+                                Some(Span::new(pos - 1, bytes.len())),
+                                "invalid hex escape in byte literal: expected 2 hex digits",
+                            ));
+                        }
+                        let (Some(hi), Some(lo)) =
+                            (hex_nibble(bytes[pos + 1]), hex_nibble(bytes[pos + 2]))
+                        else {
+                            return Err(Diagnostic::new(
+                                DiagStage::Lexer,
+                                Some(Span::new(pos - 1, pos + 3)),
+                                "invalid hex escape in byte literal: expected 2 hex digits",
+                            ));
+                        };
+                        pos += 2;
+                        (hi << 4) | lo
+                    }
+                    _ => {
+                        let ch = source[pos..].chars().next().unwrap();
+                        return Err(Diagnostic::new(
+                            DiagStage::Lexer,
+                            Some(Span::new(pos - 1, pos + ch.len_utf8())),
+                            format!("unknown escape sequence '\\{ch}' in byte literal"),
+                        ));
+                    }
+                };
+                pos += 1;
+                esc
+            } else {
+                let ch = source[pos..].chars().next().unwrap();
+                if !ch.is_ascii() {
+                    return Err(Diagnostic::new(
+                        DiagStage::Lexer,
+                        Some(Span::new(pos, pos + ch.len_utf8())),
+                        "non-ASCII character in byte literal",
+                    ));
+                }
+                let byte = bytes[pos];
+                if !(0x20..=0x7E).contains(&byte) {
+                    return Err(Diagnostic::new(
+                        DiagStage::Lexer,
+                        Some(Span::new(pos, pos + 1)),
+                        format!("unescaped control character 0x{byte:02x} in byte literal"),
+                    ));
+                }
+                pos += 1;
+                byte
+            };
+            if pos >= bytes.len() || bytes[pos] != b'\'' {
+                let end = if pos < bytes.len() {
+                    pos + source[pos..].chars().next().unwrap().len_utf8()
+                } else {
+                    pos
+                };
+                return Err(Diagnostic::new(
+                    DiagStage::Lexer,
+                    Some(Span::new(start, end)),
+                    "unterminated or multi-character byte literal",
+                ));
+            }
+            pos += 1;
+            tokens.push(Token {
+                kind: TokenKind::Byte(val),
+                span: Span::new(start, pos),
+            });
+            continue;
+        }
+
         // Identifier or keyword
         if b.is_ascii_alphabetic() || b == b'_' {
             pos += 1;
@@ -467,4 +573,13 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
         span: Span::new(source.len(), source.len()),
     });
     Ok(tokens)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }

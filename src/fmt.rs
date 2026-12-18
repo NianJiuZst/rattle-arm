@@ -143,6 +143,26 @@ fn scan_comments(source: &str, line_starts: &[usize]) -> Vec<Comment> {
             pos += 1;
             continue;
         }
+        if b == b'b'
+            && pos + 1 < bytes.len()
+            && bytes[pos + 1] == b'\''
+            && (pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_'))
+        {
+            pos += 2;
+            while pos < bytes.len() {
+                if bytes[pos] == b'\\' && pos + 1 < bytes.len() {
+                    pos += 2;
+                    continue;
+                }
+                if bytes[pos] == b'\'' {
+                    pos += 1;
+                    break;
+                }
+                pos += 1;
+            }
+            seen_code_on_line = true;
+            continue;
+        }
         if b == b'"' {
             pos += 1;
             while pos < bytes.len() {
@@ -1004,6 +1024,7 @@ impl<'a> Formatter<'a> {
             ExprKind::IntLit(v) => {
                 let _ = write!(self.out, "{v}");
             }
+            ExprKind::ByteLit(b) => self.format_byte_lit(*b),
             ExprKind::FloatLit(v) => {
                 let s = format!("{v}");
                 self.out.push_str(&s);
@@ -1357,6 +1378,7 @@ impl<'a> Formatter<'a> {
             PatternKind::IntLit(v) => {
                 let _ = write!(self.out, "{v}");
             }
+            PatternKind::ByteLit(b) => self.format_byte_lit(*b),
             PatternKind::BoolLit(b) => self.out.push_str(if *b { "true" } else { "false" }),
             PatternKind::Variant {
                 enum_name,
@@ -1394,6 +1416,23 @@ impl<'a> Formatter<'a> {
             }
         }
         self.out.push('"');
+    }
+
+    fn format_byte_lit(&mut self, b: u8) {
+        self.out.push_str("b'");
+        match b {
+            b'\\' => self.out.push_str("\\\\"),
+            b'\'' => self.out.push_str("\\'"),
+            b'\n' => self.out.push_str("\\n"),
+            b'\r' => self.out.push_str("\\r"),
+            b'\t' => self.out.push_str("\\t"),
+            b'\0' => self.out.push_str("\\0"),
+            0x20..=0x7E => self.out.push(b as char),
+            other => {
+                let _ = write!(self.out, "\\x{other:02x}");
+            }
+        }
+        self.out.push('\'');
     }
 }
 

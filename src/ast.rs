@@ -235,6 +235,7 @@ pub struct Pattern {
 pub enum PatternKind {
     Wildcard,
     IntLit(i128),
+    ByteLit(u8),
     BoolLit(bool),
     Variant {
         enum_name: Option<String>,
@@ -253,6 +254,7 @@ pub struct Expr {
 #[derive(Debug, Clone)]
 pub enum ExprKind {
     IntLit(i128),
+    ByteLit(u8),
     FloatLit(f64),
     BoolLit(bool),
     StrLit(String),
