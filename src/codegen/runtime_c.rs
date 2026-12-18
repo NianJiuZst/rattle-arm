@@ -385,7 +385,7 @@ static int64_t rt_fs_write_mode(
         return 0;
     }
     int fd = fileno(f);
-    if (fd < 0 || fsync(fd) != 0) {
+    if (fd < 0 || (fsync(fd) != 0 && errno != EINVAL && errno != ENOTSUP)) {
         fclose(f);
         return 0;
     }

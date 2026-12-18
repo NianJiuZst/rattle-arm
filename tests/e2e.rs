@@ -2578,7 +2578,7 @@ fn stdlib_fs_binary_append_rename_and_string_helpers() {
 
     let src = format!(
         r#"
-use std::fs::{{append_bytes, append_string, exists, read_bytes, remove_file, rename, write_bytes}};
+use std::fs::{{append_bytes, append_string, exists, read_bytes, remove_file, rename, write_bytes, write_string}};
 use std::option::Option;
 use std::string::{{String, str_byte_at}};
 use std::vec::Vec;
@@ -2652,6 +2652,7 @@ fn main() {{
         Option::<Vec<u8>>::None => assert_eq_bool(true, false),
     }}
     assert_eq_bool(remove_file(p2), true);
+    assert_eq_bool(write_string("/dev/null", "x"), true);
 }}
 "#
     );
