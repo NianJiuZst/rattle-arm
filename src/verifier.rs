@@ -608,7 +608,18 @@ impl<'a> FnVerifier<'a> {
             )?;
         }
         if !decreases.is_empty() {
-            let cond_after = self.eval_spec_bool(cond, state, None)?;
+            // Evaluate the runtime loop condition with fixed-width wrapping semantics
+            // (never `eval_spec_bool` over unbounded `Z`) so a wrapping condition like
+            // `x + 1 < x` cannot falsely look unsatisfiable at end-of-iteration.
+            let mut cond_state = state.clone();
+            let saved_summary = self.summary.clone();
+            let (cond_val, cond_flow) = self.verify_expr(cond, &mut cond_state)?;
+            self.summary = saved_summary;
+            let cond_after = if cond_flow == Flow::Next {
+                cond_val.as_bool()
+            } else {
+                Formula::False
+            };
             for (dec, (m_before, _)) in decreases.iter().zip(measures_before) {
                 let m_after = self.eval_spec_int(&dec.expr, state, None)?;
                 self.prove_obligation(
@@ -618,7 +629,7 @@ impl<'a> FnVerifier<'a> {
                     "loop decreases measure does not strictly decrease",
                 )?;
                 self.prove_obligation(
-                    &state.path,
+                    &cond_state.path,
                     &Formula::implies(cond_after.clone(), Formula::ge(m_after, Term::Const(0))),
                     dec.span,
                     "loop decreases measure may become negative after iteration",
@@ -743,16 +754,17 @@ impl<'a> FnVerifier<'a> {
                     loop_state.path.push(f);
                 }
 
-                // Snapshot post-havoc state (with invariants) for after-loop exit
-                let mut exit_state = loop_state.clone();
-
-                // Evaluate loop condition under loop_state
+                // Evaluate loop condition under loop_state (runtime wrapping semantics)
                 let (cond_val, cond_flow) = self.verify_expr(cond, &mut loop_state)?;
                 if cond_flow != Flow::Next {
                     return Ok(cond_flow);
                 }
                 let cond_f = cond_val.as_bool();
-                loop_state.path.push(cond_f);
+                // Snapshot post-cond state BEFORE assuming `cond_f` so normal loop exit
+                // negates the exact runtime condition (including wrapping narrowing) rather
+                // than re-evaluating `cond` in unbounded mathematical Z.
+                let mut exit_state = loop_state.clone();
+                loop_state.path.push(cond_f.clone());
 
                 // Termination measure before body
                 let mut measures_before = Vec::new();
@@ -794,8 +806,7 @@ impl<'a> FnVerifier<'a> {
                 // 4. Exit state: if no reachable `break`, assume `!cond`; otherwise keep invariants
                 //    and havoc any local whose value differs on a `break` exit path.
                 if ctx.break_states.is_empty() {
-                    let exit_cond = self.eval_spec_bool(cond, &exit_state, None)?;
-                    exit_state.path.push(Formula::not(exit_cond));
+                    exit_state.path.push(Formula::not(cond_f));
                 } else {
                     let mut differing = BTreeSet::new();
                     for bs in &ctx.break_states {

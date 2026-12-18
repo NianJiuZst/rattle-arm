@@ -292,6 +292,23 @@ fn prove_goal(
             res
         }
         _ => {
+            // Sound fast path: if the non-disjunctive conjunctive assumptions alone
+            // already entail `goal`, avoid multiplying unrelated `Or`/`Implies`
+            // (e.g. from `Vec::push` / `String::push_byte`) through DNF expansion.
+            if assumptions.iter().any(has_disjunction) {
+                let mut conj_core = Vec::new();
+                for a in assumptions.iter() {
+                    collect_conjunctive_atoms(a, &mut conj_core);
+                }
+                let not_goal = Formula::not(goal.clone());
+                if !has_disjunction(&not_goal) && !formula_has_forall(&not_goal) {
+                    conj_core.push(not_goal);
+                    if matches!(is_unsat(&Formula::and(conj_core)), SatResult::Unsat) {
+                        return ProofResult::Proved;
+                    }
+                }
+            }
+
             let mut all = Vec::with_capacity(assumptions.len() + 1);
             all.extend(assumptions.iter().cloned());
             all.push(Formula::not(goal.clone()));
@@ -380,6 +397,53 @@ fn formula_has_forall(f: &Formula) -> bool {
         Formula::Not(x) => formula_has_forall(x),
         Formula::And(xs) | Formula::Or(xs) => xs.iter().any(formula_has_forall),
         Formula::Implies(a, b) => formula_has_forall(a) || formula_has_forall(b),
+    }
+}
+
+fn has_disjunction(f: &Formula) -> bool {
+    match f {
+        Formula::True | Formula::False | Formula::Eq(..) | Formula::Ne(..) | Formula::Le(..) => {
+            false
+        }
+        Formula::Or(..) | Formula::Implies(..) | Formula::Forall { .. } => true,
+        Formula::Not(inner) => match inner.as_ref() {
+            Formula::And(..) | Formula::Forall { .. } => true,
+            _ => has_disjunction(inner),
+        },
+        Formula::And(xs) => xs.iter().any(has_disjunction),
+    }
+}
+
+fn collect_conjunctive_atoms(f: &Formula, out: &mut Vec<Formula>) {
+    match f {
+        Formula::True => {}
+        Formula::False | Formula::Eq(..) | Formula::Ne(..) | Formula::Le(..) => {
+            out.push(f.clone());
+        }
+        Formula::And(xs) => {
+            for x in xs {
+                collect_conjunctive_atoms(x, out);
+            }
+        }
+        Formula::Not(inner) => match inner.as_ref() {
+            Formula::True
+            | Formula::False
+            | Formula::Eq(..)
+            | Formula::Ne(..)
+            | Formula::Le(..)
+            | Formula::Not(..) => out.push(f.clone()),
+            Formula::Or(xs) => {
+                for x in xs {
+                    collect_conjunctive_atoms(&Formula::not(x.clone()), out);
+                }
+            }
+            Formula::Implies(a, b) => {
+                collect_conjunctive_atoms(a, out);
+                collect_conjunctive_atoms(&Formula::not((**b).clone()), out);
+            }
+            Formula::And(..) | Formula::Forall { .. } => {}
+        },
+        Formula::Or(..) | Formula::Implies(..) | Formula::Forall { .. } => {}
     }
 }
 
@@ -1715,9 +1779,65 @@ fn saturate_nonlinear_axioms(
     }
 }
 
-/// Fourier-Motzkin elimination with GCD integer tightening.
+/// Fourier-Motzkin elimination with connected-component decomposition and GCD integer tightening.
 /// Returns `true` if the inequality system is provably UNSAT.
 fn fourier_motzkin_unsat(initial: &[LinIneq]) -> bool {
+    if initial.iter().any(LinIneq::is_contradiction) {
+        return true;
+    }
+
+    // A conjunction of linear inequalities is UNSAT iff at least one variable-sharing
+    // connected component is UNSAT. Decomposing prevents unrelated type-bounded variables
+    // (e.g. `0 <= v <= u64::MAX`) from exhausting `MAX_ELIM_STEPS`.
+    let components = split_ineq_components(initial);
+    for comp in components {
+        if fourier_motzkin_component_unsat(&comp) {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_ineq_components(initial: &[LinIneq]) -> Vec<Vec<LinIneq>> {
+    let mut var_to_ineqs: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, iq) in initial.iter().enumerate() {
+        for v in iq.coeffs.keys() {
+            var_to_ineqs.entry(v.as_str()).or_default().push(idx);
+        }
+    }
+
+    let mut visited = vec![false; initial.len()];
+    let mut components = Vec::new();
+    let mut queue = Vec::new();
+
+    for start in 0..initial.len() {
+        if visited[start] || initial[start].coeffs.is_empty() {
+            continue;
+        }
+        visited[start] = true;
+        queue.push(start);
+        let mut comp = Vec::new();
+        while let Some(idx) = queue.pop() {
+            let iq = &initial[idx];
+            comp.push(iq.clone());
+            for v in iq.coeffs.keys() {
+                if let Some(neighbors) = var_to_ineqs.get(v.as_str()) {
+                    for &next in neighbors {
+                        if !visited[next] {
+                            visited[next] = true;
+                            queue.push(next);
+                        }
+                    }
+                }
+            }
+        }
+        components.push(comp);
+    }
+
+    components
+}
+
+fn fourier_motzkin_component_unsat(initial: &[LinIneq]) -> bool {
     let mut system: Vec<LinIneq> = initial.to_vec();
     if system.iter().any(LinIneq::is_contradiction) {
         return true;

@@ -10,6 +10,10 @@ All notable changes to **Rattle-ARM (`rattlec`)** are documented in this file.
   - Extended verifier width bounds (`int_width_bounds`, `wrap_int_const`, `push_int_bounds`, `narrow_int_result`, and array-read `term_to_symval`) to cover `i64` and `usize`, closing false proofs such as `fn increment(x: i64) -> i64 ensures { result > x } { x + 1 }`, `x - 1`, `x * 2`, `-x`, `usize` wraparound, and `usize as i64` truncation.
   - Preserved exact mathematical `Z` semantics for implicit mixed-integer comparisons and negation in contracts while soundly handling explicit symbolic casts in `eval_spec_val`.
   - Replaced `i128::saturating_*` in `Term::{add,sub,neg,mul}` (and added checked `div`/`rem` folding) in `src/solver.rs`, and replaced `wrapping_neg()` with checked negation (plus missing `i32`/`u32`/`u8`/`f64`/`bool` binary const ops) in `eval_const_expr` (`src/typeck.rs`).
+  - Evaluated `while` loop exit and termination-step conditions with runtime fixed-width wrapping semantics (`verify_expr` + post-condition snapshot) instead of `eval_spec_bool` over unbounded `Z`, closing false exit/decreases proofs across `i64`, `i32`, `u8`, and `usize` while saving/restoring `self.summary` to avoid double-counting.
+- **Solver Scalability on Large Verified Functions (`src/solver.rs`)**:
+  - Added a sound conjunctive-core fast path in `prove_goal` to avoid multiplying unrelated `Or`/`Implies` assumptions through DNF expansion.
+  - Added variable-sharing connected-component decomposition (`split_ineq_components`) in `fourier_motzkin_unsat` so 48+ unrelated type-bounded variables (`0 <= v <= u64::MAX`) cannot exhaust `MAX_ELIM_STEPS`.
 - **Cross-Backend Signed Division Parity (`src/codegen/x86_64.rs`, `src/opt.rs`)**:
   - Guarded x86-64 `idivq` against `i64::MIN / -1` and `i64::MIN % -1` (returning `i64::MIN` and `0` instead of trapping with `SIGFPE`), matching ARM64 `sdiv`/`msub` and `-O` constant folding.
 - **Standard Library, Scaffold & Example Contracts (`src/stdlib.rs`, `src/project.rs`, `examples/`)**:

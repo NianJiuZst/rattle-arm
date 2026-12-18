@@ -1931,11 +1931,46 @@ fn assumed_ok(x: i64) -> i64
             "const_neg_min",
             "const M: i64 = -9223372036854775808;\nconst BAD: i64 = -M;\nfn main() {}",
         ),
+        (
+            "while_exit_i64",
+            "fn f(x: i64) -> i64 ensures { result == 0 } { while x + 1 > x { return 0; } 1 }",
+        ),
+        (
+            "while_exit_i64_inv",
+            "fn f(x: i64) -> i64 ensures { result == 0 } { while x + 1 > x invariant { true } { return 0; } 1 }",
+        ),
+        (
+            "while_exit_i64_sub",
+            "fn f(x: i64) -> i64 ensures { result == 0 } { while x - 1 < x { return 0; } 1 }",
+        ),
+        (
+            "while_exit_i32",
+            "fn f(x: i32) -> i64 ensures { result == 0 } { while x + 1 > x { return 0; } 1 }",
+        ),
+        (
+            "while_exit_u8",
+            "fn f(x: u8) -> i64 ensures { result == 0 } { while x + 1 > x { return 0; } 1 }",
+        ),
+        (
+            "while_exit_usize",
+            "fn f(x: usize) -> i64 ensures { result == 0 } { while x + 1 > x { return 0; } 1 }",
+        ),
+        (
+            "while_step_dec_wrap",
+            "fn f(y: i64) { let mut x: i64 = 0; while x < 9 || y + 1 < y invariant { x >= 0 && x <= 10 } decreases { 8 - x } { x = x + 1; } }",
+        ),
     ];
     for (name, src) in unsound_cases {
         let (ok, _, _) = check_source_cli(name, src);
         assert!(!ok, "expected unsound case '{name}' to be rejected");
     }
+
+    // With an overflow-preventing precondition, the `while` exit condition IS proved unreachable.
+    let (ok, _, stderr) = check_source_cli(
+        "while_exit_i64_guarded",
+        "fn f(x: i64) -> i64 requires { x < 9223372036854775807 } ensures { result == 0 } { while x + 1 > x { return 0; } 1 }",
+    );
+    assert!(ok, "guarded while exit should verify: {stderr}");
 
     // 4. Sound guarded variants, mixed spec Z comparison, narrow array read bounds,
     //    checked narrow/float/bool consts, and wrapping runtime parity (default & -O).
@@ -2037,4 +2072,58 @@ fn main() {
         );
     }
     assemble_all_four_targets("sound_wrapping", sound_runtime);
+}
+
+#[test]
+fn solver_handles_many_unrelated_bounded_vars_and_implications() {
+    let mut extras = String::new();
+    for i in 0..55 {
+        extras.push_str(&format!("    let _u{i} = opaque_usize(n);\n"));
+    }
+    let build_src = |guarded: bool| {
+        let access = if guarded {
+            "if pos < n { let _b = data.byte_at(pos); }"
+        } else {
+            "let _b = data.byte_at(pos);"
+        };
+        format!(
+            r#"use std::string::String;
+use std::vec::Vec;
+
+fn opaque_usize(x: usize) -> usize {{ x }}
+
+fn check_bounded_read(data: &String, mut pos: usize, capture: bool) {{
+    let n = data.len();
+    let mut buf = String::new();
+    let mut out: Vec<u8> = Vec::new();
+{extras}    if capture {{
+        buf.push_byte(65);
+        out.push(65);
+    }} else {{
+        out.push(66);
+    }}
+    if pos < n {{
+        pos = pos + 1;
+    }}
+    {access}
+    buf.free();
+    out.free();
+}}
+
+fn main() {{}}
+"#
+        )
+    };
+
+    let (ok, _, stderr) = check_source_cli("solver_components_guarded", &build_src(true));
+    assert!(
+        ok,
+        "expected guarded read with >48 unrelated bounded vars + implications to verify: {stderr}"
+    );
+
+    let (ok_bad, _, _) = check_source_cli("solver_components_unguarded", &build_src(false));
+    assert!(
+        !ok_bad,
+        "expected unguarded read with >48 unrelated bounded vars to still be rejected"
+    );
 }

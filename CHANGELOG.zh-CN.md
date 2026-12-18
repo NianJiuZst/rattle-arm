@@ -10,6 +10,10 @@
   - 将验证器位宽界（`int_width_bounds`、`wrap_int_const`、`push_int_bounds`、`narrow_int_result` 与数组读取 `term_to_symval`）扩展到 `i64` 与 `usize`，彻底修复 `fn increment(x: i64) -> i64 ensures { result > x } { x + 1 }`、`x - 1`、`x * 2`、`-x`、`usize` 回绕以及 `usize as i64` 截断的虚假验证漏洞。
   - 在契约中保留隐式混合整数比较与取负的精确数学 `Z` 语义，并在 `eval_spec_val` 中健全处理显式符号转换。
   - 将 `src/solver.rs` 中 `Term::{add,sub,neg,mul}` 的 `i128::saturating_*` 替换为 `checked_*`（并补齐 `div`/`rem` 检查折叠）；将 `src/typeck.rs` 中 `eval_const_expr` 的 `wrapping_neg()` 替换为检查取负并补齐 `i32`/`u32`/`u8`/`f64`/`bool` 二元常量运算。
+  - 将 `while` 循环退出与终止步条件改为按运行时定宽回绕语义求值（`verify_expr` + 条件求值后快照），不再在无界数学整数 `Z` 中调用 `eval_spec_bool`，封堵 `i64`、`i32`、`u8` 与 `usize` 上的虚假退出/`decreases` 证明漏洞，并保存/恢复 `self.summary` 避免重复计数。
+- **大型验证函数求解器可扩展性修复（`src/solver.rs`）**：
+  - 在 `prove_goal` 中新增健全的合取核快路径，避免将无关 `Or`/`Implies` 前提展开为 DNF。
+  - 在 `fourier_motzkin_unsat` 中新增按共享变量划分的连通分量分解（`split_ineq_components`），避免 48 个以上无关定宽变量界（`0 <= v <= u64::MAX`）耗尽 `MAX_ELIM_STEPS`。
 - **跨后端有符号除法语义一致性（`src/codegen/x86_64.rs`、`src/opt.rs`）**：
   - 在 x86-64 `idivq` 前增加 `i64::MIN / -1` 与 `i64::MIN % -1` 保护（分别返回 `i64::MIN` 与 `0`，避免触发 `SIGFPE`），与 ARM64 `sdiv`/`msub` 及 `-O` 常量折叠保持完全一致。
 - **标准库、脚手架与示例契约（`src/stdlib.rs`、`src/project.rs`、`examples/`）**：
