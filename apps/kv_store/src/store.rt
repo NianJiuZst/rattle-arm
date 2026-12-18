@@ -1,0 +1,446 @@
+// In-memory KV state, WAL replay, recovery, tail healing, and compaction.
+
+use std::fs::{append_bytes, exists, read_bytes, remove_file, rename, write_bytes};
+use std::map::StrMap;
+use std::option::Option;
+use std::string::String;
+use std::vec::Vec;
+use wal::{
+    FRAME_OVERHEAD, HEADER_BYTES, OP_DEL, OP_PUT, crc32_range, encode_record, has_valid_magic,
+    read_u32_le, slice_to_string,
+};
+
+pub struct KvEntry {
+    pub key: String,
+    pub val: String,
+    pub live: bool,
+}
+
+pub struct KvStore {
+    pub entries: Vec<KvEntry>,
+    pub index: StrMap<usize>,
+    pub file_bytes: usize,
+    pub valid_end: usize,
+    pub total_records: usize,
+    pub put_records: usize,
+    pub del_records: usize,
+    pub live_keys: usize,
+    pub corrupt_tail_bytes: usize,
+}
+
+impl KvStore {
+    pub fn new() -> KvStore {
+        KvStore {
+            entries: Vec::<KvEntry>::new(),
+            index: StrMap::<usize>::new(),
+            file_bytes: 0,
+            valid_end: 0,
+            total_records: 0,
+            put_records: 0,
+            del_records: 0,
+            live_keys: 0,
+            corrupt_tail_bytes: 0,
+        }
+    }
+
+    pub fn apply_put(&mut self, key: String, val: String) {
+        let existing = self.index.get(key.as_str());
+        match existing {
+            Option::<usize>::Some(slot) => {
+                if slot < self.entries.len() {
+                    let mut ent = self.entries.at(slot);
+                    let was_live = ent.live;
+                    ent.val.free();
+                    ent.val = val;
+                    ent.live = true;
+                    self.entries.set(slot, ent);
+                    if !was_live {
+                        self.live_keys += 1;
+                    }
+                    let mut drop_key = key;
+                    drop_key.free();
+                } else {
+                    let mut dk = key;
+                    let mut dv = val;
+                    dk.free();
+                    dv.free();
+                }
+            }
+            Option::<usize>::None => {
+                let slot = self.entries.len();
+                self.index.insert(key.as_str(), slot);
+                self.entries.push(KvEntry { key: key, val: val, live: true });
+                self.live_keys += 1;
+            }
+        }
+    }
+
+    pub fn apply_del(&mut self, key: str) {
+        let existing = self.index.get(key);
+        match existing {
+            Option::<usize>::Some(slot) => {
+                if slot < self.entries.len() {
+                    let mut ent = self.entries.at(slot);
+                    if ent.live {
+                        ent.val.free();
+                        ent.val = String::new();
+                        ent.live = false;
+                        self.entries.set(slot, ent);
+                        if self.live_keys > 0 {
+                            self.live_keys -= 1;
+                        }
+                    }
+                }
+            }
+            Option::<usize>::None => {}
+        }
+    }
+
+    pub fn get_value(&self, key: str) -> Option<String> {
+        let existing = self.index.get(key);
+        match existing {
+            Option::<usize>::Some(slot) => {
+                if slot < self.entries.len() {
+                    let ent = self.entries.at(slot);
+                    if ent.live {
+                        Option::<String>::Some(String::from_str(ent.val.as_str()))
+                    } else {
+                        Option::<String>::None
+                    }
+                } else {
+                    Option::<String>::None
+                }
+            }
+            Option::<usize>::None => Option::<String>::None,
+        }
+    }
+
+    pub fn free(&mut self) {
+        let elen = self.entries.len();
+        let mut i: usize = 0;
+        while i < elen
+            invariant { i <= elen && self.entries.len() == elen }
+        {
+            let mut ent = self.entries.at(i);
+            ent.key.free();
+            ent.val.free();
+            i += 1;
+        }
+        self.entries.free();
+        self.index.free();
+    }
+}
+
+pub fn replay_wal_bytes(raw: &Vec<u8>, store: &mut KvStore) {
+    let file_len = raw.len();
+    store.file_bytes = file_len;
+    let mut pos: usize = 0;
+    let mut stop: bool = false;
+
+    while pos < file_len && !stop {
+        let remaining = file_len - pos;
+        if remaining < FRAME_OVERHEAD {
+            stop = true;
+        } else if !has_valid_magic(raw, pos) {
+            stop = true;
+        } else {
+            let op = raw.at(pos + 4);
+            let klen = read_u32_le(raw, pos + 5) as usize;
+            let vlen = read_u32_le(raw, pos + 9) as usize;
+            let max_payload = remaining - FRAME_OVERHEAD;
+            if (op != OP_PUT && op != OP_DEL) || (op == OP_DEL && vlen != 0) {
+                stop = true;
+            } else if klen > max_payload || vlen > max_payload - klen {
+                stop = true;
+            } else {
+                let payload_len = HEADER_BYTES + klen + vlen;
+                let expected_crc = crc32_range(raw, pos, payload_len);
+                let actual_crc = read_u32_le(raw, pos + payload_len);
+                if expected_crc != actual_crc {
+                    stop = true;
+                } else {
+                    let key_start = pos + HEADER_BYTES;
+                    let val_start = key_start + klen;
+                    let mut key = slice_to_string(raw, key_start, klen);
+                    if op == OP_PUT {
+                        let val = slice_to_string(raw, val_start, vlen);
+                        store.apply_put(key, val);
+                        store.put_records += 1;
+                    } else {
+                        store.apply_del(key.as_str());
+                        key.free();
+                        store.del_records += 1;
+                    }
+                    store.total_records += 1;
+                    pos += payload_len + 4;
+                }
+            }
+        }
+    }
+
+    store.valid_end = pos;
+    store.corrupt_tail_bytes = file_len - pos;
+}
+
+// Unsigned UTF-8 byte-wise lexicographical comparison: <0, 0, >0.
+pub fn cmp_str_bytes(a: &String, b: &String) -> i64 {
+    let alen = a.len();
+    let blen = b.len();
+    let min_len = if alen < blen { alen } else { blen };
+    let mut i: usize = 0;
+    while i < min_len
+        invariant { i <= min_len && min_len <= alen && min_len <= blen && a.len() == alen && b.len() == blen }
+    {
+        let ab = a.byte_at(i);
+        let bb = b.byte_at(i);
+        if ab < bb {
+            return -1;
+        }
+        if ab > bb {
+            return 1;
+        }
+        i += 1;
+    }
+    if alen < blen {
+        -1
+    } else if alen > blen {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn collect_sorted_live_indices(store: &KvStore, out_idxs: &mut Vec<usize>) {
+    let elen = store.entries.len();
+    let mut i: usize = 0;
+    while i < elen
+        invariant { i <= elen && store.entries.len() == elen }
+    {
+        let ent = store.entries.at(i);
+        if ent.live {
+            out_idxs.push(i);
+        }
+        i += 1;
+    }
+
+    // Shell sort (gap sequence n/2, n/4, ..., 1): compact and fast in practice.
+    let count = out_idxs.len();
+    let mut gap = count / 2;
+    while gap > 0
+        invariant { gap <= count && out_idxs.len() == count && store.entries.len() == elen }
+    {
+        let mut gi = gap;
+        while gi < count
+            invariant { gi <= count && gap <= count && out_idxs.len() == count && store.entries.len() == elen }
+        {
+            let key_slot = out_idxs.at(gi);
+            let mut j = gi;
+            let mut shifting: bool = true;
+            while shifting && j >= gap
+                invariant { j < count && out_idxs.len() == count && store.entries.len() == elen }
+            {
+                let prev_slot = out_idxs.at(j - gap);
+                if prev_slot < elen && key_slot < elen {
+                    let prev_ent = store.entries.at(prev_slot);
+                    let key_ent = store.entries.at(key_slot);
+                    if cmp_str_bytes(&prev_ent.key, &key_ent.key) > 0 {
+                        out_idxs.set(j, prev_slot);
+                        j -= gap;
+                    } else {
+                        shifting = false;
+                    }
+                } else {
+                    shifting = false;
+                }
+            }
+            if j < count {
+                out_idxs.set(j, key_slot);
+            }
+            gi += 1;
+        }
+        gap = gap / 2;
+    }
+}
+
+// Loads DB if it exists; returns false only when the DB exists but cannot be read.
+pub fn load_db(db_path: str, store: &mut KvStore, raw_out: &mut Vec<u8>) -> bool {
+    if !exists(db_path) {
+        return true;
+    }
+    match read_bytes(db_path) {
+        Option::<Vec<u8>>::None => false,
+        Option::<Vec<u8>>::Some(raw) => {
+            let mut data = raw;
+            replay_wal_bytes(&data, store);
+            let dlen = data.len();
+            let mut i: usize = 0;
+            while i < dlen
+                invariant { i <= dlen && data.len() == dlen }
+            {
+                raw_out.push(data.at(i));
+                i += 1;
+            }
+            data.free();
+            true
+        }
+    }
+}
+
+fn make_temp_path(db_path: str, suffix: str) -> String {
+    let mut p = String::from_str(db_path);
+    p.push_str(suffix);
+    p
+}
+
+// Status codes for persist/compact:
+//   0 = OK
+//   1 = read error
+//   2 = write/rename error
+//   3 = record too large
+pub fn persist_record(db_path: str, op: u8, key: str, val: str) -> u8 {
+    let mut frame = Vec::<u8>::new();
+    if !encode_record(op, key, val, &mut frame) {
+        frame.free();
+        return 3;
+    }
+
+    if !exists(db_path) {
+        let ok = append_bytes(db_path, &frame);
+        frame.free();
+        return if ok { 0 } else { 2 };
+    }
+
+    let mut store = KvStore::new();
+    let mut raw = Vec::<u8>::new();
+    if !load_db(db_path, &mut store, &mut raw) {
+        raw.free();
+        store.free();
+        frame.free();
+        return 1;
+    }
+
+    let rc: u8 = if store.corrupt_tail_bytes == 0 {
+        if append_bytes(db_path, &frame) { 0 } else { 2 }
+    } else {
+        // Heal corrupt tail atomically: intact prefix [0..valid_end] + new frame.
+        let mut healed = Vec::<u8>::with_capacity(store.valid_end + frame.len());
+        let rlen = raw.len();
+        let copy_len = if store.valid_end <= rlen { store.valid_end } else { rlen };
+        let mut i: usize = 0;
+        while i < copy_len
+            invariant { i <= copy_len && copy_len <= rlen && raw.len() == rlen }
+        {
+            healed.push(raw.at(i));
+            i += 1;
+        }
+        let flen = frame.len();
+        let mut j: usize = 0;
+        while j < flen
+            invariant { j <= flen && frame.len() == flen }
+        {
+            healed.push(frame.at(j));
+            j += 1;
+        }
+        let mut tmp_path = make_temp_path(db_path, ".tmp");
+        let w_ok = write_bytes(tmp_path.as_str(), &healed);
+        healed.free();
+        if !w_ok {
+            tmp_path.free();
+            2
+        } else if !rename(tmp_path.as_str(), db_path) {
+            let _rm = remove_file(tmp_path.as_str());
+            tmp_path.free();
+            2
+        } else {
+            tmp_path.free();
+            0
+        }
+    };
+
+    raw.free();
+    store.free();
+    frame.free();
+    rc
+}
+
+pub struct CompactReport {
+    pub status: u8,
+    pub before_bytes: usize,
+    pub after_bytes: usize,
+    pub before_records: usize,
+    pub after_records: usize,
+    pub live_keys: usize,
+    pub healed_tail_bytes: usize,
+}
+
+pub fn compact_db(db_path: str) -> CompactReport {
+    let mut rep = CompactReport {
+        status: 0,
+        before_bytes: 0,
+        after_bytes: 0,
+        before_records: 0,
+        after_records: 0,
+        live_keys: 0,
+        healed_tail_bytes: 0,
+    };
+    if !exists(db_path) {
+        return rep;
+    }
+
+    let mut store = KvStore::new();
+    let mut raw = Vec::<u8>::new();
+    if !load_db(db_path, &mut store, &mut raw) {
+        raw.free();
+        store.free();
+        rep.status = 1;
+        return rep;
+    }
+
+    rep.before_bytes = store.file_bytes;
+    rep.before_records = store.total_records;
+    rep.live_keys = store.live_keys;
+    rep.healed_tail_bytes = store.corrupt_tail_bytes;
+
+    let mut sorted = Vec::<usize>::new();
+    collect_sorted_live_indices(&store, &mut sorted);
+
+    let mut out = Vec::<u8>::new();
+    let slen = sorted.len();
+    let elen = store.entries.len();
+    let mut i: usize = 0;
+    while i < slen
+        invariant { i <= slen && sorted.len() == slen && store.entries.len() == elen }
+    {
+        let slot = sorted.at(i);
+        if slot < elen {
+            let ent = store.entries.at(slot);
+            if !encode_record(OP_PUT, ent.key.as_str(), ent.val.as_str(), &mut out) {
+                sorted.free();
+                out.free();
+                raw.free();
+                store.free();
+                rep.status = 3;
+                return rep;
+            }
+            rep.after_records += 1;
+        }
+        i += 1;
+    }
+    rep.after_bytes = out.len();
+
+    let mut tmp_path = make_temp_path(db_path, ".compact.tmp");
+    let w_ok = write_bytes(tmp_path.as_str(), &out);
+    if !w_ok {
+        rep.status = 2;
+    } else if !rename(tmp_path.as_str(), db_path) {
+        let _rm = remove_file(tmp_path.as_str());
+        rep.status = 2;
+    }
+
+    tmp_path.free();
+    sorted.free();
+    out.free();
+    raw.free();
+    store.free();
+    rep
+}

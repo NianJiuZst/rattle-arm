@@ -1,0 +1,271 @@
+// CLI entry point for `kv_store`: persistent binary WAL key-value store.
+
+mod wal;
+mod store;
+
+use std::env::{arg_at, args_count};
+use std::io::{eprint_str, eprintln_str};
+use std::option::Option;
+use std::process::exit;
+use std::string::String;
+use std::vec::Vec;
+use store::{KvStore, collect_sorted_live_indices, compact_db, load_db, persist_record};
+use wal::{OP_DEL, OP_PUT, crc32_range, encode_record, push_str_bytes};
+
+fn fail_usage() {
+    eprintln_str("error: usage: kv_store <put|get|del|list|compact|stats> <db> [key] [value]");
+    exit(2);
+}
+
+fn fail_io(prefix: str, db_path: str) {
+    eprint_str(prefix);
+    eprintln_str(db_path);
+    exit(1);
+}
+
+fn main() {
+    let argc = args_count();
+    if argc < 3 {
+        fail_usage();
+    }
+    let mut cmd = arg_at(1);
+    let mut db = arg_at(2);
+
+    if cmd.eq_str("put") {
+        if argc != 5 {
+            db.free();
+            cmd.free();
+            fail_usage();
+        }
+        let mut key = arg_at(3);
+        let mut val = arg_at(4);
+        let rc = persist_record(db.as_str(), OP_PUT, key.as_str(), val.as_str());
+        key.free();
+        val.free();
+        if rc == 0 {
+            println_str("OK");
+        } else if rc == 1 {
+            let mut d = db;
+            cmd.free();
+            eprint_str("error: failed to read database: ");
+            eprintln_str(d.as_str());
+            d.free();
+            exit(1);
+        } else {
+            let mut d = db;
+            cmd.free();
+            eprint_str("error: failed to write database: ");
+            eprintln_str(d.as_str());
+            d.free();
+            exit(1);
+        }
+    } else if cmd.eq_str("del") {
+        if argc != 4 {
+            db.free();
+            cmd.free();
+            fail_usage();
+        }
+        let mut key = arg_at(3);
+        let rc = persist_record(db.as_str(), OP_DEL, key.as_str(), "");
+        key.free();
+        if rc == 0 {
+            println_str("OK");
+        } else if rc == 1 {
+            let mut d = db;
+            cmd.free();
+            eprint_str("error: failed to read database: ");
+            eprintln_str(d.as_str());
+            d.free();
+            exit(1);
+        } else {
+            let mut d = db;
+            cmd.free();
+            eprint_str("error: failed to write database: ");
+            eprintln_str(d.as_str());
+            d.free();
+            exit(1);
+        }
+    } else if cmd.eq_str("get") {
+        if argc != 4 {
+            db.free();
+            cmd.free();
+            fail_usage();
+        }
+        let mut key = arg_at(3);
+        let mut st = KvStore::new();
+        let mut raw = Vec::<u8>::new();
+        if !load_db(db.as_str(), &mut st, &mut raw) {
+            raw.free();
+            st.free();
+            key.free();
+            cmd.free();
+            eprint_str("error: failed to read database: ");
+            eprintln_str(db.as_str());
+            db.free();
+            exit(1);
+        }
+        let found = st.get_value(key.as_str());
+        let mut missing: bool = false;
+        match found {
+            Option::<String>::Some(v) => {
+                let mut val = v;
+                println_str(val.as_str());
+                val.free();
+            }
+            Option::<String>::None => {
+                eprint_str("error: key not found: ");
+                eprintln_str(key.as_str());
+                missing = true;
+            }
+        }
+        raw.free();
+        st.free();
+        key.free();
+        if missing {
+            db.free();
+            cmd.free();
+            exit(1);
+        }
+    } else if cmd.eq_str("list") {
+        if argc != 3 {
+            db.free();
+            cmd.free();
+            fail_usage();
+        }
+        let mut st = KvStore::new();
+        let mut raw = Vec::<u8>::new();
+        if !load_db(db.as_str(), &mut st, &mut raw) {
+            raw.free();
+            st.free();
+            cmd.free();
+            fail_io("error: failed to read database: ", db.as_str());
+        }
+        let mut sorted = Vec::<usize>::new();
+        collect_sorted_live_indices(&st, &mut sorted);
+        let slen = sorted.len();
+        let elen = st.entries.len();
+        let mut i: usize = 0;
+        while i < slen
+            invariant { i <= slen && sorted.len() == slen && st.entries.len() == elen }
+        {
+            let slot = sorted.at(i);
+            if slot < elen {
+                let ent = st.entries.at(slot);
+                println_str(ent.key.as_str());
+            }
+            i += 1;
+        }
+        sorted.free();
+        raw.free();
+        st.free();
+    } else if cmd.eq_str("stats") {
+        if argc != 3 {
+            db.free();
+            cmd.free();
+            fail_usage();
+        }
+        let mut st = KvStore::new();
+        let mut raw = Vec::<u8>::new();
+        if !load_db(db.as_str(), &mut st, &mut raw) {
+            raw.free();
+            st.free();
+            cmd.free();
+            fail_io("error: failed to read database: ", db.as_str());
+        }
+        print_str("file_bytes: ");
+        println_usize(st.file_bytes);
+        print_str("total_records: ");
+        println_usize(st.total_records);
+        print_str("put_records: ");
+        println_usize(st.put_records);
+        print_str("del_records: ");
+        println_usize(st.del_records);
+        print_str("live_keys: ");
+        println_usize(st.live_keys);
+        print_str("corrupt_tail_bytes: ");
+        println_usize(st.corrupt_tail_bytes);
+        raw.free();
+        st.free();
+    } else if cmd.eq_str("compact") {
+        if argc != 3 {
+            db.free();
+            cmd.free();
+            fail_usage();
+        }
+        let rep = compact_db(db.as_str());
+        if rep.status == 1 {
+            cmd.free();
+            eprint_str("error: failed to read database: ");
+            eprintln_str(db.as_str());
+            db.free();
+            exit(1);
+        } else if rep.status != 0 {
+            cmd.free();
+            eprint_str("error: failed to compact database: ");
+            eprintln_str(db.as_str());
+            db.free();
+            exit(1);
+        }
+        print_str("before_bytes: ");
+        println_usize(rep.before_bytes);
+        print_str("after_bytes: ");
+        println_usize(rep.after_bytes);
+        print_str("before_records: ");
+        println_usize(rep.before_records);
+        print_str("after_records: ");
+        println_usize(rep.after_records);
+        print_str("live_keys: ");
+        println_usize(rep.live_keys);
+        print_str("healed_tail_bytes: ");
+        println_usize(rep.healed_tail_bytes);
+    } else {
+        db.free();
+        cmd.free();
+        fail_usage();
+    }
+
+    db.free();
+    cmd.free();
+}
+
+#[test]
+fn test_crc32_and_wal_recovery() {
+    // Canonical IEEE 802.3 CRC32 check vector: "123456789" -> 0xCBF43926
+    let mut vec_in = Vec::<u8>::new();
+    push_str_bytes(&mut vec_in, "123456789");
+    let crc = crc32_range(&vec_in, 0, vec_in.len());
+    assert_eq_i64(crc as i64, 0xCBF43926);
+    vec_in.free();
+
+    let mut wal = Vec::<u8>::new();
+    assert_eq_bool(encode_record(OP_PUT, "k1", "v1", &mut wal), true);
+    assert_eq_bool(encode_record(OP_PUT, "k2", "v2", &mut wal), true);
+    assert_eq_bool(encode_record(OP_DEL, "k1", "", &mut wal), true);
+    // Append a partial corrupt tail
+    wal.push(0x52);
+    wal.push(0x4B);
+
+    let mut st = KvStore::new();
+    store::replay_wal_bytes(&wal, &mut st);
+    assert_eq_usize(st.total_records, 3);
+    assert_eq_usize(st.put_records, 2);
+    assert_eq_usize(st.del_records, 1);
+    assert_eq_usize(st.live_keys, 1);
+    assert_eq_usize(st.corrupt_tail_bytes, 2);
+
+    let v1 = st.get_value("k1");
+    assert_eq_bool(v1.is_none(), true);
+    let v2 = st.get_value("k2");
+    match v2 {
+        Option::<String>::Some(s) => {
+            let mut got = s;
+            assert_eq_bool(got.eq_str("v2"), true);
+            got.free();
+        }
+        Option::<String>::None => {
+            runtime_assert(false);
+        }
+    }
+    st.free();
+    wal.free();
+}

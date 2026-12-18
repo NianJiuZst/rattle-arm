@@ -1,0 +1,144 @@
+// Binary WAL framing and IEEE 802.3 CRC32 checksum for `kv_store`.
+//
+// Frame layout (all integers little-endian):
+//   [0..4]                  magic: "RKV1" (0x52, 0x4B, 0x56, 0x31)
+//   [4]                     op: 1 = PUT, 2 = DEL (DEL requires val_len == 0)
+//   [5..9]                  key_len: u32 LE
+//   [9..13]                 val_len: u32 LE
+//   [13..13+key_len]        raw key bytes (UTF-8)
+//   [13+key_len..end-4]     raw val bytes (UTF-8)
+//   [end-4..end]            IEEE 802.3 CRC32 (u32 LE) over bytes [0..end-4]
+
+use std::string::{String, str_byte_at};
+use std::vec::Vec;
+
+pub const OP_PUT: u8 = 1;
+pub const OP_DEL: u8 = 2;
+
+pub const HEADER_BYTES: usize = 13;
+pub const CRC_BYTES: usize = 4;
+pub const FRAME_OVERHEAD: usize = 17;
+
+pub const MAGIC_0: u8 = 0x52; // 'R'
+pub const MAGIC_1: u8 = 0x4B; // 'K'
+pub const MAGIC_2: u8 = 0x56; // 'V'
+pub const MAGIC_3: u8 = 0x31; // '1'
+
+// Standard IEEE 802.3 CRC32 (reflected polynomial 0xEDB88320).
+// Matches Python `zlib.crc32(data) & 0xFFFFFFFF`.
+// Canonical check vector: crc32("123456789") == 0xCBF43926.
+#[total]
+pub fn crc32_update(crc: u32, b: u8) -> u32 {
+    let mut c: u32 = crc ^ (b as u32);
+    for _bit in 0..8 {
+        if (c & 1) != 0 {
+            c = (c >> 1) ^ 0xEDB88320;
+        } else {
+            c = c >> 1;
+        }
+    }
+    c
+}
+
+pub fn crc32_range(buf: &Vec<u8>, start: usize, count: usize) -> u32 {
+    let blen = buf.len();
+    let mut c: u32 = 0xFFFFFFFF;
+    if start > blen || count > blen - start {
+        return c ^ 0xFFFFFFFF;
+    }
+    let mut i: usize = 0;
+    while i < count
+        invariant { i <= count && start <= blen && count <= blen - start && buf.len() == blen }
+    {
+        c = crc32_update(c, buf.at(start + i));
+        i += 1;
+    }
+    c ^ 0xFFFFFFFF
+}
+
+pub fn push_u32_le(out: &mut Vec<u8>, v: u32) {
+    out.push((v & 0xFF) as u8);
+    out.push(((v >> 8) & 0xFF) as u8);
+    out.push(((v >> 16) & 0xFF) as u8);
+    out.push(((v >> 24) & 0xFF) as u8);
+}
+
+pub fn read_u32_le(buf: &Vec<u8>, off: usize) -> u32 {
+    let blen = buf.len();
+    if blen < 4 || off > blen - 4 {
+        return 0;
+    }
+    let b0 = buf.at(off) as u32;
+    let b1 = buf.at(off + 1) as u32;
+    let b2 = buf.at(off + 2) as u32;
+    let b3 = buf.at(off + 3) as u32;
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+pub fn push_str_bytes(out: &mut Vec<u8>, s: str) {
+    let n = len(s);
+    let mut i: usize = 0;
+    while i < n
+        invariant { i <= n }
+    {
+        out.push(str_byte_at(s, i));
+        i += 1;
+    }
+}
+
+pub fn slice_to_string(buf: &Vec<u8>, start: usize, count: usize) -> String {
+    let mut s = String::with_capacity(count);
+    let blen = buf.len();
+    if start > blen || count > blen - start {
+        return s;
+    }
+    let mut i: usize = 0;
+    while i < count
+        invariant { i <= count && start <= blen && count <= blen - start && buf.len() == blen }
+    {
+        s.push_byte(buf.at(start + i));
+        i += 1;
+    }
+    s
+}
+
+// Encodes one WAL frame into `out`. Returns false if key/val exceed u32::MAX.
+pub fn encode_record(op: u8, key: str, val: str, out: &mut Vec<u8>) -> bool {
+    let klen = len(key);
+    let vlen = len(val);
+    if klen > 0xFFFFFFFF || vlen > 0xFFFFFFFF {
+        return false;
+    }
+    if op == OP_DEL && vlen != 0 {
+        return false;
+    }
+    let frame_start = out.len();
+    out.push(MAGIC_0);
+    out.push(MAGIC_1);
+    out.push(MAGIC_2);
+    out.push(MAGIC_3);
+    out.push(op);
+    push_u32_le(out, klen as u32);
+    push_u32_le(out, vlen as u32);
+    push_str_bytes(out, key);
+    push_str_bytes(out, val);
+    let end = out.len();
+    if end >= frame_start {
+        let crc = crc32_range(out, frame_start, end - frame_start);
+        push_u32_le(out, crc);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn has_valid_magic(buf: &Vec<u8>, pos: usize) -> bool {
+    let blen = buf.len();
+    if blen < 4 || pos > blen - 4 {
+        return false;
+    }
+    buf.at(pos) == MAGIC_0
+        && buf.at(pos + 1) == MAGIC_1
+        && buf.at(pos + 2) == MAGIC_2
+        && buf.at(pos + 3) == MAGIC_3
+}
