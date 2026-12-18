@@ -1318,6 +1318,76 @@ impl<'a> FnVerifier<'a> {
         Ok(())
     }
 
+    fn verify_short_circuit(
+        &mut self,
+        lhs: &'a MirExpr,
+        rhs: &'a MirExpr,
+        is_and: bool,
+        state: &mut SymState,
+    ) -> Result<(SymVal, Flow), Diagnostic> {
+        let (lv, lflow) = self.verify_expr(lhs, state)?;
+        if lflow != Flow::Next {
+            return Ok((SymVal::Unit, lflow));
+        }
+        let lf = lv.as_bool();
+        let branch_cond = if is_and {
+            lf.clone()
+        } else {
+            Formula::not(lf.clone())
+        };
+        let short_val = SymVal::Bool(bool_formula(!is_and));
+
+        let base_path_len = state.path.len();
+        let mut rhs_state = state.clone();
+        rhs_state.path.push(branch_cond.clone());
+        if is_contradictory(&rhs_state.path) {
+            return Ok((short_val, Flow::Next));
+        }
+
+        let mut short_check = state.path.clone();
+        short_check.push(Formula::not(branch_cond.clone()));
+        let short_reachable = !is_contradictory(&short_check);
+
+        let (rv, rflow) = self.verify_expr(rhs, &mut rhs_state)?;
+        if !short_reachable {
+            *state = rhs_state;
+            return Ok((rv, rflow));
+        }
+        if rflow != Flow::Next {
+            state.path.push(Formula::not(branch_cond));
+            return Ok((short_val, Flow::Next));
+        }
+
+        if rhs_state.path.len() > base_path_len + 1 {
+            let new_rhs = Formula::and(rhs_state.path[base_path_len + 1..].to_vec());
+            state
+                .path
+                .push(Formula::implies(branch_cond.clone(), new_rhs));
+        }
+        let keys: Vec<LocalId> = state.locals.keys().copied().collect();
+        for lid in keys {
+            if let (Some(lv_loc), Some(rv_loc)) =
+                (state.locals.get(&lid).cloned(), rhs_state.locals.get(&lid))
+            {
+                if &lv_loc == rv_loc {
+                    continue;
+                }
+                let merged = merge_sym_val(&branch_cond, rv_loc, &lv_loc).unwrap_or_else(|| {
+                    let tag = self.fresh_name(&format!("sc_merge_{}", self.func.locals[lid].name));
+                    let ty = self.func.locals[lid].ty.clone();
+                    self.fresh_sym_val(&tag, &ty, &mut state.path)
+                });
+                state.locals.insert(lid, merged);
+            }
+        }
+        let combined = if is_and {
+            Formula::and(vec![lf, rv.as_bool()])
+        } else {
+            Formula::or(vec![lf, rv.as_bool()])
+        };
+        Ok((SymVal::Bool(combined), Flow::Next))
+    }
+
     fn verify_expr(
         &mut self,
         expr: &'a MirExpr,
@@ -1355,32 +1425,10 @@ impl<'a> FnVerifier<'a> {
                 ..
             } => {
                 if *op == BinOp::And {
-                    let (lv, lflow) = self.verify_expr(lhs, state)?;
-                    if lflow != Flow::Next {
-                        return Ok((SymVal::Unit, lflow));
-                    }
-                    let lf = lv.as_bool();
-                    let mut rhs_state = state.clone();
-                    rhs_state.path.push(lf.clone());
-                    let (rv, _) = self.verify_expr(rhs, &mut rhs_state)?;
-                    return Ok((
-                        SymVal::Bool(Formula::and(vec![lf, rv.as_bool()])),
-                        Flow::Next,
-                    ));
+                    return self.verify_short_circuit(lhs, rhs, true, state);
                 }
                 if *op == BinOp::Or {
-                    let (lv, lflow) = self.verify_expr(lhs, state)?;
-                    if lflow != Flow::Next {
-                        return Ok((SymVal::Unit, lflow));
-                    }
-                    let lf = lv.as_bool();
-                    let mut rhs_state = state.clone();
-                    rhs_state.path.push(Formula::not(lf.clone()));
-                    let (rv, _) = self.verify_expr(rhs, &mut rhs_state)?;
-                    return Ok((
-                        SymVal::Bool(Formula::or(vec![lf, rv.as_bool()])),
-                        Flow::Next,
-                    ));
+                    return self.verify_short_circuit(lhs, rhs, false, state);
                 }
 
                 let (lv, lflow) = self.verify_expr(lhs, state)?;

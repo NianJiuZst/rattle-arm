@@ -2888,3 +2888,75 @@ fn main() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn short_circuit_rhs_state_flow_and_soundness_d13() {
+    let valid_src = r#"
+use std::vec::Vec;
+
+fn pick_second(v: &Vec<usize>, a: usize, b: usize) -> usize {
+    if a < v.len() && b < v.len() {
+        v.at(b)
+    } else {
+        0
+    }
+}
+
+fn pick_second_or(v: &Vec<usize>, a: usize, b: usize) -> usize {
+    if a >= v.len() || b >= v.len() {
+        0
+    } else {
+        v.at(b)
+    }
+}
+
+fn dead_rhs_safe() -> bool {
+    let a = false && (1 / 0 == 0);
+    let b = true || (1 / 0 == 0);
+    !a && b
+}
+
+fn rhs_return(flag: bool) -> i64
+    ensures { (flag ==> result == 1) && (!flag ==> result == 2) }
+{
+    if flag && ({ return 1; true }) {
+        return 3;
+    }
+    2
+}
+
+fn always_eval_rhs(p: &mut i64) -> i64
+    ensures { *p == 5 && result == 5 }
+{
+    if true && ({ *p = 5; true }) {
+        return *p;
+    }
+    0
+}
+
+fn main() {}
+"#;
+    let (ok, _, stderr) = check_source_cli("d13_valid_short_circuit", valid_src);
+    assert!(ok, "expected valid short-circuit cases to verify: {stderr}");
+
+    for (name, src) in [
+        (
+            "d13_and_mut_soundness",
+            "fn set_one(p: &mut i64) -> bool ensures { *p == 1 } { *p = 1; true }\nfn bad(p: &mut i64, flag: bool) requires { *p == 0 } ensures { *p == 0 } { if flag && set_one(p) {} }\nfn main() {}",
+        ),
+        (
+            "d13_or_mut_soundness",
+            "fn set_one(p: &mut i64) -> bool ensures { *p == 1 } { *p = 1; true }\nfn bad(p: &mut i64, flag: bool) requires { *p == 0 } ensures { *p == 0 } { if flag || set_one(p) {} }\nfn main() {}",
+        ),
+        (
+            "d13_and_rhs_false_post",
+            "fn rhs_return(flag: bool) -> i64 ensures { result == 2 } { if flag && ({ return 1; true }) { return 3; } 2 }\nfn main() {}",
+        ),
+    ] {
+        let (ok_bad, _, stderr_bad) = check_source_cli(name, src);
+        assert!(
+            !ok_bad && stderr_bad.contains("error[verify]"),
+            "expected '{name}' to fail verification, got ok={ok_bad}, stderr={stderr_bad}"
+        );
+    }
+}
