@@ -91,7 +91,7 @@ const RECORD_TRAILING_AFTER_QUOTE: u8 = 3;
 #[total]
 fn is_crlf(data: &String, pos: usize) -> bool {
     let n = data.len();
-    if pos + 1 < n {
+    if n >= 2 && pos < n - 1 {
         data.byte_at(pos) == BYTE_CR && data.byte_at(pos + 1) == BYTE_LF
     } else {
         false
@@ -140,7 +140,7 @@ fn parse_record(
             while cur.pos < n {
                 let b = data.byte_at(cur.pos);
                 if b == BYTE_QUOTE {
-                    if cur.pos + 1 < n && data.byte_at(cur.pos + 1) == BYTE_QUOTE {
+                    if n >= 2 && cur.pos < n - 1 && data.byte_at(cur.pos + 1) == BYTE_QUOTE {
                         // Escaped quote `""`
                         if capture_headers {
                             field_buf.push_byte(BYTE_QUOTE);
