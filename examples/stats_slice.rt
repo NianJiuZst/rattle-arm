@@ -1,0 +1,67 @@
+// Demonstrates:
+// - Returning multi-field structs (uses sret ABI on both ARM64 and x86-64)
+// - Mutable slices (&mut [i64]) with verified in-place writes
+// - Verified sub-slicing (&arr[1..5])
+// - Total loops with invariants & termination measures
+
+struct Stats {
+    min: i64,
+    max: i64,
+    sum: i64,
+}
+
+#[total]
+fn compute_stats(arr: &[i64]) -> Stats
+    requires { len(arr) > 0 }
+{
+    let mut min_v = arr[0];
+    let mut max_v = arr[0];
+    let mut sum_v = arr[0];
+    let mut i: usize = 1;
+
+    while i < len(arr)
+        invariant { i <= len(arr) }
+        decreases { len(arr) - i }
+    {
+        let cur = arr[i];
+        if cur < min_v {
+            min_v = cur;
+        }
+        if cur > max_v {
+            max_v = cur;
+        }
+        sum_v = sum_v + cur;
+        i = i + 1;
+    }
+
+    Stats {
+        min: min_v,
+        max: max_v,
+        sum: sum_v,
+    }
+}
+
+#[total]
+fn scale_in_place(buf: &mut [i64], factor: i64) {
+    let mut i: usize = 0;
+    while i < len(buf)
+        invariant { i <= len(buf) }
+        decreases { len(buf) - i }
+    {
+        buf[i] = buf[i] * factor;
+        i = i + 1;
+    }
+}
+
+fn main() {
+    let mut nums: [i64; 6] = [4, -2, 9, 1, 7, -5];
+    scale_in_place(&mut nums, 2);
+
+    // Verified sub-slice: 1 <= 5 <= 6, length = 4 > 0
+    let mid = &nums[1..5];
+    let st = compute_stats(mid);
+
+    println_i64(st.min);
+    println_i64(st.max);
+    println_i64(st.sum);
+}

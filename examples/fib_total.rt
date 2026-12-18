@@ -1,0 +1,45 @@
+// Demonstrates recursive and iterative #[total] verification with `decreases`.
+
+#[total]
+fn fib_rec(n: i64) -> i64
+    requires { n >= 0 }
+    ensures { result >= 0 }
+    decreases { n }
+{
+    if n <= 1 {
+        n
+    } else {
+        fib_rec(n - 1) + fib_rec(n - 2)
+    }
+}
+
+#[total]
+fn fib_iter(n: i64) -> i64
+    requires { n >= 0 }
+    ensures { result >= 0 }
+{
+    if n <= 1 {
+        return n;
+    }
+    let mut a: i64 = 0;
+    let mut b: i64 = 1;
+    let mut i: i64 = 1;
+    while i < n
+        invariant { i >= 1 && i <= n && a >= 0 && b >= 0 }
+        decreases { n - i }
+    {
+        let next = a + b;
+        a = b;
+        b = next;
+        i = i + 1;
+    }
+    b
+}
+
+fn main() {
+    let r = fib_rec(10);
+    let it = fib_iter(10);
+    println_i64(r);
+    println_i64(it);
+    println_bool(r == it);
+}

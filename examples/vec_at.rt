@@ -1,0 +1,41 @@
+// Inspired by the flagship `Vec::at` example from anthropics/rattle.
+// Every array/slice index access here is statically proved in-bounds,
+// so the ARM64 & x86-64 backends emit zero runtime bounds checks.
+
+struct SliceView {
+    data: &[i64],
+}
+
+impl SliceView {
+    #[total]
+    fn at(&self, index: usize) -> i64
+        requires { index < len(self.data) }
+        ensures { result == self.data[index] }
+    {
+        self.data[index]
+    }
+}
+
+#[total]
+fn safe_pair_sum(buf: &[i64], i: usize, j: usize) -> i64
+    requires { i < len(buf) }
+    requires { j < len(buf) }
+    ensures { result == buf[i] + buf[j] }
+{
+    buf[i] + buf[j]
+}
+
+fn main() {
+    let values: [i64; 5] = [10, 20, 30, 40, 50];
+    let view = SliceView { data: &values };
+
+    let x = view.at(2);
+    let y = safe_pair_sum(&values, 1, 4);
+    assert { x == 30 };
+    assert { y == 70 };
+
+    print_str("view.at(2) = ");
+    println_i64(x);
+    print_str("safe_pair_sum(1, 4) = ");
+    println_i64(y);
+}

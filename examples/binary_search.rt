@@ -1,0 +1,44 @@
+// Verified binary search over a slice of sorted i64 values.
+// Proves:
+//   1. `mid = lo + (hi - lo) / 2` is always strictly within `[0, len(arr))` (zero bounds checks!)
+//   2. Division by 2 is never division by zero
+//   3. Loop termination via `decreases { hi - lo }` (#[total])
+//   4. Return value contract: `-1 <= result < len(arr)`
+
+#[total]
+fn binary_search(arr: &[i64], target: i64) -> i64
+    ensures { result >= -1 && result < len(arr) }
+{
+    let mut lo: usize = 0;
+    let mut hi: usize = len(arr);
+
+    while lo < hi
+        invariant { lo <= hi && hi <= len(arr) }
+        decreases { hi - lo }
+    {
+        let mid: usize = lo + (hi - lo) / 2;
+        let v = arr[mid];
+        if v == target {
+            return mid as i64;
+        } else if v < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    -1
+}
+
+fn main() {
+    let sorted: [i64; 8] = [-12, -3, 0, 7, 15, 29, 42, 100];
+
+    let idx_found = binary_search(&sorted, 29);
+    let idx_first = binary_search(&sorted, -12);
+    let idx_last = binary_search(&sorted, 100);
+    let idx_missing = binary_search(&sorted, 16);
+
+    println_i64(idx_found);
+    println_i64(idx_first);
+    println_i64(idx_last);
+    println_i64(idx_missing);
+}

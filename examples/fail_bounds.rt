@@ -1,0 +1,15 @@
+// Negative example: intentionally missing `requires { idx < len(arr) }`.
+// `rattlec check examples/fail_bounds.rt` will reject this program at compile time
+// with a counterexample.
+// `rattlec run --unproved examples/fail_bounds.rt` compiles with runtime bounds
+// checking enabled and safely panics with exit code 101.
+
+fn unsafe_get(arr: &[i64], idx: usize) -> i64 {
+    arr[idx]
+}
+
+fn main() {
+    let data: [i64; 3] = [1, 2, 3];
+    let v = unsafe_get(&data, 10);
+    println_i64(v);
+}

@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify-and-test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run end-to-end tests
+        run: cargo test -- --nocapture
+
+      - name: Run verified examples natively
+        run: |
+          cargo run -- run --verbose examples/vec_at.rt
+          cargo run -- run --verbose examples/binary_search.rt
+          cargo run -- run --verbose examples/stats_slice.rt
+          cargo run -- run --verbose examples/fib_total.rt

@@ -1,0 +1,14 @@
+[package]
+name = "rattle-arm"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "A Rattle-inspired verified systems programming language with native ARM64 and x86-64 backends"
+keywords = ["compiler", "formal-verification", "arm64", "x86-64", "rattle"]
+categories = ["compilers", "development-tools"]
+
+[[bin]]
+name = "rattlec"
+path = "src/main.rs"
+
+[dependencies]
