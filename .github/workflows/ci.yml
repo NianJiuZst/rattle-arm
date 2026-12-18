@@ -28,6 +28,12 @@ jobs:
       - name: Run end-to-end tests
         run: cargo test -- --nocapture
 
+      - name: Run end-to-end tests (release)
+        run: cargo test --release -- --nocapture
+
+      - name: Build release compiler
+        run: cargo build --release
+
       - name: Run standalone verified examples natively
         run: |
           cargo run -- run --verbose -O examples/vec_at.rt
@@ -41,3 +47,12 @@ jobs:
           cargo build
           (cd examples/verified_pkg && ../../target/debug/rattlec test --verbose)
           (cd examples/verified_pkg && ../../target/debug/rattlec run --verbose)
+
+      - name: Run verified application test suites
+        run: |
+          python3 --version
+          bash apps/csv_stats/run_tests.sh
+          bash apps/expr_lang/run_tests.sh
+          bash apps/http_server/run_tests.sh
+          bash apps/json_tool/run_tests.sh
+          bash apps/kv_store/run_tests.sh
