@@ -1,0 +1,314 @@
+// Verified local TCP HTTP/1.1 server (`http_server`).
+//
+// Usage:
+//   http_server <port> <port_file> <read_timeout_ms> <accept_timeout_ms> <max_requests>
+//
+// `port = 0` binds an ephemeral OS port; the actual port is written to `<port_file>`.
+// `max_requests = 0` serves until `POST /shutdown`.
+
+mod http;
+
+use http::{
+    HttpReq, MAX_BODY_BYTES, MAX_HEADER_BYTES, MemKv, build_text_response, find_header_end,
+    parse_headers, push_vec_bytes, route_request,
+};
+use std::env::{arg_at, args_count};
+use std::fs::write_string;
+use std::io::eprintln_str;
+use std::net::{TcpListener, TcpStream};
+use std::option::Option;
+use std::process::exit;
+use std::string::String;
+use std::vec::Vec;
+
+fn fail_usage()
+    ensures { false }
+{
+    eprintln_str("error: usage: http_server <port> <port_file> <read_timeout_ms> <accept_timeout_ms> <max_requests>");
+    exit(2);
+}
+
+fn parse_nonneg_i64(s: &String, max_val: i64) -> i64 {
+    let n = s.len();
+    if n == 0 {
+        return -1;
+    }
+    let mut val: i64 = 0;
+    let mut i: usize = 0;
+    while i < n
+        invariant { i <= n && s.len() == n }
+    {
+        let b = s.byte_at(i);
+        if b < 48 || b > 57 {
+            return -1;
+        }
+        let d = (b - 48) as i64;
+        if val > (max_val - d) / 10 {
+            return -1;
+        }
+        val = val * 10 + d;
+        i += 1;
+    }
+    val
+}
+
+// Handles one accepted TCP connection.
+// Return values:
+//   0 = client disconnected/timed out before completing a request (do not count)
+//   1 = complete HTTP request served
+//   2 = `POST /shutdown` served (stop server loop)
+fn handle_client(client: &mut TcpStream, kv: &mut MemKv, next_req_num: usize, read_timeout_ms: i64) -> u8 {
+    let _rt = client.set_read_timeout_ms(read_timeout_ms);
+    let _wt = client.set_write_timeout_ms(read_timeout_ms);
+
+    let mut buf = Vec::<u8>::new();
+    let mut hdr_end_i64: i64 = -1;
+    let mut header_too_large: bool = false;
+    let mut aborted: bool = false;
+
+    while hdr_end_i64 < 0 && !header_too_large && !aborted {
+        match client.read_bytes(4096) {
+            Option::<Vec<u8>>::None => {
+                // Read timeout or socket error.
+                aborted = true;
+            }
+            Option::<Vec<u8>>::Some(chunk) => {
+                let mut c = chunk;
+                if c.len() == 0 {
+                    // Clean EOF before headers completed.
+                    c.free();
+                    aborted = true;
+                } else {
+                    push_vec_bytes(&mut buf, &c, 0, c.len());
+                    c.free();
+                    hdr_end_i64 = find_header_end(&buf);
+                    if hdr_end_i64 < 0 && buf.len() > MAX_HEADER_BYTES {
+                        header_too_large = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if aborted {
+        buf.free();
+        client.close();
+        return 0;
+    }
+
+    let mut resp = Vec::<u8>::new();
+    if header_too_large {
+        build_text_response(431, "Request Header Fields Too Large", &mut resp);
+        let _w = client.write_bytes(&resp);
+        resp.free();
+        buf.free();
+        client.close();
+        return 1;
+    }
+
+    if hdr_end_i64 < 0 {
+        resp.free();
+        buf.free();
+        client.close();
+        return 0;
+    }
+    let header_end = hdr_end_i64 as usize;
+
+    let mut req = HttpReq::new();
+    let status = parse_headers(&buf, header_end, &mut req);
+    if status != 0 {
+        if status == 431 {
+            build_text_response(431, "Request Header Fields Too Large", &mut resp);
+        } else if status == 413 {
+            build_text_response(413, "Payload Too Large", &mut resp);
+        } else {
+            build_text_response(400, "Bad Request", &mut resp);
+        }
+        let _w = client.write_bytes(&resp);
+        req.free();
+        resp.free();
+        buf.free();
+        client.close();
+        return 1;
+    }
+
+    // Copy any body bytes already delivered in the header read chunk.
+    let blen = buf.len();
+    if header_end <= blen {
+        let avail = blen - header_end;
+        let take = if avail <= req.content_length { avail } else { req.content_length };
+        push_vec_bytes(&mut req.body, &buf, header_end, take);
+    }
+    buf.free();
+
+    // Read remaining body bytes across fragmented TCP deliveries.
+    let mut body_aborted: bool = false;
+    while req.body.len() < req.content_length && !body_aborted {
+        let remain = req.content_length - req.body.len();
+        let want = if remain < 4096 { remain } else { 4096 };
+        match client.read_bytes(want) {
+            Option::<Vec<u8>>::None => {
+                body_aborted = true;
+            }
+            Option::<Vec<u8>>::Some(chunk) => {
+                let mut c = chunk;
+                if c.len() == 0 {
+                    // Client closed mid-body.
+                    c.free();
+                    body_aborted = true;
+                } else {
+                    let take = if c.len() <= remain { c.len() } else { remain };
+                    push_vec_bytes(&mut req.body, &c, 0, take);
+                    c.free();
+                }
+            }
+        }
+    }
+
+    if body_aborted || req.body.len() > MAX_BODY_BYTES {
+        req.free();
+        resp.free();
+        client.close();
+        return 0;
+    }
+
+    let shutdown = route_request(&req, kv, next_req_num, &mut resp);
+    // Ignore write error / -1 on client RST or abrupt disconnect (no SIGPIPE).
+    let _written = client.write_bytes(&resp);
+
+    req.free();
+    resp.free();
+    client.close();
+    if shutdown { 2 } else { 1 }
+}
+
+fn main() {
+    if args_count() != 6 {
+        fail_usage();
+    }
+    let mut port_s = arg_at(1);
+    let mut port_file = arg_at(2);
+    let mut read_to_s = arg_at(3);
+    let mut accept_to_s = arg_at(4);
+    let mut max_req_s = arg_at(5);
+
+    let port = parse_nonneg_i64(&port_s, 65535);
+    let read_timeout_ms = parse_nonneg_i64(&read_to_s, 600000);
+    let accept_timeout_ms = parse_nonneg_i64(&accept_to_s, 600000);
+    let max_requests = parse_nonneg_i64(&max_req_s, 100000000);
+
+    port_s.free();
+    read_to_s.free();
+    accept_to_s.free();
+    max_req_s.free();
+
+    if port < 0 || read_timeout_ms <= 0 || accept_timeout_ms < 0 || max_requests < 0 {
+        port_file.free();
+        fail_usage();
+    }
+
+    match TcpListener::bind("127.0.0.1", port) {
+        Option::<TcpListener>::None => {
+            eprintln_str("error: failed to bind TCP listener");
+            port_file.free();
+            exit(1);
+        }
+        Option::<TcpListener>::Some(l) => {
+            let mut listener = l;
+            if accept_timeout_ms > 0 {
+                let _at = listener.set_accept_timeout_ms(accept_timeout_ms);
+            }
+            let bound_port = listener.local_port();
+            if bound_port <= 0 {
+                eprintln_str("error: failed to determine bound port");
+                listener.close();
+                port_file.free();
+                exit(1);
+            }
+
+            let mut port_txt = String::new();
+            port_txt.push_i64(bound_port);
+            port_txt.push_str("\n");
+            let wrote = write_string(port_file.as_str(), port_txt.as_str());
+            port_txt.free();
+            port_file.free();
+            if !wrote {
+                eprintln_str("error: failed to write port file");
+                listener.close();
+                exit(1);
+            }
+
+            let mut kv = MemKv::new();
+            let mut handled: usize = 0;
+            let mut stop: bool = false;
+            let limit = max_requests as usize;
+
+            while !stop && (limit == 0 || handled < limit) {
+                match listener.accept() {
+                    Option::<TcpStream>::None => {
+                        // Accept timeout or transient error; retry loop.
+                    }
+                    Option::<TcpStream>::Some(s) => {
+                        let mut client = s;
+                        let rc = handle_client(&mut client, &mut kv, handled + 1, read_timeout_ms);
+                        if rc == 1 {
+                            handled += 1;
+                        } else if rc == 2 {
+                            handled += 1;
+                            stop = true;
+                        }
+                    }
+                }
+            }
+
+            kv.free();
+            listener.close();
+        }
+    }
+}
+
+#[test]
+fn test_http_parse_and_route() {
+    let mut raw = Vec::<u8>::new();
+    http::push_str_bytes(
+        &mut raw,
+        "POST /kv/greeting HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello",
+    );
+    let hend = find_header_end(&raw);
+    assert_eq_bool(hend > 0, true);
+    if hend <= 0 {
+        raw.free();
+        runtime_assert(false);
+        return;
+    }
+
+    let mut req = HttpReq::new();
+    let st = parse_headers(&raw, hend as usize, &mut req);
+    assert_eq_usize(st, 0);
+    assert_eq_usize(req.content_length, 5);
+    http::push_vec_bytes(&mut req.body, &raw, hend as usize, 5);
+
+    let mut kv = MemKv::new();
+    let mut resp = Vec::<u8>::new();
+    let stop = route_request(&req, &mut kv, 1, &mut resp);
+    assert_eq_bool(stop, false);
+    let mut resp_s = http::vec_slice_to_string(&resp, 0, resp.len());
+    assert_eq_bool(resp_s.eq_str("HTTP/1.1 201 Created\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"), true);
+    resp_s.free();
+
+    match kv.get("greeting") {
+        Option::<String>::Some(v) => {
+            let mut got = v;
+            assert_eq_bool(got.eq_str("hello"), true);
+            got.free();
+        }
+        Option::<String>::None => {
+            runtime_assert(false);
+        }
+    }
+
+    resp.free();
+    kv.free();
+    req.free();
+    raw.free();
+}

@@ -1,0 +1,602 @@
+// Pure HTTP/1.1 request parser, percent-decoder, response builder, and router.
+// Contains zero networking calls so all logic is verified and unit-tested directly.
+
+use std::map::StrMap;
+use std::option::Option;
+use std::string::{String, str_byte_at};
+use std::vec::Vec;
+
+pub const MAX_HEADER_BYTES: usize = 8192;
+pub const MAX_BODY_BYTES: usize = 65536;
+
+pub struct HttpReq {
+    pub method: String,
+    pub target: String,
+    pub version: String,
+    pub content_length: usize,
+    pub body: Vec<u8>,
+}
+
+impl HttpReq {
+    pub fn new() -> HttpReq {
+        HttpReq {
+            method: String::new(),
+            target: String::new(),
+            version: String::new(),
+            content_length: 0,
+            body: Vec::<u8>::new(),
+        }
+    }
+
+    pub fn free(&mut self) {
+        self.method.free();
+        self.target.free();
+        self.version.free();
+        self.body.free();
+    }
+}
+
+// Leak-free in-memory string KV map: `index` maps key -> slot in `entries`,
+// and `entries` owns every value String so `free()` releases all allocations
+// even after arbitrary overwrites and deletes.
+pub struct MemKv {
+    pub vals: Vec<String>,
+    pub live: Vec<u8>,
+    pub index: StrMap<usize>,
+}
+
+impl MemKv {
+    pub fn new() -> MemKv {
+        MemKv {
+            vals: Vec::<String>::new(),
+            live: Vec::<u8>::new(),
+            index: StrMap::<usize>::new(),
+        }
+    }
+
+    pub fn put(&mut self, key: str, val: String) {
+        match self.index.get(key) {
+            Option::<usize>::Some(slot) => {
+                if slot < self.vals.len() && slot < self.live.len() {
+                    let mut old_val = self.vals.at(slot);
+                    old_val.free();
+                    self.vals.set(slot, val);
+                    self.live.set(slot, 1);
+                } else {
+                    let mut dv = val;
+                    dv.free();
+                }
+            }
+            Option::<usize>::None => {
+                let slot = self.vals.len();
+                self.index.insert(key, slot);
+                self.vals.push(val);
+                self.live.push(1);
+            }
+        }
+    }
+
+    pub fn get(&self, key: str) -> Option<String> {
+        match self.index.get(key) {
+            Option::<usize>::Some(slot) => {
+                if slot < self.vals.len() && slot < self.live.len() && self.live.at(slot) == 1 {
+                    let v = self.vals.at(slot);
+                    Option::<String>::Some(String::from_str(v.as_str()))
+                } else {
+                    Option::<String>::None
+                }
+            }
+            Option::<usize>::None => Option::<String>::None,
+        }
+    }
+
+    pub fn delete(&mut self, key: str) -> bool {
+        match self.index.get(key) {
+            Option::<usize>::Some(slot) => {
+                if slot < self.vals.len() && slot < self.live.len() && self.live.at(slot) == 1 {
+                    let mut old_val = self.vals.at(slot);
+                    old_val.free();
+                    self.vals.set(slot, String::new());
+                    self.live.set(slot, 0);
+                    true
+                } else {
+                    false
+                }
+            }
+            Option::<usize>::None => false,
+        }
+    }
+
+    pub fn free(&mut self) {
+        let n = self.vals.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant { i <= n && self.vals.len() == n }
+        {
+            let mut v = self.vals.at(i);
+            v.free();
+            i += 1;
+        }
+        self.vals.free();
+        self.live.free();
+        self.index.free();
+    }
+}
+
+pub fn push_str_bytes(out: &mut Vec<u8>, s: str) {
+    let n = len(s);
+    let mut i: usize = 0;
+    while i < n
+        invariant { i <= n }
+    {
+        out.push(str_byte_at(s, i));
+        i += 1;
+    }
+}
+
+pub fn push_vec_bytes(out: &mut Vec<u8>, src: &Vec<u8>, start: usize, count: usize) {
+    let slen = src.len();
+    if start > slen || count > slen - start {
+        return;
+    }
+    let mut i: usize = 0;
+    while i < count
+        invariant { i <= count && start <= slen && count <= slen - start && src.len() == slen }
+    {
+        out.push(src.at(start + i));
+        i += 1;
+    }
+}
+
+pub fn vec_slice_to_string(buf: &Vec<u8>, start: usize, count: usize) -> String {
+    let mut s = String::with_capacity(count);
+    let blen = buf.len();
+    if start > blen || count > blen - start {
+        return s;
+    }
+    let mut i: usize = 0;
+    while i < count
+        invariant { i <= count && start <= blen && count <= blen - start && buf.len() == blen }
+    {
+        s.push_byte(buf.at(start + i));
+        i += 1;
+    }
+    s
+}
+
+// Returns byte offset immediately after the first `\r\n\r\n`, or -1 if incomplete.
+pub fn find_header_end(buf: &Vec<u8>) -> i64 {
+    let n = buf.len();
+    if n < 4 {
+        return -1;
+    }
+    let limit = n - 3;
+    let mut i: usize = 0;
+    while i < limit
+        invariant { i <= limit && limit == n - 3 && buf.len() == n }
+    {
+        if buf.at(i) == 13 && buf.at(i + 1) == 10 && buf.at(i + 2) == 13 && buf.at(i + 3) == 10 {
+            return (i + 4) as i64;
+        }
+        i += 1;
+    }
+    -1
+}
+
+#[total]
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+#[total]
+fn hex_val(b: u8) -> i64
+    ensures { result >= -1 && result <= 15 }
+{
+    if b >= 48 && b <= 57 {
+        (b - 48) as i64
+    } else if b >= 65 && b <= 70 {
+        (b - 55) as i64
+    } else if b >= 97 && b <= 102 {
+        (b - 87) as i64
+    } else {
+        -1
+    }
+}
+
+fn eq_ascii_ci(buf: &Vec<u8>, start: usize, count: usize, lower_lit: str) -> bool {
+    let m = len(lower_lit);
+    if count != m {
+        return false;
+    }
+    let blen = buf.len();
+    if start > blen || count > blen - start {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < m
+        invariant { i <= m && count == m && start <= blen && count <= blen - start && buf.len() == blen }
+    {
+        if ascii_lower(buf.at(start + i)) != str_byte_at(lower_lit, i) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn find_crlf(buf: &Vec<u8>, start: usize, end: usize) -> i64 {
+    let blen = buf.len();
+    let hi = if end <= blen { end } else { blen };
+    if hi < 2 || start > hi - 2 {
+        return -1;
+    }
+    let limit = hi - 1;
+    let mut i = start;
+    while i < limit
+        invariant { i <= limit && limit == hi - 1 && hi <= blen && buf.len() == blen }
+    {
+        if buf.at(i) == 13 && buf.at(i + 1) == 10 {
+            return i as i64;
+        }
+        i += 1;
+    }
+    -1
+}
+
+// Parses strict non-negative decimal Content-Length capped at MAX_BODY_BYTES.
+// Return: 0 = ok (written to out_len), 400 = invalid, 413 = too large.
+fn parse_content_length(buf: &Vec<u8>, start: usize, end: usize, out_len: &mut usize) -> usize {
+    let blen = buf.len();
+    let mut lo = start;
+    let mut hi = if end <= blen { end } else { blen };
+    while lo < hi && (buf.at(lo) == 32 || buf.at(lo) == 9)
+        invariant { hi <= blen && buf.len() == blen }
+    {
+        lo += 1;
+    }
+    while hi > lo && (buf.at(hi - 1) == 32 || buf.at(hi - 1) == 9)
+        invariant { hi <= blen && buf.len() == blen }
+    {
+        hi -= 1;
+    }
+    if lo >= hi {
+        return 400;
+    }
+    let mut val: usize = 0;
+    let mut i = lo;
+    let mut too_large: bool = false;
+    while i < hi
+        invariant { i <= hi && hi <= blen && buf.len() == blen }
+    {
+        let b = buf.at(i);
+        if b < 48 || b > 57 {
+            return 400;
+        }
+        let d = (b - 48) as usize;
+        if !too_large {
+            if d > MAX_BODY_BYTES || val > (MAX_BODY_BYTES - d) / 10 {
+                too_large = true;
+            } else {
+                val = val * 10 + d;
+            }
+        }
+        i += 1;
+    }
+    if too_large {
+        return 413;
+    }
+    *out_len = val;
+    0
+}
+
+// Parses HTTP/1.1 request line and headers from `buf[0..header_end]`.
+// Returns 0 on success, 400 on malformed request, 413 on Content-Length > MAX_BODY_BYTES,
+// or 431 if `header_end > MAX_HEADER_BYTES`.
+pub fn parse_headers(buf: &Vec<u8>, header_end: usize, req: &mut HttpReq) -> usize {
+    if header_end > MAX_HEADER_BYTES {
+        return 431;
+    }
+    let blen = buf.len();
+    if header_end < 4 || header_end > blen {
+        return 400;
+    }
+    let hdr_limit = header_end - 2; // stop before final `\r\n`
+
+    // Request line: METHOD SP TARGET SP HTTP/1.1\r\n
+    let line_end_i64 = find_crlf(buf, 0, hdr_limit);
+    if line_end_i64 < 0 {
+        return 400;
+    }
+    let line_end = line_end_i64 as usize;
+    if line_end > blen {
+        return 400;
+    }
+
+    let mut sp1: i64 = -1;
+    let mut sp2: i64 = -1;
+    let mut i: usize = 0;
+    while i < line_end
+        invariant { i <= line_end && line_end <= blen && buf.len() == blen }
+    {
+        if buf.at(i) == 32 {
+            if sp1 < 0 {
+                sp1 = i as i64;
+            } else if sp2 < 0 {
+                sp2 = i as i64;
+            } else {
+                return 400;
+            }
+        }
+        i += 1;
+    }
+    if sp1 <= 0 || sp2 < 0 {
+        return 400;
+    }
+    let s1 = sp1 as usize;
+    let s2 = sp2 as usize;
+    if s2 <= s1 + 1 || s2 + 1 >= line_end {
+        return 400;
+    }
+
+    let mut method = vec_slice_to_string(buf, 0, s1);
+    let mut target = vec_slice_to_string(buf, s1 + 1, s2 - (s1 + 1));
+    let mut version = vec_slice_to_string(buf, s2 + 1, line_end - (s2 + 1));
+
+    if target.len() == 0 || target.byte_at(0) != 47 || !version.eq_str("HTTP/1.1") {
+        method.free();
+        target.free();
+        version.free();
+        return 400;
+    }
+
+    // Header lines
+    let mut pos = line_end + 2;
+    let mut saw_cl: bool = false;
+    let mut cl_val: usize = 0;
+    while pos < hdr_limit {
+        let next_end_i64 = find_crlf(buf, pos, hdr_limit);
+        if next_end_i64 < 0 {
+            method.free();
+            target.free();
+            version.free();
+            return 400;
+        }
+        let next_end = next_end_i64 as usize;
+        if next_end < pos || next_end > blen {
+            method.free();
+            target.free();
+            version.free();
+            return 400;
+        }
+        let mut colon: i64 = -1;
+        let mut j = pos;
+        while j < next_end && colon < 0
+            invariant { j <= next_end && next_end <= blen && buf.len() == blen }
+        {
+            let hb = buf.at(j);
+            if hb == 58 {
+                colon = j as i64;
+            } else if hb <= 32 || hb >= 127 {
+                method.free();
+                target.free();
+                version.free();
+                return 400;
+            }
+            j += 1;
+        }
+        if colon <= pos as i64 {
+            method.free();
+            target.free();
+            version.free();
+            return 400;
+        }
+        let cidx = colon as usize;
+        if cidx < pos || cidx > next_end {
+            method.free();
+            target.free();
+            version.free();
+            return 400;
+        }
+        if eq_ascii_ci(buf, pos, cidx - pos, "content-length") {
+            if saw_cl {
+                // Reject duplicate Content-Length headers.
+                method.free();
+                target.free();
+                version.free();
+                return 400;
+            }
+            let rc = parse_content_length(buf, cidx + 1, next_end, &mut cl_val);
+            if rc != 0 {
+                method.free();
+                target.free();
+                version.free();
+                return rc;
+            }
+            saw_cl = true;
+        }
+        pos = next_end + 2;
+    }
+
+    req.method.free();
+    req.target.free();
+    req.version.free();
+    req.method = method;
+    req.target = target;
+    req.version = version;
+    req.content_length = cl_val;
+    0
+}
+
+fn str_starts_with(s: &String, prefix: str) -> bool {
+    let slen = s.len();
+    let plen = len(prefix);
+    if slen < plen {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < plen
+        invariant { i <= plen && plen <= slen && s.len() == slen }
+    {
+        if s.byte_at(i) != str_byte_at(prefix, i) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn decode_percent_suffix(target: &String, start: usize, out: &mut String) -> bool {
+    let n = target.len();
+    let mut i = start;
+    while i < n
+        invariant { target.len() == n }
+    {
+        let b = target.byte_at(i);
+        if b == 37 {
+            if n < 3 || i > n - 3 {
+                return false;
+            }
+            let h1 = hex_val(target.byte_at(i + 1));
+            let h2 = hex_val(target.byte_at(i + 2));
+            if h1 < 0 || h2 < 0 {
+                return false;
+            }
+            out.push_byte(((h1 * 16) + h2) as u8);
+            i += 3;
+        } else {
+            out.push_byte(b);
+            i += 1;
+        }
+    }
+    true
+}
+
+fn status_line(status: usize) -> str {
+    if status == 200 {
+        "HTTP/1.1 200 OK\r\n"
+    } else if status == 201 {
+        "HTTP/1.1 201 Created\r\n"
+    } else if status == 400 {
+        "HTTP/1.1 400 Bad Request\r\n"
+    } else if status == 404 {
+        "HTTP/1.1 404 Not Found\r\n"
+    } else if status == 405 {
+        "HTTP/1.1 405 Method Not Allowed\r\n"
+    } else if status == 413 {
+        "HTTP/1.1 413 Payload Too Large\r\n"
+    } else if status == 431 {
+        "HTTP/1.1 431 Request Header Fields Too Large\r\n"
+    } else {
+        "HTTP/1.1 500 Internal Server Error\r\n"
+    }
+}
+
+pub fn build_response(status: usize, content_type: str, body: &Vec<u8>, out: &mut Vec<u8>) {
+    push_str_bytes(out, status_line(status));
+    push_str_bytes(out, "Content-Type: ");
+    push_str_bytes(out, content_type);
+    push_str_bytes(out, "\r\nContent-Length: ");
+    let mut len_str = String::new();
+    len_str.push_i64(body.len() as i64);
+    push_str_bytes(out, len_str.as_str());
+    len_str.free();
+    push_str_bytes(out, "\r\nConnection: close\r\n\r\n");
+    push_vec_bytes(out, body, 0, body.len());
+}
+
+pub fn build_text_response(status: usize, text: str, out: &mut Vec<u8>) {
+    let mut body = Vec::<u8>::new();
+    push_str_bytes(&mut body, text);
+    build_response(status, "text/plain; charset=utf-8", &body, out);
+    body.free();
+}
+
+// Routes a parsed request and writes the raw HTTP/1.1 response into `out`.
+// Returns true iff `POST /shutdown` was handled.
+pub fn route_request(req: &HttpReq, kv: &mut MemKv, req_num: usize, out: &mut Vec<u8>) -> bool {
+    if req.target.eq_str("/health") {
+        if !req.method.eq_str("GET") {
+            build_text_response(405, "Method Not Allowed", out);
+            return false;
+        }
+        let mut js = String::from_str("{\"status\":\"ok\",\"requests\":");
+        js.push_i64(req_num as i64);
+        js.push_str("}");
+        let mut body = Vec::<u8>::new();
+        push_str_bytes(&mut body, js.as_str());
+        build_response(200, "application/json", &body, out);
+        body.free();
+        js.free();
+        return false;
+    }
+
+    if req.target.eq_str("/shutdown") {
+        if !req.method.eq_str("POST") {
+            build_text_response(405, "Method Not Allowed", out);
+            return false;
+        }
+        build_text_response(200, "BYE", out);
+        return true;
+    }
+
+    if str_starts_with(&req.target, "/echo/") {
+        if !req.method.eq_str("GET") {
+            build_text_response(405, "Method Not Allowed", out);
+            return false;
+        }
+        let mut decoded = String::new();
+        if !decode_percent_suffix(&req.target, 6, &mut decoded) {
+            decoded.free();
+            build_text_response(400, "Bad Request", out);
+            return false;
+        }
+        build_text_response(200, decoded.as_str(), out);
+        decoded.free();
+        return false;
+    }
+
+    if str_starts_with(&req.target, "/kv/") {
+        let mut key = String::new();
+        if !decode_percent_suffix(&req.target, 4, &mut key) || key.len() == 0 {
+            key.free();
+            build_text_response(400, "Bad Request", out);
+            return false;
+        }
+        if req.method.eq_str("POST") {
+            let val = vec_slice_to_string(&req.body, 0, req.body.len());
+            kv.put(key.as_str(), val);
+            key.free();
+            build_text_response(201, "OK", out);
+            return false;
+        } else if req.method.eq_str("GET") {
+            match kv.get(key.as_str()) {
+                Option::<String>::Some(v) => {
+                    let mut val = v;
+                    build_text_response(200, val.as_str(), out);
+                    val.free();
+                }
+                Option::<String>::None => {
+                    build_text_response(404, "Not Found", out);
+                }
+            }
+            key.free();
+            return false;
+        } else if req.method.eq_str("DELETE") {
+            let removed = kv.delete(key.as_str());
+            key.free();
+            if removed {
+                build_text_response(200, "DELETED", out);
+            } else {
+                build_text_response(404, "Not Found", out);
+            }
+            return false;
+        } else {
+            key.free();
+            build_text_response(405, "Method Not Allowed", out);
+            return false;
+        }
+    }
+
+    build_text_response(404, "Not Found", out);
+    false
+}
