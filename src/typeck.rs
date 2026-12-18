@@ -349,6 +349,10 @@ impl TypeChecker {
             mir_fns.push(mir_fn);
         }
 
+        // Pass 4: enforce #[total] termination soundness across the whole call graph
+        // (reject non-#[total] callees, require matching `decreases` on all recursive SCCs).
+        check_total_call_graph(&mir_fns)?;
+
         Ok(MirProgram {
             structs: self.structs.clone(),
             enums: self.enums.clone(),
@@ -5059,5 +5063,293 @@ fn expr_always_returns(expr: &MirExpr) -> bool {
             !arms.is_empty() && arms.iter().all(|a| expr_always_returns(&a.body))
         }
         _ => false,
+    }
+}
+
+fn check_total_call_graph(functions: &[MirFn]) -> Result<(), Diagnostic> {
+    let edges: Vec<Vec<(FnId, Span)>> = functions
+        .iter()
+        .map(|f| {
+            let mut calls = Vec::new();
+            collect_body_calls_block(&f.body, &mut calls);
+            calls
+        })
+        .collect();
+
+    for (fid, func) in functions.iter().enumerate() {
+        if !func.is_total {
+            continue;
+        }
+        for &(callee, span) in &edges[fid] {
+            if !functions[callee].is_total {
+                return Err(Diagnostic::new(
+                    DiagStage::TypeCheck,
+                    Some(span),
+                    format!(
+                        "#[total] function '{}' cannot call non-#[total] function '{}'",
+                        func.name, functions[callee].name
+                    ),
+                ));
+            }
+        }
+    }
+
+    let (sccs, _) = compute_call_sccs(functions);
+    for scc in &sccs {
+        let is_cycle = scc.len() > 1 || edges[scc[0]].iter().any(|&(c, _)| c == scc[0]);
+        if !is_cycle || !scc.iter().any(|&fid| functions[fid].is_total) {
+            continue;
+        }
+        let first_fid = scc[0];
+        let expected_arity = functions[first_fid].decreases.len();
+        for &fid in scc {
+            let func = &functions[fid];
+            if func.decreases.is_empty() {
+                let kind = if scc.len() > 1 {
+                    "mutually recursive"
+                } else {
+                    "recursive"
+                };
+                return Err(Diagnostic::new(
+                    DiagStage::TypeCheck,
+                    Some(func.span),
+                    format!(
+                        "{kind} #[total] function '{}' must specify a 'decreases {{ ... }}' termination measure",
+                        func.name
+                    ),
+                ));
+            }
+            if func.decreases.len() != expected_arity {
+                return Err(Diagnostic::new(
+                    DiagStage::TypeCheck,
+                    Some(func.span),
+                    format!(
+                        "mutually recursive #[total] functions '{}' and '{}' must have the same number of 'decreases' clauses ({} vs {})",
+                        functions[first_fid].name,
+                        func.name,
+                        expected_arity,
+                        func.decreases.len()
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Computes strongly connected components of the executable call graph using Tarjan's algorithm.
+/// Returns `(sccs, fn_to_scc_id)`.
+pub(crate) fn compute_call_sccs(functions: &[MirFn]) -> (Vec<Vec<FnId>>, Vec<usize>) {
+    struct Tarjan {
+        edges: Vec<Vec<FnId>>,
+        next_index: usize,
+        indices: Vec<Option<usize>>,
+        lowlinks: Vec<usize>,
+        on_stack: Vec<bool>,
+        stack: Vec<FnId>,
+        sccs: Vec<Vec<FnId>>,
+        fn_scc: Vec<usize>,
+    }
+
+    impl Tarjan {
+        fn visit(&mut self, v: FnId) {
+            let idx = self.next_index;
+            self.next_index += 1;
+            self.indices[v] = Some(idx);
+            self.lowlinks[v] = idx;
+            self.stack.push(v);
+            self.on_stack[v] = true;
+
+            for i in 0..self.edges[v].len() {
+                let w = self.edges[v][i];
+                if self.indices[w].is_none() {
+                    self.visit(w);
+                    self.lowlinks[v] = self.lowlinks[v].min(self.lowlinks[w]);
+                } else if self.on_stack[w] {
+                    self.lowlinks[v] = self.lowlinks[v].min(self.indices[w].unwrap());
+                }
+            }
+
+            if self.lowlinks[v] == idx {
+                let scc_id = self.sccs.len();
+                let mut comp = Vec::new();
+                while let Some(w) = self.stack.pop() {
+                    self.on_stack[w] = false;
+                    self.fn_scc[w] = scc_id;
+                    comp.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                self.sccs.push(comp);
+            }
+        }
+    }
+
+    let n = functions.len();
+    let edges: Vec<Vec<FnId>> = functions
+        .iter()
+        .map(|f| {
+            let mut calls = Vec::new();
+            collect_body_calls_block(&f.body, &mut calls);
+            let mut ids = Vec::with_capacity(calls.len());
+            for (cid, _) in calls {
+                if !ids.contains(&cid) {
+                    ids.push(cid);
+                }
+            }
+            ids
+        })
+        .collect();
+
+    let mut t = Tarjan {
+        edges,
+        next_index: 0,
+        indices: vec![None; n],
+        lowlinks: vec![0; n],
+        on_stack: vec![false; n],
+        stack: Vec::new(),
+        sccs: Vec::new(),
+        fn_scc: vec![0; n],
+    };
+    for v in 0..n {
+        if t.indices[v].is_none() {
+            t.visit(v);
+        }
+    }
+    (t.sccs, t.fn_scc)
+}
+
+fn collect_body_calls_block(block: &MirBlock, out: &mut Vec<(FnId, Span)>) {
+    for stmt in &block.stmts {
+        match stmt {
+            MirStmt::Let { init, .. } | MirStmt::Expr(init) => collect_body_calls_expr(init, out),
+            MirStmt::Assign { place, value, .. } => {
+                collect_body_calls_place(place, out);
+                collect_body_calls_expr(value, out);
+            }
+            MirStmt::Return { value: Some(v), .. } => collect_body_calls_expr(v, out),
+            MirStmt::While {
+                cond, body, step, ..
+            } => {
+                collect_body_calls_expr(cond, out);
+                collect_body_calls_block(body, out);
+                if let Some(s) = step {
+                    collect_body_calls_block(s, out);
+                }
+            }
+            MirStmt::Return { value: None, .. }
+            | MirStmt::Break { .. }
+            | MirStmt::Continue { .. }
+            | MirStmt::Assert { .. }
+            | MirStmt::Assume { .. } => {}
+        }
+    }
+    if let Some(t) = &block.tail {
+        collect_body_calls_expr(t, out);
+    }
+}
+
+fn collect_body_calls_place(place: &MirPlace, out: &mut Vec<(FnId, Span)>) {
+    match &place.kind {
+        MirPlaceKind::Local(_) => {}
+        MirPlaceKind::Deref(e) => collect_body_calls_expr(e, out),
+        MirPlaceKind::Field { base, .. } => collect_body_calls_place(base, out),
+        MirPlaceKind::Index { base, index, .. } => {
+            collect_body_calls_place(base, out);
+            collect_body_calls_expr(index, out);
+        }
+    }
+}
+
+fn collect_body_calls_expr(expr: &MirExpr, out: &mut Vec<(FnId, Span)>) {
+    match &expr.kind {
+        MirExprKind::Call { callee, args } => {
+            out.push((*callee, expr.span));
+            for a in args {
+                collect_body_calls_expr(a, out);
+            }
+        }
+        MirExprKind::ExternCall { args, .. }
+        | MirExprKind::BuiltinCall { args, .. }
+        | MirExprKind::ArrayLit(args) => {
+            for a in args {
+                collect_body_calls_expr(a, out);
+            }
+        }
+        MirExprKind::StructLit { fields, .. } => {
+            for f in fields {
+                collect_body_calls_expr(f, out);
+            }
+        }
+        MirExprKind::EnumLit {
+            payload: Some(p), ..
+        } => collect_body_calls_expr(p, out),
+        MirExprKind::If {
+            cond,
+            then_block,
+            else_expr,
+        } => {
+            collect_body_calls_expr(cond, out);
+            collect_body_calls_block(then_block, out);
+            if let Some(e) = else_expr {
+                collect_body_calls_expr(e, out);
+            }
+        }
+        MirExprKind::Match { scrutinee, arms } => {
+            collect_body_calls_expr(scrutinee, out);
+            for arm in arms {
+                collect_body_calls_expr(&arm.body, out);
+            }
+        }
+        MirExprKind::Block(b) => collect_body_calls_block(b, out),
+        MirExprKind::Binary { lhs, rhs, .. }
+        | MirExprKind::Index {
+            base: lhs,
+            index: rhs,
+            ..
+        }
+        | MirExprKind::HeapRealloc {
+            ptr: lhs,
+            new_count: rhs,
+            ..
+        }
+        | MirExprKind::HeapRead {
+            ptr: lhs,
+            index: rhs,
+            ..
+        }
+        | MirExprKind::StrFromRaw { ptr: lhs, len: rhs } => {
+            collect_body_calls_expr(lhs, out);
+            collect_body_calls_expr(rhs, out);
+        }
+        MirExprKind::Unary { expr: inner, .. }
+        | MirExprKind::Cast { expr: inner, .. }
+        | MirExprKind::Deref(inner)
+        | MirExprKind::Field { base: inner, .. }
+        | MirExprKind::Len(inner)
+        | MirExprKind::ArrayRepeat { elem: inner, .. }
+        | MirExprKind::HeapAlloc { count: inner, .. }
+        | MirExprKind::HeapFree { ptr: inner }
+        | MirExprKind::HeapIsNull { ptr: inner }
+        | MirExprKind::StrPtr(inner) => collect_body_calls_expr(inner, out),
+        MirExprKind::HeapWrite {
+            ptr, index, value, ..
+        } => {
+            collect_body_calls_expr(ptr, out);
+            collect_body_calls_expr(index, out);
+            collect_body_calls_expr(value, out);
+        }
+        MirExprKind::SubSlice {
+            base, start, end, ..
+        } => {
+            collect_body_calls_expr(base, out);
+            collect_body_calls_expr(start, out);
+            collect_body_calls_expr(end, out);
+        }
+        MirExprKind::AddrOf { place, .. } | MirExprKind::ArrayToSlice { place, .. } => {
+            collect_body_calls_place(place, out);
+        }
+        _ => {}
     }
 }

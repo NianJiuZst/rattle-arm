@@ -4099,3 +4099,139 @@ fn main() -> i64 {
     let (ok, _, stderr) = check_source_cli("valid_nll_and_reborrows", valid_cases);
     assert!(ok, "valid NLL/reborrow cases failed: {stderr}");
 }
+
+#[test]
+fn total_termination_call_graph_scc_and_non_total_callees_s4() {
+    let rejected_cases = [
+        (
+            "2a_mutual_total_no_decreases",
+            r#"
+#[total] fn a(n: i64) -> i64 { b(n) }
+#[total] fn b(n: i64) -> i64 { a(n) }
+fn main() -> i64 { a(5) }
+"#,
+            "mutually recursive #[total]",
+        ),
+        (
+            "2b_mutual_total_with_unchanged_decreases",
+            r#"
+#[total] fn a(n: i64) -> i64 requires { n >= 0 } decreases { n } { b(n) }
+#[total] fn b(n: i64) -> i64 requires { n >= 0 } decreases { n } { a(n) }
+fn main() -> i64 { a(5) }
+"#,
+            "does not strictly decrease",
+        ),
+        (
+            "2c_mutual_total_3cycle",
+            r#"
+#[total] fn a(n: i64) -> i64 { b(n) }
+#[total] fn b(n: i64) -> i64 { c(n) }
+#[total] fn c(n: i64) -> i64 { a(n) }
+fn main() -> i64 { a(5) }
+"#,
+            "mutually recursive #[total]",
+        ),
+        (
+            "2d_total_calls_non_total_rec",
+            r#"
+fn loop_forever(n: i64) -> i64 { loop_forever(n) }
+#[total] fn caller(n: i64) -> i64 { loop_forever(n) }
+fn main() -> i64 { caller(1) }
+"#,
+            "cannot call non-#[total]",
+        ),
+        (
+            "2e_total_calls_non_total_while",
+            r#"
+fn spin() -> i64 {
+    let mut x: i64 = 0;
+    while x == 0 { x = 0; }
+    x
+}
+#[total] fn caller() -> i64 { spin() }
+fn main() -> i64 { caller() }
+"#,
+            "cannot call non-#[total]",
+        ),
+        (
+            "2f_mutual_methods_total",
+            r#"
+struct S { v: i64 }
+impl S {
+    #[total] fn a(&self) -> i64 { self.b() }
+    #[total] fn b(&self) -> i64 { self.a() }
+}
+fn main() -> i64 { let s = S { v: 1 }; s.a() }
+"#,
+            "mutually recursive #[total]",
+        ),
+        (
+            "2g_mutual_generics_total",
+            r#"
+#[total] fn ga<T>(x: T) -> i64 { gb(x) }
+#[total] fn gb<T>(x: T) -> i64 { ga(x) }
+fn main() -> i64 { ga(1) }
+"#,
+            "mutually recursive #[total]",
+        ),
+        (
+            "2i_mutual_total_decreasing_one_way",
+            r#"
+#[total] fn a(n: i64) -> i64 requires { n >= 0 } decreases { n } {
+    if n == 0 { 0 } else { b(n - 1) }
+}
+#[total] fn b(n: i64) -> i64 requires { n >= 0 } decreases { n } { a(n) }
+fn main() -> i64 { a(5) }
+"#,
+            "does not strictly decrease",
+        ),
+        (
+            "mutual_total_decreases_arity_mismatch",
+            r#"
+#[total] fn a(n: i64, m: i64) -> i64 requires { n >= 0 && m >= 0 } decreases { n } decreases { m } {
+    if n == 0 || m == 0 { 0 } else { b(n - 1, m - 1) }
+}
+#[total] fn b(n: i64, m: i64) -> i64 requires { n >= 0 && m >= 0 } decreases { n } {
+    if n == 0 { 0 } else { a(n - 1, m) }
+}
+fn main() -> i64 { a(3, 3) }
+"#,
+            "same number of 'decreases' clauses",
+        ),
+    ];
+
+    for (name, src, needle) in rejected_cases {
+        let (ok, _, stderr) = check_source_cli(name, src);
+        assert!(!ok, "expected {name} to be rejected");
+        assert!(stderr.contains(needle), "{name} stderr: {stderr}");
+    }
+
+    // Valid strictly decreasing mutual recursion must verify and run natively
+    let valid_mutual = r#"
+#[total]
+fn is_even(n: i64) -> bool
+    requires { n >= 0 }
+    decreases { n }
+{
+    if n == 0 { true } else { is_odd(n - 1) }
+}
+
+#[total]
+fn is_odd(n: i64) -> bool
+    requires { n >= 0 }
+    decreases { n }
+{
+    if n == 0 { false } else { is_even(n - 1) }
+}
+
+fn main() -> i64 {
+    println_bool(is_even(10));
+    println_bool(is_odd(10));
+    println_bool(is_odd(9));
+    0
+}
+"#;
+    let (code, stdout, stderr) = run_source_native("valid_mutual_total", valid_mutual, false, true);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(stdout, "true\nfalse\ntrue\n");
+}

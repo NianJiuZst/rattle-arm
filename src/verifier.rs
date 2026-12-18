@@ -58,11 +58,13 @@ impl VerificationReport {
 
 /// Verifies all functions in `program` and marks proved bounds/division checks directly in MIR.
 pub fn verify_program(program: &mut MirProgram) -> Result<VerificationReport, Diagnostic> {
+    let (sccs, fn_scc) = crate::typeck::compute_call_sccs(&program.functions);
+    let scc_sizes: Vec<usize> = sccs.iter().map(Vec::len).collect();
     let mut report = VerificationReport::default();
     let mut proved_checks: HashSet<CheckId> = HashSet::new();
 
     for fid in 0..program.functions.len() {
-        let mut verifier = FnVerifier::new(program, fid);
+        let mut verifier = FnVerifier::new(program, fid, &fn_scc, &scc_sizes);
         let summary = verifier.verify()?;
         proved_checks.extend(verifier.proved_checks);
         report.total_obligations_proved += summary.obligations_proved;
@@ -344,6 +346,8 @@ struct SymState {
 struct FnVerifier<'a> {
     program: &'a MirProgram,
     func: &'a MirFn,
+    fn_scc: &'a [usize],
+    scc_sizes: &'a [usize],
     summary: FnVerifySummary,
     proved_checks: HashSet<CheckId>,
     fresh_counter: usize,
@@ -353,11 +357,18 @@ struct FnVerifier<'a> {
 }
 
 impl<'a> FnVerifier<'a> {
-    fn new(program: &'a MirProgram, fid: FnId) -> Self {
+    fn new(
+        program: &'a MirProgram,
+        fid: FnId,
+        fn_scc: &'a [usize],
+        scc_sizes: &'a [usize],
+    ) -> Self {
         let func = &program.functions[fid];
         Self {
             program,
             func,
+            fn_scc,
+            scc_sizes,
             summary: FnVerifySummary {
                 name: func.name.clone(),
                 is_total: func.is_total,
@@ -2246,8 +2257,24 @@ impl<'a> FnVerifier<'a> {
                     callee_pre_state.locals.insert(pid, bound_val);
                 }
 
-                // 1. Check recursive termination measure if calling self
-                if *callee == self.func.id && !self.entry_decreases.is_empty() {
+                // 1. Check recursive termination measure across self- and mutual-SCC call edges
+                let my_scc = self.fn_scc[self.func.id];
+                let in_same_cycle = *callee == self.func.id
+                    || (self.fn_scc[*callee] == my_scc && self.scc_sizes[my_scc] > 1);
+                if in_same_cycle && !self.entry_decreases.is_empty() {
+                    if callee_fn.decreases.len() != self.entry_decreases.len() {
+                        return Err(Diagnostic::new(
+                            DiagStage::Verifier,
+                            Some(expr.span),
+                            format!(
+                                "recursive call from '{}' to '{}' has mismatched 'decreases' clause count ({} vs {})",
+                                self.func.name,
+                                callee_fn.name,
+                                self.entry_decreases.len(),
+                                callee_fn.decreases.len()
+                            ),
+                        ));
+                    }
                     for (dec, entry_m) in callee_fn
                         .decreases
                         .iter()
