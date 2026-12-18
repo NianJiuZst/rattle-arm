@@ -125,6 +125,12 @@ impl ModuleLoader {
                     if u.path.len() >= 2 && u.path[0] == "std" {
                         let std_mod = &u.path[1];
                         self.load_std_module(std_mod, u.span)?;
+                    } else if u.path.len() == 1 && u.path[0] == "std" && !u.group.is_empty() {
+                        for item in &u.group {
+                            if item.name != "*" {
+                                self.load_std_module(&item.name, item.span)?;
+                            }
+                        }
                     }
                     uses.push(u);
                 }
@@ -158,7 +164,18 @@ impl ModuleLoader {
         let mut imports = HashMap::new();
         let mut globs = Vec::new();
         for u in uses {
-            if u.path.last().is_some_and(|s| s == "*") {
+            if !u.group.is_empty() {
+                let prefix = u.path.join("::");
+                for item in u.group {
+                    if item.name == "*" {
+                        globs.push(prefix.clone());
+                    } else {
+                        let full = format!("{prefix}::{}", item.name);
+                        let short = item.alias.unwrap_or(item.name);
+                        imports.insert(short, full);
+                    }
+                }
+            } else if u.path.last().is_some_and(|s| s == "*") {
                 let mod_path = u.path[..u.path.len() - 1].join("::");
                 globs.push(mod_path);
             } else {

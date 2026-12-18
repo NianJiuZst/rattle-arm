@@ -430,15 +430,77 @@ impl Parser {
         let start = self.expect(&TokenKind::Use, "'use'")?.span;
         let (first, _) = self.expect_ident("module or item path")?;
         let mut path = vec![first];
+        let mut group = Vec::new();
         while self.eat(&TokenKind::ColonColon) {
             if self.eat(&TokenKind::Star) {
                 path.push("*".to_string());
+                break;
+            }
+            if self.eat(&TokenKind::LBrace) {
+                while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+                    if self.check(&TokenKind::Star) {
+                        let star_span = self.advance().span;
+                        if self.check(&TokenKind::As) {
+                            return Err(Diagnostic::new(
+                                DiagStage::Parser,
+                                Some(self.peek().span),
+                                "wildcard import '*' cannot have an alias",
+                            ));
+                        }
+                        group.push(UseItem {
+                            name: "*".to_string(),
+                            alias: None,
+                            span: star_span,
+                        });
+                    } else {
+                        let (name, item_start) =
+                            self.expect_ident("item name inside grouped use")?;
+                        let (alias, item_end) = if self.eat(&TokenKind::As) {
+                            let (a, aspan) = self.expect_ident("alias name")?;
+                            (Some(a), aspan)
+                        } else {
+                            (None, item_start)
+                        };
+                        group.push(UseItem {
+                            name,
+                            alias,
+                            span: item_start.merge(item_end),
+                        });
+                    }
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                let rbrace = self
+                    .expect(&TokenKind::RBrace, "'}' to close grouped use import")?
+                    .span;
+                if group.is_empty() {
+                    return Err(Diagnostic::new(
+                        DiagStage::Parser,
+                        Some(rbrace),
+                        "empty grouped use import '{ }'",
+                    ));
+                }
                 break;
             }
             let (seg, _) = self.expect_ident("path segment")?;
             path.push(seg);
         }
         let alias = if self.eat(&TokenKind::As) {
+            if !group.is_empty() {
+                return Err(Diagnostic::new(
+                    DiagStage::Parser,
+                    Some(self.peek().span),
+                    "alias 'as' is not allowed after a grouped use import; alias items inside '{...}'",
+                ));
+            }
+            if path.last().is_some_and(|s| s == "*") {
+                return Err(Diagnostic::new(
+                    DiagStage::Parser,
+                    Some(self.peek().span),
+                    "wildcard import '*' cannot have an alias",
+                ));
+            }
             Some(self.expect_ident("alias name")?.0)
         } else {
             None
@@ -449,6 +511,7 @@ impl Parser {
         Ok(UseDecl {
             path,
             alias,
+            group,
             span: start.merge(end),
         })
     }

@@ -48,6 +48,15 @@ pub struct ModDecl {
 pub struct UseDecl {
     pub path: Vec<String>,
     pub alias: Option<String>,
+    /// Non-empty for grouped imports such as `use std::option::{Option, Result as R, *};`.
+    pub group: Vec<UseItem>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct UseItem {
+    pub name: String,
+    pub alias: Option<String>,
     pub span: Span,
 }
 

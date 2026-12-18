@@ -409,7 +409,7 @@ unsafe {
 ### 4.6 Zero-Overhead Verified Codegen vs. `--unproved`
 
 - **Default (verified) mode**: every statically proved array index, sub-slice range, and integer division/remainder is tagged `proved` in MIR so CFG lowering omits the runtime check completely.
-- **`--unproved` mode**: skips the SMT verifier for rapid prototyping. Because checks are not marked proved, CFG lowering inserts runtime bounds checks, slice-range checks, and integer div-by-zero traps (exiting with status code `101` on violation).
+- **`--unproved` mode**: skips the SMT verifier for rapid prototyping. Because checks are not marked proved, CFG lowering inserts runtime bounds checks and slice-range checks (exiting with status code `101` on violation) and integer div-by-zero traps (exiting with status code `102` on violation).
 
 ---
 
@@ -647,7 +647,8 @@ Always available in every module without `use`:
 | Exit Code | Meaning |
 |---|---|
 | `0` | Normal termination |
-| `101` | Runtime bounds check, slice-range check, or integer division-by-zero panic (in `--unproved` mode) |
+| `101` | Runtime bounds check or slice-range check panic (in `--unproved` mode) |
+| `102` | Runtime integer division/remainder-by-zero panic (in `--unproved` mode) |
 | `103` | Runtime test/assertion failure (`runtime_assert`, `assert_eq_*`, `assert_approx_f64`) |
 | `104` | Out-of-memory panic in `__rt_alloc` / `__rt_realloc` |
 

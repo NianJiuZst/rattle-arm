@@ -230,7 +230,19 @@ impl Formatter {
         self.write_indent(indent);
         self.out.push_str("use ");
         self.out.push_str(&u.path.join("::"));
-        if let Some(alias) = &u.alias {
+        if !u.group.is_empty() {
+            self.out.push_str("::{");
+            for (i, item) in u.group.iter().enumerate() {
+                if i > 0 {
+                    self.out.push_str(", ");
+                }
+                self.out.push_str(&item.name);
+                if let Some(alias) = &item.alias {
+                    let _ = write!(self.out, " as {alias}");
+                }
+            }
+            self.out.push('}');
+        } else if let Some(alias) = &u.alias {
             let _ = write!(self.out, " as {alias}");
         }
         self.out.push(';');
