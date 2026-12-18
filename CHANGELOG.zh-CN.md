@@ -5,6 +5,12 @@
 ## [未发布]
 
 ### 修复
+- **短路 `&&` / `||` 右侧状态与控制流可靠性修复（`src/verifier.rs`）**：
+  - 抽取 `verify_short_circuit`，按 `if lhs { rhs } else { false }` / `if lhs { true } else { rhs }` 精确守卫并保留右侧路径事实（修复 `if a < v.len() && b < v.len() { v.at(b) }`），通过穷尽式 `merge_sym_val` 合并右侧局部与引用修改（封堵 `if flag && set_one(p) {}` 虚假证明 `ensures { *p == 0 }` 的漏洞），跳过不可达右侧分支并正确处理右侧 `return`/`break`/`continue`（`#D13`）。
+- **Linux `fsync` 兼容性修复（`src/codegen/runtime_c.rs`）**：
+  - 在 `rt_fs_write_mode` 中允许 `fsync(fd)` 在非普通文件上返回 `EINVAL`/`ENOTSUP`，确保写入 `/dev/null` 或管道正常成功，同时对真实 I/O 错误继续返回失败。
+- **CLI `BrokenPipe` 优雅退出（`src/main.rs`）**：
+  - 新增 `write_stdout` 忽略 `io::ErrorKind::BrokenPipe`，避免 `check`/`build`/`emit-mir`/`emit-asm`/帮助输出在下游提前关闭管道时触发 panic（`#D12`）。
 - **块结尾控制流语句边界修复（`src/parser.rs`）**：
   - 在 `parse_block` 语句位置遇 `}` 结束的 `if`/`match`/块表达式后立即结束语句，不再将下一句前导 `*` 误解析为二元乘法，修复 `if flag { break; } *x = 0;` 与 `if flag { r = &b; } *r`，并保留括号与表达式位置语义（`#D9`）。
 - **`ensures` 内 `result` 字段方法调用与字段可见性强制（`src/typeck.rs`、`src/ast.rs`、`src/module.rs`、`src/generics.rs`、`src/mir.rs`）**：
@@ -41,6 +47,8 @@
   - 将文档中运行时整数除零 panic 退出码由 `101` 修正为与 ARM64/x86-64 后端一致的 `102`。
 
 ### 新增
+- **`std::net` 超时、二进制读写与 `listen` Backlog 升级（`src/stdlib.rs`、`src/codegen/runtime_c.rs`）**：
+  - 新增 `TcpListener::set_accept_timeout_ms`（基于 POSIX `poll(2)`，兼容 macOS/BSD 与 Linux）、`TcpStream::{set_read_timeout_ms, set_write_timeout_ms, write_bytes, read_bytes}`（干净 EOF 返回 `Some(空 Vec)`，超时或错误返回 `None`），并将 `listen` backlog 由 `16` 提升至 `128`。
 - **持久化二进制 `std::fs` 与字符串/Vec 辅助接口（`src/stdlib.rs`、`src/codegen/runtime_c.rs`）**：
   - 新增 `std::string::str_byte_at`、`String::push_str` 底层 `__rt_memcpy_at`（含偏移溢出检查）、`Vec::from_raw_parts`（`requires { len <= cap }`）、`Vec::as_ptr` 与持久化 `std::fs::{append_string, write_bytes, append_bytes, read_bytes, rename}`（校验 `fwrite`/`fflush`/`fsync`/`fclose`，安全支持 0 字节创建与读取）。
 - **`std::process::exit(code: i32)`（`src/stdlib.rs`、`src/codegen/runtime_c.rs`、`src/module.rs`）**：

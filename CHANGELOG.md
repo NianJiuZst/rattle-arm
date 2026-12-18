@@ -5,6 +5,12 @@ All notable changes to **Rattle-ARM (`rattlec`)** are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- **Short-Circuit `&&` / `||` RHS State & Flow Soundness (`src/verifier.rs`)**:
+  - Factored `verify_short_circuit` so `lhs && rhs` and `lhs || rhs` preserve and guard RHS path facts (fixing `if a < v.len() && b < v.len() { v.at(b) }`), merge RHS local/reference mutations via exhaustive `merge_sym_val` (closing a soundness gap where `if flag && set_one(p) {}` falsely proved `ensures { *p == 0 }`), skip dead RHS branches, adopt `rhs_state` directly when short-circuiting is unreachable, and respect RHS `return`/`break`/`continue` (`#D13`).
+- **Linux `fsync` Portability (`src/codegen/runtime_c.rs`)**:
+  - Tolerated `EINVAL` and `ENOTSUP` from `fsync(fd)` in `rt_fs_write_mode` so writes to `/dev/null` and pipes succeed while real I/O failures still fail.
+- **Clean `BrokenPipe` Exit in CLI (`src/main.rs`)**:
+  - Added `write_stdout` ignoring `io::ErrorKind::BrokenPipe` across `check`, `build`, `emit-mir`, `emit-asm`, and help output (`#D12`).
 - **Block-Ended Statement Boundaries (`src/parser.rs`)**:
   - Stopped `parse_block` from continuing into binary operators after unparenthesized `if`/`match`/block statements ending in `}`, fixing `if flag { break; } *x = 0;` and `if flag { r = &b; } *r` while keeping `(if c { ... }) * 3` and expression positions intact (`#D9`).
 - **Method Calls on `result` Fields & Struct Field Visibility (`src/typeck.rs`, `src/ast.rs`, `src/module.rs`, `src/generics.rs`, `src/mir.rs`)**:
@@ -41,6 +47,8 @@ All notable changes to **Rattle-ARM (`rattlec`)** are documented in this file.
   - Corrected documented runtime integer div-by-zero panic exit code from `101` to `102` matching ARM64/x86-64 backends.
 
 ### Added
+- **`std::net` Timeouts, Binary I/O & Backlog (`src/stdlib.rs`, `src/codegen/runtime_c.rs`)**:
+  - Added `TcpListener::set_accept_timeout_ms` (POSIX `poll(2)` so macOS/BSD and Linux both time out reliably), `TcpStream::{set_read_timeout_ms, set_write_timeout_ms, write_bytes, read_bytes}` (`Some(empty Vec)` on clean EOF vs `None` on timeout/error), and raised `listen` backlog from `16` to `128`.
 - **Durable Binary `std::fs` & String/Vec Helpers (`src/stdlib.rs`, `src/codegen/runtime_c.rs`)**:
   - Added `std::string::str_byte_at`, overflow-checked `__rt_memcpy_at` backing `String::push_str`, `Vec::from_raw_parts` (`requires { len <= cap }`), `Vec::as_ptr`, and durable `std::fs::{append_string, write_bytes, append_bytes, read_bytes, rename}` (`fflush` + `fsync` + `fclose`, safe 0-byte creates/reads).
 - **`std::process::exit(code: i32)` (`src/stdlib.rs`, `src/codegen/runtime_c.rs`, `src/module.rs`)**:

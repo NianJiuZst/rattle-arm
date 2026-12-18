@@ -3087,3 +3087,27 @@ fn main() {
         assert_eq!(code, 0, "opt={opt}, stderr: {stderr}");
     }
 }
+
+#[test]
+fn cli_broken_pipe_exits_cleanly_d12() {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = Command::new(rattlec_bin())
+        .args(["check", "examples/systems_demo.rt"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rattlec check");
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut buf = [0u8; 16];
+        let _ = stdout.read(&mut buf);
+        drop(stdout);
+    }
+    let out = child.wait_with_output().expect("wait rattlec check");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && !stderr.contains("panicked"),
+        "expected clean exit on BrokenPipe, got {:?}, stderr:\n{stderr}",
+        out.status.code()
+    );
+}

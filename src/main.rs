@@ -1,3 +1,4 @@
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -60,6 +61,15 @@ fn subcommand_usage(cmd: &str) -> Option<&'static str> {
     }
 }
 
+fn write_stdout(s: &str) -> Result<(), String> {
+    let mut out = io::stdout().lock();
+    match out.write_all(s.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(format!("failed to write stdout: {e}")),
+    }
+}
+
 fn main() -> ExitCode {
     match run_cli() {
         Ok(code) => code,
@@ -73,7 +83,7 @@ fn main() -> ExitCode {
 fn run_cli() -> Result<ExitCode, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
-        print!("{}", usage());
+        write_stdout(usage())?;
         return Ok(ExitCode::SUCCESS);
     }
     if matches!(args[0].as_str(), "-V" | "--version" | "version") {
@@ -88,7 +98,7 @@ fn run_cli() -> Result<ExitCode, String> {
                 .get(1)
                 .is_some_and(|a| matches!(a.as_str(), "-h" | "--help"))
             {
-                print!("{}", subcommand_usage("targets").unwrap());
+                write_stdout(subcommand_usage("targets").unwrap())?;
                 return Ok(ExitCode::SUCCESS);
             }
             let host = Target::host().map(|t| t.triple()).unwrap_or("unknown");
@@ -104,7 +114,7 @@ fn run_cli() -> Result<ExitCode, String> {
                 .get(1)
                 .is_some_and(|a| matches!(a.as_str(), "-h" | "--help"))
             {
-                print!("{}", subcommand_usage("lsp").unwrap());
+                write_stdout(subcommand_usage("lsp").unwrap())?;
                 return Ok(ExitCode::SUCCESS);
             }
             lsp::run_lsp()?;
@@ -115,7 +125,7 @@ fn run_cli() -> Result<ExitCode, String> {
                 .get(1)
                 .is_some_and(|a| matches!(a.as_str(), "-h" | "--help"))
             {
-                print!("{}", subcommand_usage("new").unwrap());
+                write_stdout(subcommand_usage("new").unwrap())?;
                 return Ok(ExitCode::SUCCESS);
             }
             let name = args
@@ -180,7 +190,7 @@ fn run_cli() -> Result<ExitCode, String> {
             "--no-main" => no_main = true,
             "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => {
-                print!("{}", subcommand_usage(cmd).unwrap_or_else(|| usage()));
+                write_stdout(subcommand_usage(cmd).unwrap_or_else(|| usage()))?;
                 return Ok(ExitCode::SUCCESS);
             }
             flag if flag.starts_with('-') => {
@@ -261,7 +271,7 @@ fn run_cli() -> Result<ExitCode, String> {
                 }
             };
             if let Some(rep) = report {
-                print!("{}", rep.render());
+                write_stdout(&rep.render())?;
                 if let Some(cp) = cert_path {
                     let json = cert::render_certificate_json(&filename, &source, target, &rep);
                     std::fs::write(&cp, json).map_err(|e| {
@@ -284,7 +294,7 @@ fn run_cli() -> Result<ExitCode, String> {
         "emit-mir" => {
             let artifact =
                 compile_source(&source, &opts).map_err(|d| d.render(&filename, &source))?;
-            print!("{}", artifact.cfg.dump());
+            write_stdout(&artifact.cfg.dump())?;
             Ok(ExitCode::SUCCESS)
         }
         "emit-asm" => {
@@ -294,7 +304,7 @@ fn run_cli() -> Result<ExitCode, String> {
                 compile_source(&source, &opts)
             }
             .map_err(|d| d.render(&filename, &source))?;
-            print!("{}", artifact.assembly);
+            write_stdout(&artifact.assembly)?;
             Ok(ExitCode::SUCCESS)
         }
         "build" => {
@@ -334,7 +344,7 @@ fn run_cli() -> Result<ExitCode, String> {
                 }
             };
             if let Some(rep) = &artifact.report {
-                print!("{}", rep.render());
+                write_stdout(&rep.render())?;
                 if let Some(cp) = cert_path {
                     let json = cert::render_certificate_json(&filename, &source, target, rep);
                     std::fs::write(&cp, json).map_err(|e| {
@@ -427,7 +437,7 @@ fn run_fmt(args: &[String]) -> Result<ExitCode, String> {
         match a.as_str() {
             "--check" => check_only = true,
             "-h" | "--help" => {
-                print!("{}", subcommand_usage("fmt").unwrap());
+                write_stdout(subcommand_usage("fmt").unwrap())?;
                 return Ok(ExitCode::SUCCESS);
             }
             flag if flag.starts_with('-') => {
