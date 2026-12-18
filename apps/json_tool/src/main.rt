@@ -1,0 +1,203 @@
+// CLI entry point for `json_tool`: strict RFC-8259 JSON validator, stats,
+// canonical compact formatter, and dot-path query tool.
+//
+// FFI note: Rattle-ARM v0.3.0 stdlib does not yet expose `std::process::exit`,
+// so we bind libc `exit(i32)` solely to return non-zero exit codes on invalid
+// CLI usage (2), unreadable files (1), parse errors (1), and missing paths (1).
+// Remove this extern block once `std::process::exit` is added to the stdlib.
+
+mod value;
+mod parser;
+mod format;
+
+use format::{GET_INVALID_PATH, GET_OK, compute_stats, format_node, resolve_path};
+use parser::{ParseError, parse_json};
+use std::env::{arg_at, args_count};
+use std::fs::read_to_string;
+use std::io::{eprint_str, eprintln_str};
+use std::option::Option;
+use std::string::String;
+use value::{JsonDoc, JsonStats, VAL_ARRAY, VAL_BOOL, VAL_NULL, VAL_NUMBER, VAL_OBJECT, VAL_STRING};
+
+extern "C" {
+    fn exit(code: i32);
+}
+
+fn fail_usage() {
+    eprintln_str("error: usage: json_tool <validate|stats|format|get> <file.json> [path]");
+    unsafe { exit(2); };
+}
+
+fn type_name(kind: u8) -> str {
+    if kind == VAL_NULL {
+        "null"
+    } else if kind == VAL_BOOL {
+        "boolean"
+    } else if kind == VAL_NUMBER {
+        "number"
+    } else if kind == VAL_STRING {
+        "string"
+    } else if kind == VAL_ARRAY {
+        "array"
+    } else if kind == VAL_OBJECT {
+        "object"
+    } else {
+        "unknown"
+    }
+}
+
+fn print_parse_error(err: &ParseError) {
+    let mut msg = String::from_str("error: line ");
+    msg.push_i64(err.line as i64);
+    msg.push_str(", col ");
+    msg.push_i64(err.col as i64);
+    msg.push_str(": ");
+    msg.push_str(err.msg.as_str());
+    eprintln_str(msg.as_str());
+    msg.free();
+}
+
+fn print_stats(stats: &JsonStats) {
+    print_str("top_type: ");
+    println_str(type_name(stats.top_type));
+    print_str("objects: ");
+    println_usize(stats.objects);
+    print_str("arrays: ");
+    println_usize(stats.arrays);
+    print_str("strings: ");
+    println_usize(stats.strings);
+    print_str("numbers: ");
+    println_usize(stats.numbers);
+    print_str("booleans: ");
+    println_usize(stats.booleans);
+    print_str("nulls: ");
+    println_usize(stats.nulls);
+    print_str("total_values: ");
+    println_usize(stats.total_values);
+    print_str("max_depth: ");
+    println_usize(stats.max_depth);
+}
+
+fn main() {
+    let argc = args_count();
+    if argc < 3 || argc > 4 {
+        fail_usage();
+    }
+
+    let mut cmd = arg_at(1);
+    let is_validate = cmd.eq_str("validate");
+    let is_stats = cmd.eq_str("stats");
+    let is_format = cmd.eq_str("format");
+    let is_get = cmd.eq_str("get");
+
+    if is_get {
+        if argc != 4 {
+            cmd.free();
+            fail_usage();
+        }
+    } else if is_validate || is_stats || is_format {
+        if argc != 3 {
+            cmd.free();
+            fail_usage();
+        }
+    } else {
+        cmd.free();
+        fail_usage();
+    }
+
+    let mut path = arg_at(2);
+    let content_opt = read_to_string(path.as_str());
+    match content_opt {
+        Option::<String>::None => {
+            eprint_str("error: failed to read file: ");
+            eprintln_str(path.as_str());
+            path.free();
+            cmd.free();
+            unsafe { exit(1); };
+        }
+        Option::<String>::Some(raw) => {
+            let mut src = raw;
+            let mut doc = JsonDoc::new();
+            let mut err = ParseError::none();
+            let ok = parse_json(&src, &mut doc, &mut err);
+            if !ok {
+                print_parse_error(&err);
+                err.free();
+                doc.free();
+                src.free();
+                path.free();
+                cmd.free();
+                unsafe { exit(1); };
+            }
+
+            let mut failed: bool = false;
+            if is_validate {
+                println_str("OK");
+            } else if is_stats {
+                let stats = compute_stats(&doc);
+                print_stats(&stats);
+            } else if is_format {
+                let mut out = String::new();
+                format_node(&doc, doc.root, &mut out);
+                println_str(out.as_str());
+                out.free();
+            } else if is_get {
+                let mut qpath = arg_at(3);
+                let res = resolve_path(&doc, &qpath);
+                if res.status == GET_OK {
+                    let mut out = String::new();
+                    format_node(&doc, res.node_id, &mut out);
+                    println_str(out.as_str());
+                    out.free();
+                } else if res.status == GET_INVALID_PATH {
+                    eprint_str("error: invalid path: ");
+                    eprintln_str(qpath.as_str());
+                    failed = true;
+                } else {
+                    eprint_str("error: path not found: ");
+                    eprintln_str(qpath.as_str());
+                    failed = true;
+                }
+                qpath.free();
+            }
+
+            err.free();
+            doc.free();
+            src.free();
+            path.free();
+            cmd.free();
+            if failed {
+                unsafe { exit(1); };
+            }
+        }
+    }
+}
+
+#[test]
+fn test_parse_format_stats_get() {
+    let mut src = String::from_str("{\"users\":[{\"name\":\"\\uD83D\\uDE80\"}],\"ok\":true}");
+    let mut doc = JsonDoc::new();
+    let mut err = ParseError::none();
+    assert_eq_bool(parse_json(&src, &mut doc, &mut err), true);
+
+    let stats = compute_stats(&doc);
+    assert_eq_usize(stats.objects, 2);
+    assert_eq_usize(stats.arrays, 1);
+    assert_eq_usize(stats.strings, 1);
+    assert_eq_usize(stats.booleans, 1);
+    assert_eq_usize(stats.total_values, 5);
+    assert_eq_usize(stats.max_depth, 3);
+
+    let mut q = String::from_str("users.0.name");
+    let res = resolve_path(&doc, &q);
+    assert_eq_bool(res.status == GET_OK, true);
+    let mut out = String::new();
+    format_node(&doc, res.node_id, &mut out);
+    assert_eq_bool(out.eq_str("\"🚀\""), true);
+
+    out.free();
+    q.free();
+    err.free();
+    doc.free();
+    src.free();
+}

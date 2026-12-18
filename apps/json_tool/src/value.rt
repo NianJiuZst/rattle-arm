@@ -1,0 +1,112 @@
+// Flat arena-backed JSON value store for `json_tool`.
+//
+// Storing AST nodes, array child indices, object members, and decoded UTF-8
+// strings (plus verbatim validated RFC-8259 number lexemes) in flat `Vec`s
+// avoids recursive value types, eliminates per-node allocator churn, and lets
+// `JsonDoc::free()` release all memory deterministically—even after parse errors.
+
+use std::string::String;
+use std::vec::Vec;
+
+pub const VAL_NULL: u8 = 0;
+pub const VAL_BOOL: u8 = 1;
+pub const VAL_NUMBER: u8 = 2;
+pub const VAL_STRING: u8 = 3;
+pub const VAL_ARRAY: u8 = 4;
+pub const VAL_OBJECT: u8 = 5;
+
+pub struct JsonNode {
+    pub kind: u8,
+    pub data_idx: usize,
+    pub start: usize,
+    pub count: usize,
+}
+
+pub struct JsonMember {
+    pub key_id: usize,
+    pub val_id: usize,
+}
+
+pub struct JsonDoc {
+    pub nodes: Vec<JsonNode>,
+    pub items: Vec<usize>,
+    pub members: Vec<JsonMember>,
+    pub strings: Vec<String>,
+    pub root: usize,
+}
+
+impl JsonDoc {
+    pub fn new() -> JsonDoc
+        ensures {
+            result.nodes.len == 0
+                && result.items.len == 0
+                && result.members.len == 0
+                && result.strings.len == 0
+        }
+    {
+        JsonDoc {
+            nodes: Vec::<JsonNode>::new(),
+            items: Vec::<usize>::new(),
+            members: Vec::<JsonMember>::new(),
+            strings: Vec::<String>::new(),
+            root: 0,
+        }
+    }
+
+    pub fn push_string(&mut self, s: String) -> usize {
+        let idx = self.strings.len();
+        self.strings.push(s);
+        idx
+    }
+
+    pub fn push_node(&mut self, node: JsonNode) -> usize {
+        let idx = self.nodes.len();
+        self.nodes.push(node);
+        idx
+    }
+
+    pub fn free(&mut self) {
+        let slen = self.strings.len();
+        let mut i: usize = 0;
+        while i < slen
+            invariant { i <= slen && self.strings.len == slen }
+        {
+            let mut s = self.strings.at(i);
+            s.free();
+            i += 1;
+        }
+        self.strings.free();
+        self.nodes.free();
+        self.items.free();
+        self.members.free();
+    }
+}
+
+pub struct JsonStats {
+    pub top_type: u8,
+    pub objects: usize,
+    pub arrays: usize,
+    pub strings: usize,
+    pub numbers: usize,
+    pub booleans: usize,
+    pub nulls: usize,
+    pub total_values: usize,
+    pub max_depth: usize,
+}
+
+impl JsonStats {
+    #[total]
+    pub fn new() -> JsonStats {
+        JsonStats {
+            top_type: VAL_NULL,
+            objects: 0,
+            arrays: 0,
+            strings: 0,
+            numbers: 0,
+            booleans: 0,
+            nulls: 0,
+            total_values: 0,
+            max_depth: 0,
+        }
+    }
+}

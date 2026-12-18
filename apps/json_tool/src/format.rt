@@ -1,0 +1,305 @@
+// Canonical compact JSON formatting, statistics, and dot-path lookup.
+//
+// - Strings are formatted with minimal RFC-8259 escapes (`\"`, `\\`, `\b`, `\f`,
+//   `\n`, `\r`, `\t`, and lowercase `\u00xx` for remaining `0x00..=0x1F`).
+// - Validated number lexemes are emitted verbatim (exact, deterministic, and
+//   idempotent: `format(format(x)) == format(x)`).
+// - Object members preserve insertion order during formatting; `get` resolves
+//   duplicate keys using last-write-wins (reverse scan).
+
+use std::string::String;
+use value::{JsonDoc, JsonStats, VAL_ARRAY, VAL_BOOL, VAL_NULL, VAL_NUMBER, VAL_OBJECT, VAL_STRING};
+
+#[total]
+fn hex_digit_lower(v: u8) -> u8 {
+    if v < 10 {
+        48 + v
+    } else {
+        87 + v
+    }
+}
+
+pub fn format_escaped_string(s: &String, out: &mut String) {
+    out.push_byte(34);
+    let n = s.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant { i <= n && s.len == n }
+    {
+        let b = s.byte_at(i);
+        if b == 34 {
+            out.push_str("\\\"");
+        } else if b == 92 {
+            out.push_str("\\\\");
+        } else if b == 8 {
+            out.push_str("\\b");
+        } else if b == 12 {
+            out.push_str("\\f");
+        } else if b == 10 {
+            out.push_str("\\n");
+        } else if b == 13 {
+            out.push_str("\\r");
+        } else if b == 9 {
+            out.push_str("\\t");
+        } else if b < 32 {
+            out.push_str("\\u00");
+            out.push_byte(hex_digit_lower((b >> 4) & 15));
+            out.push_byte(hex_digit_lower(b & 15));
+        } else {
+            out.push_byte(b);
+        }
+        i += 1;
+    }
+    out.push_byte(34);
+}
+
+pub fn format_node(doc: &JsonDoc, node_id: usize, out: &mut String) {
+    if node_id >= doc.nodes.len() {
+        return;
+    }
+    let node = doc.nodes.at(node_id);
+    if node.kind == VAL_NULL {
+        out.push_str("null");
+    } else if node.kind == VAL_BOOL {
+        if node.data_idx != 0 {
+            out.push_str("true");
+        } else {
+            out.push_str("false");
+        }
+    } else if node.kind == VAL_NUMBER {
+        if node.data_idx < doc.strings.len() {
+            let ns = doc.strings.at(node.data_idx);
+            out.push_str(ns.as_str());
+        }
+    } else if node.kind == VAL_STRING {
+        if node.data_idx < doc.strings.len() {
+            let ss = doc.strings.at(node.data_idx);
+            format_escaped_string(&ss, out);
+        }
+    } else if node.kind == VAL_ARRAY {
+        out.push_byte(91);
+        let items_len = doc.items.len();
+        let mut i: usize = 0;
+        while i < node.count {
+            if i > 0 {
+                out.push_byte(44);
+            }
+            if node.start <= items_len && i < items_len - node.start {
+                let child_id = doc.items.at(node.start + i);
+                format_node(doc, child_id, out);
+            }
+            i += 1;
+        }
+        out.push_byte(93);
+    } else if node.kind == VAL_OBJECT {
+        out.push_byte(123);
+        let mem_len = doc.members.len();
+        let str_len = doc.strings.len();
+        let mut i: usize = 0;
+        while i < node.count {
+            if i > 0 {
+                out.push_byte(44);
+            }
+            if node.start <= mem_len && i < mem_len - node.start {
+                let mem = doc.members.at(node.start + i);
+                if mem.key_id < str_len {
+                    let ks = doc.strings.at(mem.key_id);
+                    format_escaped_string(&ks, out);
+                }
+                out.push_byte(58);
+                format_node(doc, mem.val_id, out);
+            }
+            i += 1;
+        }
+        out.push_byte(125);
+    }
+}
+
+fn accum_stats(doc: &JsonDoc, node_id: usize, depth: usize, stats: &mut JsonStats) {
+    if node_id >= doc.nodes.len() {
+        return;
+    }
+    let node = doc.nodes.at(node_id);
+    if depth > stats.max_depth {
+        stats.max_depth = depth;
+    }
+    stats.total_values += 1;
+    if node.kind == VAL_NULL {
+        stats.nulls += 1;
+    } else if node.kind == VAL_BOOL {
+        stats.booleans += 1;
+    } else if node.kind == VAL_NUMBER {
+        stats.numbers += 1;
+    } else if node.kind == VAL_STRING {
+        stats.strings += 1;
+    } else if node.kind == VAL_ARRAY {
+        stats.arrays += 1;
+        let items_len = doc.items.len();
+        let mut i: usize = 0;
+        while i < node.count {
+            if node.start <= items_len && i < items_len - node.start {
+                let child_id = doc.items.at(node.start + i);
+                accum_stats(doc, child_id, depth + 1, stats);
+            }
+            i += 1;
+        }
+    } else if node.kind == VAL_OBJECT {
+        stats.objects += 1;
+        let mem_len = doc.members.len();
+        let mut i: usize = 0;
+        while i < node.count {
+            if node.start <= mem_len && i < mem_len - node.start {
+                let mem = doc.members.at(node.start + i);
+                accum_stats(doc, mem.val_id, depth + 1, stats);
+            }
+            i += 1;
+        }
+    }
+}
+
+pub fn compute_stats(doc: &JsonDoc) -> JsonStats {
+    let mut stats = JsonStats::new();
+    if doc.root < doc.nodes.len() {
+        let root_node = doc.nodes.at(doc.root);
+        stats.top_type = root_node.kind;
+        accum_stats(doc, doc.root, 0, &mut stats);
+    }
+    stats
+}
+
+// Parse outcome for `resolve_path`:
+//   0 = found (`out_node_id` valid)
+//   1 = not found
+//   2 = invalid path syntax
+pub const GET_OK: u8 = 0;
+pub const GET_NOT_FOUND: u8 = 1;
+pub const GET_INVALID_PATH: u8 = 2;
+
+pub struct GetResult {
+    pub status: u8,
+    pub node_id: usize,
+}
+
+fn parse_array_index(seg: &String, count: usize) -> i64 {
+    let m = seg.len();
+    if m == 0 {
+        return -1;
+    }
+    let first = seg.byte_at(0);
+    if m == 1 && first == 48 {
+        return if count > 0 { 0 } else { -1 };
+    }
+    if first < 49 || first > 57 {
+        return -1;
+    }
+    let mut val: usize = 0;
+    let mut i: usize = 0;
+    while i < m
+        invariant { i <= m && seg.len == m }
+    {
+        let b = seg.byte_at(i);
+        if b < 48 || b > 57 {
+            return -1;
+        }
+        let d = (b - 48) as usize;
+        // Guard against overflow before multiplying by 10: val * 10 + d < count
+        if d >= count {
+            return -1;
+        }
+        if val > (count - 1 - d) / 10 {
+            return -1;
+        }
+        let next_val = val * 10 + d;
+        if next_val >= count {
+            return -1;
+        }
+        val = next_val;
+        i += 1;
+    }
+    val as i64
+}
+
+pub fn resolve_path(doc: &JsonDoc, path: &String) -> GetResult {
+    let plen = path.len();
+    if plen == 0 {
+        return GetResult { status: GET_INVALID_PATH, node_id: 0 };
+    }
+    if plen == 1 && path.byte_at(0) == 46 {
+        return GetResult { status: GET_OK, node_id: doc.root };
+    }
+
+    let mut cur = doc.root;
+    let mut pos: usize = 0;
+    let mut more: bool = true;
+    while more {
+        more = false;
+        let mut seg = String::new();
+        while pos < plen && path.byte_at(pos) != 46 {
+            seg.push_byte(path.byte_at(pos));
+            pos += 1;
+        }
+        if seg.len() == 0 {
+            seg.free();
+            return GetResult { status: GET_INVALID_PATH, node_id: 0 };
+        }
+        if pos < plen && path.byte_at(pos) == 46 {
+            pos += 1;
+            more = true;
+            if pos >= plen {
+                // Trailing dot like `a.`
+                seg.free();
+                return GetResult { status: GET_INVALID_PATH, node_id: 0 };
+            }
+        }
+
+        if cur >= doc.nodes.len() {
+            seg.free();
+            return GetResult { status: GET_NOT_FOUND, node_id: 0 };
+        }
+        let node = doc.nodes.at(cur);
+        if node.kind == VAL_OBJECT {
+            let mem_len = doc.members.len();
+            let str_len = doc.strings.len();
+            let mut found: bool = false;
+            let mut next_id: usize = 0;
+            // Reverse scan implements last-write-wins for duplicate keys.
+            let mut rev: usize = 0;
+            while rev < node.count && !found {
+                let idx = node.count - 1 - rev;
+                if node.start <= mem_len && idx < mem_len - node.start {
+                    let mem = doc.members.at(node.start + idx);
+                    if mem.key_id < str_len {
+                        let ks = doc.strings.at(mem.key_id);
+                        if ks.eq_str(seg.as_str()) {
+                            found = true;
+                            next_id = mem.val_id;
+                        }
+                    }
+                }
+                rev += 1;
+            }
+            seg.free();
+            if !found {
+                return GetResult { status: GET_NOT_FOUND, node_id: 0 };
+            }
+            cur = next_id;
+        } else if node.kind == VAL_ARRAY {
+            let idx_i64 = parse_array_index(&seg, node.count);
+            seg.free();
+            if idx_i64 < 0 {
+                return GetResult { status: GET_NOT_FOUND, node_id: 0 };
+            }
+            let idx = idx_i64 as usize;
+            let items_len = doc.items.len();
+            if node.start <= items_len && idx < items_len - node.start {
+                cur = doc.items.at(node.start + idx);
+            } else {
+                return GetResult { status: GET_NOT_FOUND, node_id: 0 };
+            }
+        } else {
+            seg.free();
+            return GetResult { status: GET_NOT_FOUND, node_id: 0 };
+        }
+    }
+    GetResult { status: GET_OK, node_id: cur }
+}
