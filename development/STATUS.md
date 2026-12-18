@@ -1,88 +1,68 @@
 # Rattle-ARM Continuous Development Status
 
-- **Current Branch / HEAD**: `main` (base `d154f14` + Rounds 1–5 verified commits through `fb33bdd`, plus this status commit)
-- **Remote Push Status**: Synchronized to `origin/main` after every Coordinator-audited & independently verified round (Rounds 1–2 `dcdc367`, Round 3 `84ae587`, Round 4 `e538719`, Round 5 pushing now; workers remain strictly local-only in isolated worktrees)
-- **Host Environment**: macOS ARM64 (`arm64-apple-darwin25.6.0`), `Apple clang 21.0.0`, `rustc 1.99.1`, `cargo 1.99.1`, `rustfmt 1.10.0`, `clippy 0.1.99`; Rosetta (`arch -x86_64`) confirmed unavailable (`Bad CPU type in executable`)
-- **Swarm Configuration**: Coordinator `Gemini 4 Neon (XHigh)`; Execution workers (`app-dev`, `compiler-dev`, `verifier`) `Gemini Helium (XHigh)`; Stall monitor `Gemini 4 Neon (XHigh)`. (`codex` CLI `0.178.0` unauthenticated — manual line-by-line coordinator diff audit + independent verifier adversarial testing applied on every single round.)
+- **Current Branch / HEAD**: `main` (base `d154f14` + Rounds 1–7 verified commits through `2acc2cb`, plus this status commit)
+- **Remote Push Status**: Synchronized to `origin/main` after every Coordinator-audited & independently verified round (Rounds 1–2 `dcdc367`, Round 3 `84ae587`, Round 4 `e538719`, Round 5 `eebc888` [CI Run `50377294616` 3-OS PASS], Rounds 6–7 pushing now; workers remain strictly local-only in isolated worktrees)
+- **Host Environment**: macOS ARM64 (`arm64-apple-darwin25.6.0`), `Apple clang 21.0.0`, `rustc 1.99.1`, `cargo 1.99.1`, `rustfmt 1.10.0`, `clippy 0.1.99`; Rosetta (`arch -x86_64`) confirmed unavailable locally — Linux x86-64 & Linux ARM64 native execution verified via GitHub Actions 3-OS CI (`ubuntu-latest`, `ubuntu-24.04-arm`, `macos-15`)
+- **Swarm Configuration**: Coordinator `Gemini 4 Neon (XHigh)`; Execution workers (`auditor`, `lang-dev`, `soundness-dev`, `apps-dev`) `Gemini Helium (XHigh)`; Stall monitor `Gemini 4 Neon (XHigh)`. (`codex` CLI `0.178.0` unauthenticated — manual line-by-line coordinator diff audit + independent red-team verification applied every round.)
 
 ---
 
-## Maturity Evidence Snapshot (After Round 5 — All 4 Application Pillars Complete)
+## Maturity Evidence Snapshot (After Rounds 6–7 — Production-Grade Verified Toolchain)
 
-- **Cargo Suite (`fb33bdd`)**:
+- **Cargo Suite (`2acc2cb`)**:
   - `cargo fmt --all -- --check`: PASS (`EXIT=0`)
   - `cargo clippy --all-targets -- -D warnings`: PASS (`EXIT=0`, 0 warnings)
-  - `cargo test`: PASS (`tests/e2e.rs`: **33/33**, `tests/readme_examples.rs`: **2/2**)
-  - `cargo test --release`: PASS (`tests/e2e.rs`: **33/33**, `tests/readme_examples.rs`: **2/2**)
-  - `cargo build --release`: PASS (`EXIT=0`; only pre-existing host `rust-objcopy` `libLLVM.dylib` strip warning)
-- **5 Verified Production-Style Rattle Applications** (**824 total proof obligations**, **24 div-by-zero checks eliminated**, **349/349 differential test checks**, **ZERO `unsafe`**, **ZERO `extern "C"`**, **ZERO `assume`**, **ZERO `--unproved`**, **`app_ffi: []` across ALL 5 apps**):
+  - `cargo test`: PASS (**43/43**: `tests/e2e.rs` 39/39, `tests/readme_examples.rs` 2/2, `tests/lsp_e2e.rs` 1/1, `tests/cli_e2e.rs` 1/1)
+  - `cargo test --release`: PASS (**43/43**)
+  - `cargo build --release`: PASS (`EXIT=0`; only pre-existing local macOS `rust-objcopy` `libLLVM.dylib` strip warning)
+- **7 Verified Production-Style Rattle Applications** (**8,038 lines across 25 `.rt` modules, 210 functions, 139 contract clauses**; **1,532 total proof obligations**, **39 div-by-zero checks eliminated**, **849/849 differential test checks**, **`user_unsafe_blocks_count = 0`, `trusted_assumptions_count = 0`, `app_ffi = []`, `unsafe=0 assume=0 extern=0` self-audited by `apps/rattle_lint/`**):
 
-| App | Capability Pillar | Proof Obligations | Div Checks Elim. | Suite & Independent Stress Verification |
+| App | Capability Pillar | Proof Obligations | Div Checks Elim. | Suite & Independent Verification |
 | --- | --- | ---: | ---: | --- |
-| `apps/csv_stats/` | Pillar 1: Unicode, CSV, malformed records | 112 | 0 | `11/11` corpus + `18/18` adversarial + 10k-row stress (`5.1 ms` `-O` vs `48.7 ms` Python) |
-| `apps/json_tool/` | Pillar 1: Strict RFC-8259 JSON, `\uXXXX` surrogates, large files | 165 | 1 | `80/80` corpus + `130/130` adversarial + 25k-value / 462 KiB stress (`13.9 ms` `-O` vs `123.6 ms` Python) |
-| `apps/http_server/` | Pillar 2: TCP, timeouts, disconnects, resource release | 145 | 10 | `29/29` differential (Python ref vs def vs `-O`) + 1-byte fragmentation, 3x Slowloris timeout, 5x abrupt EOF/`SO_LINGER` RST (`SIGPIPE`-free), 65536/65537 boundary, 100-req burst, clean shutdown |
-| `apps/kv_store/` | Pillar 3: Generic containers, binary WAL, crash recovery, compaction | 148 | 10 | `182/182` corpus + 51/51 byte truncations + 7-region bit-flips + tail healing + atomic `rename` compaction + 1,700-record scale (`4.7 ms` `-O` vs `23.9 ms` Python) + byte-exact WAL interop with Python `zlib.crc32` |
-| `apps/expr_lang/` | Pillar 4: Recursion, enums, 7 modules, `line:col` diagnostics, formatter idempotency | 254 | 3 | `47/47` corpus + `53/53` adversarial (`fmt(fmt(x)) == fmt(x)`, `run(fmt(x)) == run(x)`, recursion/step limits) |
+| `apps/csv_stats/` | Pillar 1: Unicode, CSV, byte literals | 147 | 2 | `11/11` corpus + `18/18` adversarial + 10k-row stress (`5.1 ms` `-O` vs `48.7 ms` Python); `rattlec fmt --check` clean |
+| `apps/json_tool/` | Pillar 1: Strict RFC-8259 JSON, `\uXXXX` surrogates, large files | 200 | 3 | `80/80` corpus + `130/130` adversarial + 25k-value / 462 KiB stress (`13.9 ms` `-O` vs `123.6 ms` Python) |
+| `apps/http_server/` | Pillar 2: TCP HTTP/1.1, timeouts, disconnects, resource release | 180 | 12 | `29/29` differential (Python ref vs def vs `-O`) + 1-byte fragmentation, 3x Slowloris timeout, 5x abrupt EOF/`SO_LINGER` RST (`SIGPIPE`-free), 65536/65537 boundary, 100-req burst, clean shutdown |
+| `apps/kv_store/` | Pillar 3: Generic containers, binary WAL, CRC32, crash recovery, compaction | 183 | 12 | `182/182` corpus + 51/51 byte truncations + 7-region bit-flips + tail healing + atomic `rename` compaction + 1,700-record scale (`4.7 ms` `-O` vs `23.9 ms` Python) + byte-exact WAL interop with Python `zlib.crc32` |
+| `apps/expr_lang/` | Pillar 4: Recursion, enums, 7 modules, `line:col` diagnostics, formatter idempotency | 289 | 5 | `47/47` corpus + `53/53` adversarial (`fmt(fmt(x)) == fmt(x)`, `run(fmt(x)) == run(x)`, recursion/step limits) |
+| `apps/text_diff/` | Pillar 1 & 4: Myers $O((N+M)D)$ unified diff, patch round-trip | 312 | 3 | `472/472` corpus + `68/68` adversarial + strict `apply_patch(a, diff) == b` byte-exact round-trip + 1k-line diff (`3.84 ms` `-O` vs `31.11 ms` Python) + `D=2048` cap; `rattlec fmt --check` clean |
+| `apps/rattle_lint/` | Pillar 4 (Self-Hosting): Rattle-aware lexer, metrics, safety & style auditor | 221 | 2 | `28/28` adversarial + self-hosting audit of all 25 `.rt` files across all 7 apps (`unsafe=0 assume=0 extern=0`); `rattlec fmt --check` clean |
 
 ---
 
-## Round 5 Summary (Completed, Independently Verified, Closed Loop & Pushed)
+## Rounds 6–7 Summary (Deep Soundness Audit, Language/Stdlib/LSP/CI Maturity & Self-Hosting)
 
-### Accepted Commits on `main` (Pushing to `origin/main`)
-1. `32ce31d` — `fix(fmt): preserve comments and intentional blank lines idempotently (#D6)`
-2. `e762d20` — `refactor(apps/expr_lang): simplify short-circuit && and || guards after #D13`
-3. `fb33bdd` — `feat(apps/http_server): add verified local TCP HTTP/1.1 server`
-
-### Key Fixes & Capabilities Delivered in Round 5
-- **`#D6` [Formatter Tooling]**: Replaced header-only comment stripping in `src/fmt.rs` with a string-aware comment scanner (`//...` and nested `/* ... */`) and monotonic span-driven `TriviaCursor`, preserving all leading, inline-contract, pre-`else`, trailing, dangling, and EOF comments plus intentional blank lines (collapsing 2+ to 1). Independently verified across **all 198 comments** in all 5 real apps + `examples/` with 0 comments lost, strict `rattlec fmt --check` idempotency, and passing `rattlec check`.
-- **Loop-Closure (`e762d20`)**: Verified `#D13` directly in `apps/expr_lang/src/eval.rt` by simplifying hoisted `len()` guards back to idiomatic short-circuit `&&`/`||` expressions (`47/47` pass).
-- **Pillar 2 Application (`fb33bdd`)**: Shipped `apps/http_server/` exercising `std::net` ephemeral binding, read/write/accept timeouts, binary `read_bytes`/`write_bytes`, `SIGPIPE`-free disconnects, and clean resource/FD release. **Zero new compiler/verifier/stdlib bugs encountered.**
-
----
-
-## Complete Defect Resolution Ledger (Rounds 1–5: 14/14 Resolved, 0 Open)
-- **Round 1 (`3537ad1`..`0182002`)**:
-  - **P0 Soundness**: Closed systemic fixed-width two's-complement integer overflow false proofs (`increment(x: i64)`, all 5 int types `i64`/`i32`/`usize`/`u32`/`u8`, all arithmetic/casts, `while` exit & `decreases` wrapping), guarded x86-64 `idivq` against `i64::MIN / -1` & `% -1` `SIGFPE`, fixed `solver.rs` `checked_*` + FM connected-component decomposition (uncovered by `csv_stats`), fixed `typeck.rs` const-eval `checked_neg()`, upgraded JSON certificates to `schema_version: "1.1"` (`proved` / `proved_with_assumptions` / `runtime_checked` / `unprovable`).
-  - **README & Imports**: Implemented grouped `use path::{A, B as C, *};` + `tests/readme_examples.rs` automated EN/ZH verification + `LANGUAGE_GUIDE.md` exit code `102`.
-  - **App**: Shipped `apps/csv_stats/` (which caught a real wraparound OOB lookahead bug in `is_crlf` under the new verifier).
-- **Round 2 (`dbe6ff2`..`dcdc367`)**:
-  - **`#D1` [P0 Soundness + Completeness]**: Closed `false_eq(a: &String, b: &String)` via `__opaque == __opaque`; replaced `Term::Uninterp` with sound bounded pure-getter inlining; eliminated placeholder aliasing.
-  - **`#D2` [P0 Soundness + Completeness]**: Closed `false_mut_if(p: &mut i64, flag: bool)` via exhaustive 10-variant `merge_sym_val`.
-  - **`#D3` [Verifier]**: Fixed `while` `break;` via single `exit_tag` selector (`0..=k`).
-  - **`#D4` [Diagnostics]**: Added `SourceMap` + `Span.file_id` for accurate cross-module & `<std::*>` spans (stderr, `--emit-cert`, LSP).
-  - **`#D5` [Stdlib]**: Added `std::process::exit(code: i32) ensures { false }`.
-  - **App & Loop-Closure**: Shipped `apps/json_tool/`, removed all `extern "C"`/`unsafe` from `csv_stats` & `json_tool`.
-- **Round 3 (`d724a07`..`84ae587`)**:
-  - **`#D9` [Parser]**: Block-ended `if`/`match`/`{...}` statements terminate before `*x = 0;` / `*r`.
-  - **`#D10` + `#D11` [Typeck]**: Enabled `result.<field>.<method>()` in `ensures` and enforced `FieldDef.is_pub` across modules & monomorphization.
-  - **`#D7` [Codegen/CLI]**: Added `--no-main` on `build --obj` / `emit-asm` with real C-driver link test.
-  - **`#D8` [CLI]**: Per-subcommand `--help`/`-h` across all 10 subcommands.
-  - **Stdlib**: Added `str_byte_at`, `__rt_memcpy_at` in `String::push_str`, `Vec::{from_raw_parts, as_ptr}`, durable binary `std::fs::{read_bytes, write_bytes, append_bytes, append_string, rename}`.
-  - **App & Loop-Closure**: Shipped `apps/expr_lang/`, migrated remaining `result.*.len` -> `result.*.len()` and `str_byte_at` in `csv_stats`/`json_tool`.
-- **Round 4 (`771cf60`..`e538719`)**:
-  - **`#D13` [P0 Soundness + Completeness]**: Closed `if flag && set_one(p) {}` falsely verifying `*p == 0` and restored RHS postconditions via `verify_short_circuit`.
-  - **`#D14` [Linux Portability]**: Tolerate `EINVAL`/`ENOTSUP` from `fsync(fd)` on non-regular files.
-  - **`std::net`**: Added portable `poll(2)` accept timeouts, `SO_RCVTIMEO`/`SO_SNDTIMEO` read/write timeouts, `read_bytes`/`write_bytes` (EOF vs timeout), and 128 listen backlog.
-  - **`#D12` [CLI]**: Clean exit on `BrokenPipe`.
-  - **App**: Shipped `apps/kv_store/` (0 new bugs encountered).
-- **Round 5 (`32ce31d`..`fb33bdd`)**:
-  - **`#D6` [Formatter]**: Comment & blank-line preserving idempotent `rattlec fmt`.
-  - **App & Loop-Closure**: Closed `#D13` in `apps/expr_lang/`, shipped `apps/http_server/` (0 new bugs encountered).
+### Accepted Commits on `main`
+- **Language, Stdlib & 3-OS CI (`d9f0af5`..`eb088d6`, `3aeb124`)**:
+  1. `d9f0af5` — `feat(lang): add u8 byte literals with canonical fmt` (`b'a'`, escapes, `b'\xNN'`, `fmt.rs` `b'"'` comment-scanner fix)
+  2. `d5cd824` — `feat(stdlib): complete string, math, env::var, and add std::time` (`str_eq`, `starts_with`, `ends_with`, `find_byte`, `push_usize`, `parse_i64`, `parse_usize`; `#[total]` `checked_add/sub/mul_i64`, `saturating_add/sub_i64`, `checked_add/sub_usize`; `env::var`; 13th module `std::time::{monotonic_ms, sleep_ms}`)
+  3. `dededb1` & `3271de3` & `3aeb124` — 3-OS GitHub Actions CI upgraded to run `cargo test --release`, `cargo build --release`, and ALL **7** `apps/*/run_tests.sh` suites natively on `ubuntu-latest`, `ubuntu-24.04-arm`, and `macos-15`
+  4. `0cc80a6` & `eb088d6` — Documentation & formatting updates
+- **IDE / LSP & CLI Tooling (`ac7d3d6`, `3271de3`, `ebe773d`)**:
+  5. `ac7d3d6` / `ebe773d` — `feat(lsp): add go-to-definition and completion providers` (same-file + cross-module `textDocument/definition`, `textDocument/completion` for `std::`, `std::<mod>::`, `.` fields/methods with `last_good_ast` fallback, full JSON-RPC `tests/lsp_e2e.rs`)
+  6. `3271de3` — `rattlec test --filter <pattern>` + `tests/cli_e2e.rs`
+- **Deep Soundness & Memory-Safety Hardening (`412b9f7`..`ca16417`, `2acc2cb`, 79/79 red-team probes PASS)**:
+  7. `412b9f7`, `8937a8a`, `ca16417` — Fixed `S1` & `S2` (verified bounds-check-removed OOB `SIGSEGV` via `&mut arr[i]`/`&mut s.a`/`&mut *p` detached refs, nested `&mut` inside structs/enums/arrays/loops, `&WrapMut`/`WrapMut` call arguments, and direct `[&mut idx]`/`[&mut idx; 1]` array elements)
+  8. `d72ab0e` & `2acc2cb` — Fixed `S3` (`&mut *p` reborrow aliasing), `M1` (dangling stack returns through structs/enums/arrays/local `str`), `M3` (aggregate-wrapped borrows in `active_borrows`), and `M2(a)` (`String::as_str()` heap UAF) with lexical NLL last-use release
+  9. `0139f59` — Fixed `S4` (`#[total]` Tarjan SCC mutual-recursion termination & `#[total]` callee closure)
+  10. `4914dd3` — Fixed `S5` (certificate `schema_version: "1.1"` surfaces `user_unsafe_blocks_count`, per-function `unsafe_blocks`, and unchecked user `extern "C"` `ensures` contracts in `trusted_assumptions`, flipping `status` to `"proved_with_assumptions"`)
+- **Apps & Self-Hosting (`e850d93`, `342b648`, `15d5527`)**:
+  11. `e850d93` — `apps/text_diff/` verified Myers unified diff CLI with byte-exact patch round-trip tests
+  12. `342b648` — Cross-OS portable `apps/*/run_tests.sh` cleanup, SIGPIPE-safe `json_tool` runner, and `b'...'` / `parse_usize` adoption in `csv_stats` & `text_diff`
+  13. `15d5527` — Self-hosting `apps/rattle_lint/` auditing all 25 `.rt` files across all 7 apps (`unsafe=0 assume=0 extern=0`)
 
 ---
 
 ## Platform Verification Matrix
 | Target | Assembly (`emit-asm`) | Object (`--obj`, def & `-O`) | Link & Native Run | Notes |
 | --- | --- | --- | --- | --- |
-| `aarch64-apple-darwin` | Verified | Verified (Mach-O arm64, incl. `--no-main` C link & `std::net`) | Verified (def & `-O`: `e2e` 33/33, `readme` 2/2, all 5 apps `349/349`, C-linked `.o`) | Host platform |
-| `x86_64-apple-darwin` | Verified (`idivq`, `___rt_exit`, `--no-main`) | Verified (Mach-O x86_64, incl. `std::net` & `--no-main`) | Not run locally (Rosetta unavailable: `Bad CPU type in executable`) | Cross-assembled on ARM64 macOS |
-| `aarch64-unknown-linux-gnu` | Verified | Verified (ELF aarch64) | Not run locally (covered by GitHub Actions Linux ARM64 CI upon push) | Cross-assembled on ARM64 macOS |
-| `x86_64-unknown-linux-gnu` | Verified (`idivq`, `__rt_exit`, `--no-main`) | Verified (ELF x86-64, incl. `std::net` & `--no-main`) | Not run locally (covered by GitHub Actions Linux x86-64 CI upon push) | Cross-assembled on ARM64 macOS |
+| `aarch64-apple-darwin` | Verified | Verified (Mach-O arm64, incl. `--no-main` C link) | Verified locally (`2acc2cb`: 43/43 Cargo + all 7 apps 849/849) & GitHub Actions `macos-15` (Run `50377294616` PASS; live 7-app CI pending push) | Host + CI runner |
+| `x86_64-unknown-linux-gnu` | Verified (`idivq`, `__rt_exit`, `--no-main`, `std::time`) | Verified (ELF x86-64) | Verified via GitHub Actions `ubuntu-latest` (Run `50377294616` PASS; live 7-app CI pending push) | Native Linux x86-64 CI |
+| `aarch64-unknown-linux-gnu` | Verified | Verified (ELF aarch64) | Verified via GitHub Actions `ubuntu-24.04-arm` (Run `50377294616` PASS; live 7-app CI pending push) | Native Linux ARM64 CI |
+| `x86_64-apple-darwin` | Verified (`idivq`, `___rt_exit`, `--no-main`) | Verified (Mach-O x86_64) | Not run (host has no Rosetta: `Bad CPU type in executable`; GitHub Actions macOS runner is ARM64) | Cross-assembled on ARM64 macOS |
 
 ---
 
-## Next Suggested Executable Tasks (If Continuing into Round 6)
-1. Check GitHub Actions CI results on `origin/main` across Linux ARM64, Linux x86-64, and macOS ARM64 runners, and record actual Linux/x86-64 native execution results back into this Platform Verification Matrix.
-2. Expand real-world application coverage with a **Myers Text Diff Tool** (`apps/text_diff/`) or **Rattle Source Lexer/Linter** (`apps/rattle_lint/`), or add `apps/*/run_tests.sh` smoke coverage to `.github/workflows/ci.yml`.
-3. Evaluate adding `rattlec fmt --check` across `apps/*/src/*.rt` once desired formatting style is committed.
+## Known Remaining Architecture Backlog (Honest Transparency for v0.5+)
+1. **`M2(b)` [Affine Move Semantics / RAII `Drop`]**: Passing owning heap handles (`String`/`Vec`/`HashMapI64`/`StrMap`) by value currently performs a shallow bitwise copy without move invalidation, so manually calling `.free()` on both original and copy causes double-free / UAF (`r4_string_by_value_double_free.rt`). Closing this cleanly requires a dedicated affine move/Copy ownership model (and `Vec::at` returning `&T` / borrowing views).
+2. **Verifier Ergonomics (`apps/text_diff/repros/`)**: Two minor completeness conveniences logged during `text_diff` development: repeated wrapping `base + li` emitting separate `narrow#*` temps (`repro_vec_at_repeated_add.rt`) and `invariant { ni == (n as i64) }` uninterpreted `cast_i64` (`repro_invariant_cast_i64.rt`).
+3. **LSP `ensures` Span Precision (`T1`)**: Tightening unproved `ensures` diagnostic spans to the `ensures` clause rather than through the function closing `}`.
