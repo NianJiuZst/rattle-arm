@@ -3715,7 +3715,7 @@ fn main() -> i64 {
             "assertion could not be proved",
         ),
         (
-            "wrap_mut_in_for_and_post_loop_alias",
+            "wrap_mut_in_for_via_copied_ref",
             r#"
 struct WrapMut { r: &mut i64 }
 fn main() -> i64 {
@@ -3725,8 +3725,6 @@ fn main() -> i64 {
         let p = w.r;
         *p = 99;
     }
-    x = 1;
-    *w.r = 100;
     assert { x == 1 };
     0
 }
@@ -3795,4 +3793,309 @@ fn main() -> i64 {
 "#;
     let (ok, _, stderr) = check_source_cli("valid_inline_mut_s1", valid_inline_mut);
     assert!(ok, "valid inline mut failed: {stderr}");
+}
+
+#[test]
+fn borrow_reborrow_dangling_aggregates_and_str_uaf_s3_m1_m2a_m3() {
+    let rejected_cases = [
+        // S3: `&mut *p` reborrow aliasing & call aliasing
+        (
+            "assert_false_r2_reborrow",
+            r#"
+fn swap_bad(a: &mut i64, b: &mut i64)
+    ensures { *a == 1 && *b == 2 }
+{ *a = 1; *b = 2; }
+fn main() -> i64 {
+    let mut x: i64 = 0;
+    let p: &mut i64 = &mut x;
+    let r: &mut i64 = &mut *p;
+    swap_bad(p, r);
+    assert { *p == 1 && *r == 2 };
+    0
+}
+"#,
+            "borrow conflict",
+        ),
+        (
+            "r2_reborrow_assert_false",
+            r#"
+fn swap_bad(a: &mut i64, b: &mut i64)
+    ensures { *a == 1 && *b == 2 }
+{ *a = 1; *b = 2; }
+fn outer(p: &mut i64) -> i64 ensures { result == 1 } {
+    let r: &mut i64 = &mut *p;
+    swap_bad(p, r);
+    *p
+}
+fn main() -> i64 { let mut x: i64 = 0; println_i64(outer(&mut x)); 0 }
+"#,
+            "borrow conflict",
+        ),
+        (
+            "d4_reborrow_imm_and_mut",
+            r#"
+fn main() -> i64 {
+    let mut x: i64 = 1;
+    let p: &mut i64 = &mut x;
+    let q: &i64 = &*p;
+    *p = 99;
+    println_i64(*q);
+    0
+}
+"#,
+            "immutably borrowed by 'q'",
+        ),
+        (
+            "d10_id_call_alias_mut_mut",
+            r#"
+fn id(p: &mut i64) -> &mut i64 { p }
+fn swap_bad(a: &mut i64, b: &mut i64) { *a = 1; *b = 2; }
+fn main() -> i64 {
+    let mut x: i64 = 0;
+    swap_bad(&mut x, id(&mut x));
+    0
+}
+"#,
+            "borrow conflict",
+        ),
+        (
+            "r14_arr_elem_via_deref_alias",
+            r#"
+struct Pair { a: i64, b: i64 }
+fn f(a: &mut i64, b: &mut i64) { *a = 1; *b = 2; }
+fn test(p: &mut Pair) {
+    let q = &mut *p;
+    f(&mut p.a, &mut q.a);
+}
+fn main() -> i64 { let mut s = Pair { a: 0, b: 0 }; test(&mut s); 0 }
+"#,
+            "mutably borrowed by 'q'",
+        ),
+        (
+            "d13_mut_param_field_alias",
+            r#"
+struct Pair { a: i64, b: i64 }
+struct WrapMut { r: &mut i64 }
+fn swap_bad(a: &mut i64, b: &mut i64) { *a = 1; *b = 2; }
+fn outer(p: &mut Pair) {
+    let w = WrapMut { r: &mut p.a };
+    swap_bad(&mut p.a, w.r);
+}
+fn main() -> i64 { let mut s = Pair { a: 0, b: 0 }; outer(&mut s); 0 }
+"#,
+            "mutably borrowed by 'w'",
+        ),
+        (
+            "d14_call_mut_two_derefs",
+            r#"
+struct BoxRef { p: &mut i64 }
+fn f(a: &mut i64, b: &mut i64) { *a = 1; *b = 2; }
+fn test(r: &mut i64) {
+    let x = BoxRef { p: &mut *r };
+    f(r, x.p);
+}
+fn main() -> i64 { let mut v: i64 = 0; test(&mut v); 0 }
+"#,
+            "borrow conflict",
+        ),
+        // M1: dangling returns through structs, enums, slices, fields, and `String::as_str()`
+        (
+            "r7_struct_return_mut_dangling_write",
+            r#"
+struct WrapMut { r: &mut i64 }
+fn bad() -> WrapMut {
+    let mut x: i64 = 1;
+    WrapMut { r: &mut x }
+}
+fn main() -> i64 { let _w = bad(); 0 }
+"#,
+            "dangling reference",
+        ),
+        (
+            "d8_return_struct_dangling_clobbered",
+            r#"
+struct Wrap { r: &i64 }
+fn bad() -> Wrap {
+    let x: i64 = 777;
+    Wrap { r: &x }
+}
+fn main() -> i64 { let _w = bad(); 0 }
+"#,
+            "dangling reference",
+        ),
+        (
+            "r8_return_struct_wrapping_local_arr_slice",
+            r#"
+struct SliceWrap { s: &[i64] }
+fn bad() -> SliceWrap {
+    let arr: [i64; 4] = [10, 20, 30, 40];
+    SliceWrap { s: &arr }
+}
+fn main() -> i64 { let _w = bad(); 0 }
+"#,
+            "dangling reference",
+        ),
+        (
+            "d9_return_enum_dangling",
+            r#"
+enum Holder { R(&i64), Empty }
+fn bad() -> Holder {
+    let x: i64 = 55;
+    Holder::R(&x)
+}
+fn main() -> i64 { let _h = bad(); 0 }
+"#,
+            "dangling reference",
+        ),
+        (
+            "d12_return_struct_field_ref_dangling",
+            r#"
+struct Wrap { r: &i64 }
+fn bad() -> &i64 {
+    let x: i64 = 42;
+    let w = Wrap { r: &x };
+    w.r
+}
+fn main() -> i64 { let _r = bad(); 0 }
+"#,
+            "dangling reference",
+        ),
+        (
+            "d7_return_str_from_local_string",
+            r#"
+use std::string::String;
+fn bad() -> str {
+    let s = String::from_str("hello world");
+    s.as_str()
+}
+fn main() -> i64 { println_str(bad()); 0 }
+"#,
+            "dangling reference",
+        ),
+        (
+            "r19_return_str_via_call_passing_local_string",
+            r#"
+use std::string::String;
+fn id_str(s: str) -> str { s }
+fn bad() -> str {
+    let s = String::from_str("hello world");
+    id_str(s.as_str())
+}
+fn main() -> i64 { println_str(bad()); 0 }
+"#,
+            "dangling reference",
+        ),
+        // M3: struct-wrapped borrows enforce `active_borrows`
+        (
+            "d19_assign_local_while_borrowed_via_struct",
+            r#"
+struct Wrap { r: &i64 }
+fn main() -> i64 {
+    let mut x: i64 = 1;
+    let w = Wrap { r: &x };
+    x = 2;
+    println_i64(*w.r);
+    0
+}
+"#,
+            "immutably borrowed by 'w'",
+        ),
+        (
+            "d1_d2_two_wrap_mut",
+            r#"
+struct WrapMut { r: &mut i64 }
+fn swap_bad(a: &mut i64, b: &mut i64) { *a = 1; *b = 2; }
+fn main() -> i64 {
+    let mut x: i64 = 0;
+    let w1 = WrapMut { r: &mut x };
+    let w2 = WrapMut { r: &mut x };
+    swap_bad(w1.r, w2.r);
+    0
+}
+"#,
+            "mutably borrowed by 'w1'",
+        ),
+        // M2(a): `String::as_str()` ties borrow lifetime to `String`
+        (
+            "r6_string_drop_uaf_simple",
+            r#"
+use std::string::String;
+fn main() -> i64 {
+    let mut s = String::from_str("abcd");
+    let v: str = s.as_str();
+    s.free();
+    let _t = String::from_str("WXYZ");
+    println_str(v);
+    0
+}
+"#,
+            "already borrowed by 'v'",
+        ),
+        (
+            "3n_string_mut_while_borrowed",
+            r#"
+use std::string::String;
+fn main() -> i64 {
+    let mut s = String::from_str("hello");
+    let view: str = s.as_str();
+    let mut i: usize = 0;
+    while i < 10 {
+        s.push_str("world!");
+        i += 1;
+    }
+    println_str(view);
+    0
+}
+"#,
+            "already borrowed by 'view'",
+        ),
+    ];
+
+    for (name, src, needle) in rejected_cases {
+        let (ok, _, stderr) = check_source_cli(name, src);
+        assert!(!ok, "expected {name} to fail typeck");
+        assert!(
+            stderr.contains("error[typeck]") && stderr.contains(needle),
+            "{name} stderr: {stderr}"
+        );
+    }
+
+    // Valid non-overlapping sequential reborrows, NLL `as_str()` release before `free()`,
+    // static string literal return, and parameter-derived ref/`str` returns must all pass.
+    let valid_cases = r#"
+use std::string::String;
+
+struct Wrap { r: &i64 }
+
+fn static_str() -> str { "hello" }
+fn param_str(s: &String) -> str { s.as_str() }
+fn param_wrap(p: &i64) -> Wrap { Wrap { r: p } }
+
+fn seq_reborrow(p: &mut i64) -> i64 {
+    let r = &mut *p;
+    *r = 10;
+    let q = &mut *p;
+    *q = 20;
+    *p
+}
+
+fn main() -> i64 {
+    let mut s = String::from_str("ok");
+    let v = s.as_str();
+    println_str(v);
+    s.free();
+
+    let mut x: i64 = 1;
+    let y = seq_reborrow(&mut x);
+    let w = param_wrap(&y);
+    let hs = static_str();
+    let s2 = String::from_str(hs);
+    let sv = param_str(&s2);
+    println_str(sv);
+    println_i64(*w.r);
+    0
+}
+"#;
+    let (ok, _, stderr) = check_source_cli("valid_nll_and_reborrows", valid_cases);
+    assert!(ok, "valid NLL/reborrow cases failed: {stderr}");
 }

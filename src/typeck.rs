@@ -956,6 +956,44 @@ impl TypeChecker {
         Ok(id)
     }
 
+    fn ty_may_contain_borrow(&self, ty: &Ty) -> bool {
+        let mut seen_structs = HashSet::new();
+        let mut seen_enums = HashSet::new();
+        self.ty_may_contain_borrow_inner(ty, &mut seen_structs, &mut seen_enums)
+    }
+
+    fn ty_may_contain_borrow_inner(
+        &self,
+        ty: &Ty,
+        seen_structs: &mut HashSet<StructId>,
+        seen_enums: &mut HashSet<EnumId>,
+    ) -> bool {
+        match ty {
+            Ty::Ref { .. } | Ty::SliceRef { .. } | Ty::Str => true,
+            Ty::Array(elem, _) => self.ty_may_contain_borrow_inner(elem, seen_structs, seen_enums),
+            Ty::Struct(sid) => {
+                if !seen_structs.insert(*sid) {
+                    return false;
+                }
+                self.structs[*sid]
+                    .fields
+                    .iter()
+                    .any(|f| self.ty_may_contain_borrow_inner(&f.ty, seen_structs, seen_enums))
+            }
+            Ty::Enum(eid) => {
+                if !seen_enums.insert(*eid) {
+                    return false;
+                }
+                self.enums[*eid].variants.iter().any(|v| {
+                    v.payload.as_ref().is_some_and(|p| {
+                        self.ty_may_contain_borrow_inner(p, seen_structs, seen_enums)
+                    })
+                })
+            }
+            _ => false,
+        }
+    }
+
     fn check_extern_contracts(
         &mut self,
         eid: ExternFnId,
@@ -984,6 +1022,7 @@ impl TypeChecker {
             scopes: vec![HashMap::new()],
             local_origins: HashMap::new(),
             active_borrows: Vec::new(),
+            outer_live: HashSet::new(),
             in_unsafe: false,
             loop_depth: 0,
             found_self_recursion: false,
@@ -1088,6 +1127,7 @@ impl TypeChecker {
             scopes: vec![HashMap::new()],
             local_origins: HashMap::new(),
             active_borrows: Vec::new(),
+            outer_live: HashSet::new(),
             in_unsafe: false,
             loop_depth: 0,
             found_self_recursion: false,
@@ -1096,8 +1136,9 @@ impl TypeChecker {
         let mut param_ids = Vec::with_capacity(sig.params.len());
         for (pname, pmut, pty, pspan) in &sig.params {
             let lid = fn_ctx.declare_local(pname, pty.clone(), *pmut, *pspan);
-            if matches!(pty, Ty::Ref { .. } | Ty::SliceRef { .. }) {
-                // Input reference/slice parameters outlive this frame and may be reborrowed/returned.
+            if fn_ctx.tc.ty_may_contain_borrow(pty) {
+                // Input reference/slice/str parameters (and structs/enums containing them)
+                // outlive this frame and may be reborrowed or returned safely.
                 fn_ctx.local_origins.insert(lid, Vec::new());
             }
             param_ids.push(lid);
@@ -1142,7 +1183,7 @@ impl TypeChecker {
                 fdef.body.span,
                 &format!("mismatched return type in function '{}'", sig.name),
             )?;
-            if matches!(sig.ret_ty, Ty::Ref { .. } | Ty::SliceRef { .. })
+            if fn_ctx.tc.ty_may_contain_borrow(&sig.ret_ty)
                 && let Some(tail) = &body.tail
             {
                 fn_ctx.check_no_dangling_return(tail, tail.span)?;
@@ -1193,8 +1234,10 @@ struct FnChecker<'a> {
     /// For locals of ref/slice type, the set of stack-frame locals they may point into.
     /// An empty entry represents an external/parameter borrow that is safe to return.
     local_origins: HashMap<LocalId, Vec<LocalId>>,
-    /// Lexical borrows bound via `let r = &x;` / `let r = &mut x;`.
+    /// Lexical borrows bound via `let r = &x;`, `let w = Wrap { r: &x };`, `let v = s.as_str();`, etc.
     active_borrows: Vec<ActiveBorrow>,
+    /// Identifier names referenced after the current block (for NLL last-use borrow release).
+    outer_live: HashSet<String>,
     in_unsafe: bool,
     loop_depth: usize,
     found_self_recursion: bool,
@@ -1213,6 +1256,26 @@ impl<'a> FnChecker<'a> {
 
     fn cur_scope_depth(&self) -> usize {
         self.scopes.len().saturating_sub(1)
+    }
+
+    fn release_dead_borrows(&mut self, live: &HashSet<String>) {
+        self.active_borrows
+            .retain(|b| live.contains(&self.locals[b.holder].name));
+    }
+
+    fn merge_branch_borrows(&mut self, base: &[ActiveBorrow], branches: Vec<Vec<ActiveBorrow>>) {
+        let mut merged = base.to_vec();
+        for branch in branches {
+            for b in branch {
+                let exists = merged.iter().any(|m| {
+                    m.holder == b.holder && m.target == b.target && m.mutable == b.mutable
+                });
+                if !exists {
+                    merged.push(b);
+                }
+            }
+        }
+        self.active_borrows = merged;
     }
 
     fn check_borrow_conflict(
@@ -1269,22 +1332,16 @@ impl<'a> FnChecker<'a> {
     }
 
     fn direct_root_local_of_place(place: &MirPlace) -> Option<LocalId> {
-        match &place.kind {
-            MirPlaceKind::Local(lid) => Some(*lid),
-            MirPlaceKind::Field { base, .. } | MirPlaceKind::Index { base, .. } => {
-                Self::direct_root_local_of_place(base)
-            }
-            MirPlaceKind::Deref(_) => None,
-        }
+        Self::root_local_of_place(place)
     }
 
     fn direct_borrowed_local(expr: &MirExpr) -> Option<(LocalId, bool)> {
         match &expr.kind {
             MirExprKind::AddrOf { place, mutable } => {
-                Self::direct_root_local_of_place(place).map(|id| (id, *mutable))
+                Self::root_local_of_place(place).map(|id| (id, *mutable))
             }
             MirExprKind::ArrayToSlice { place, mutable, .. } => {
-                Self::direct_root_local_of_place(place).map(|id| (id, *mutable))
+                Self::root_local_of_place(place).map(|id| (id, *mutable))
             }
             MirExprKind::SubSlice { base, .. } => {
                 let is_mut = matches!(expr.ty, Ty::SliceRef { mutable: true, .. });
@@ -1294,25 +1351,69 @@ impl<'a> FnChecker<'a> {
         }
     }
 
+    fn push_unique_borrow_pair(out: &mut Vec<(LocalId, bool)>, pair: (LocalId, bool)) {
+        if !out.contains(&pair) {
+            out.push(pair);
+        }
+    }
+
     fn collect_active_borrow_targets(&self, expr: &MirExpr, out: &mut Vec<(LocalId, bool)>) {
         match &expr.kind {
             MirExprKind::AddrOf { .. }
             | MirExprKind::ArrayToSlice { .. }
             | MirExprKind::SubSlice { .. } => {
-                if let Some(pair) = Self::direct_borrowed_local(expr)
-                    && !out.contains(&pair)
-                {
-                    out.push(pair);
+                if let Some((id, is_mut)) = Self::direct_borrowed_local(expr) {
+                    Self::push_unique_borrow_pair(out, (id, is_mut));
+                    // Propagate through reborrows (e.g. `&mut *p` / `&mut *w.r`) so writes to
+                    // the original root remain blocked while the derived borrow is live.
+                    let mut idx = out.len().saturating_sub(1);
+                    while idx < out.len() {
+                        let (cur_id, cur_mut) = out[idx];
+                        idx += 1;
+                        for b in &self.active_borrows {
+                            if b.holder == cur_id {
+                                Self::push_unique_borrow_pair(out, (b.target, cur_mut));
+                            }
+                        }
+                    }
                 }
             }
             MirExprKind::Local(src_lid) => {
                 for b in &self.active_borrows {
                     if b.holder == *src_lid {
-                        let pair = (b.target, b.mutable);
-                        if !out.contains(&pair) {
-                            out.push(pair);
-                        }
+                        Self::push_unique_borrow_pair(out, (b.target, b.mutable));
                     }
+                }
+            }
+            MirExprKind::Field { base, .. } | MirExprKind::Deref(base) => {
+                if self.tc.ty_may_contain_borrow(&expr.ty) {
+                    self.collect_active_borrow_targets(base, out);
+                }
+            }
+            MirExprKind::StructLit { fields, .. } => {
+                for f in fields {
+                    if self.tc.ty_may_contain_borrow(&f.ty) {
+                        self.collect_active_borrow_targets(f, out);
+                    }
+                }
+            }
+            MirExprKind::EnumLit {
+                payload: Some(p), ..
+            } => {
+                if self.tc.ty_may_contain_borrow(&p.ty) {
+                    self.collect_active_borrow_targets(p, out);
+                }
+            }
+            MirExprKind::ArrayLit(elems) => {
+                for e in elems {
+                    if self.tc.ty_may_contain_borrow(&e.ty) {
+                        self.collect_active_borrow_targets(e, out);
+                    }
+                }
+            }
+            MirExprKind::ArrayRepeat { elem, .. } => {
+                if self.tc.ty_may_contain_borrow(&elem.ty) {
+                    self.collect_active_borrow_targets(elem, out);
                 }
             }
             MirExprKind::Block(b) => {
@@ -1338,10 +1439,19 @@ impl<'a> FnChecker<'a> {
                 }
             }
             MirExprKind::Call { args, .. } | MirExprKind::ExternCall { args, .. }
-                if matches!(expr.ty, Ty::Ref { .. } | Ty::SliceRef { .. }) =>
+                if self.tc.ty_may_contain_borrow(&expr.ty) =>
             {
                 for arg in args {
-                    if matches!(arg.ty, Ty::Ref { .. } | Ty::SliceRef { .. }) {
+                    if self.tc.ty_may_contain_borrow(&arg.ty) {
+                        if let MirExprKind::Local(src_lid) = arg.kind
+                            && matches!(arg.ty, Ty::Ref { .. } | Ty::SliceRef { .. })
+                        {
+                            let is_mut = matches!(
+                                arg.ty,
+                                Ty::Ref { mutable: true, .. } | Ty::SliceRef { mutable: true, .. }
+                            );
+                            Self::push_unique_borrow_pair(out, (src_lid, is_mut));
+                        }
                         self.collect_active_borrow_targets(arg, out);
                     }
                 }
@@ -1384,10 +1494,41 @@ impl<'a> FnChecker<'a> {
                             out.push(orig);
                         }
                     }
-                } else if !matches!(self.locals[*lid].ty, Ty::Ref { .. } | Ty::SliceRef { .. })
+                } else if !self.tc.ty_may_contain_borrow(&self.locals[*lid].ty)
                     && !out.contains(lid)
                 {
                     out.push(*lid);
+                }
+            }
+            MirExprKind::Field { base, .. } | MirExprKind::Deref(base) => {
+                if self.tc.ty_may_contain_borrow(&expr.ty) {
+                    self.collect_ref_origins(base, out);
+                }
+            }
+            MirExprKind::StructLit { fields, .. } => {
+                for f in fields {
+                    if self.tc.ty_may_contain_borrow(&f.ty) {
+                        self.collect_ref_origins(f, out);
+                    }
+                }
+            }
+            MirExprKind::EnumLit {
+                payload: Some(p), ..
+            } => {
+                if self.tc.ty_may_contain_borrow(&p.ty) {
+                    self.collect_ref_origins(p, out);
+                }
+            }
+            MirExprKind::ArrayLit(elems) => {
+                for e in elems {
+                    if self.tc.ty_may_contain_borrow(&e.ty) {
+                        self.collect_ref_origins(e, out);
+                    }
+                }
+            }
+            MirExprKind::ArrayRepeat { elem, .. } => {
+                if self.tc.ty_may_contain_borrow(&elem.ty) {
+                    self.collect_ref_origins(elem, out);
                 }
             }
             MirExprKind::Block(b) => {
@@ -1413,10 +1554,10 @@ impl<'a> FnChecker<'a> {
                 }
             }
             MirExprKind::Call { args, .. } | MirExprKind::ExternCall { args, .. }
-                if matches!(expr.ty, Ty::Ref { .. } | Ty::SliceRef { .. }) =>
+                if self.tc.ty_may_contain_borrow(&expr.ty) =>
             {
                 for arg in args {
-                    if matches!(arg.ty, Ty::Ref { .. } | Ty::SliceRef { .. }) {
+                    if self.tc.ty_may_contain_borrow(&arg.ty) {
                         self.collect_ref_origins(arg, out);
                     }
                 }
@@ -1428,7 +1569,7 @@ impl<'a> FnChecker<'a> {
     fn collect_place_ref_origins(&self, place: &MirPlace, out: &mut Vec<LocalId>) {
         match &place.kind {
             MirPlaceKind::Local(lid) => {
-                if matches!(self.locals[*lid].ty, Ty::Ref { .. } | Ty::SliceRef { .. }) {
+                if self.tc.ty_may_contain_borrow(&self.locals[*lid].ty) {
                     if let Some(origins) = self.local_origins.get(lid) {
                         for &orig in origins {
                             if !out.contains(&orig) {
@@ -1524,8 +1665,28 @@ impl<'a> FnChecker<'a> {
 
         let mut stmts = Vec::with_capacity(block.stmts.len());
         let mut always_returns = false;
+        let saved_outer = self.outer_live.clone();
 
-        for stmt in &block.stmts {
+        for (idx, stmt) in block.stmts.iter().enumerate() {
+            if !mode.is_spec() && !self.active_borrows.is_empty() {
+                let mut live = saved_outer.clone();
+                collect_idents_stmt(stmt, &mut live);
+                for rem in &block.stmts[idx + 1..] {
+                    collect_idents_stmt(rem, &mut live);
+                }
+                if let Some(texpr) = &block.tail {
+                    collect_idents_expr(texpr, &mut live);
+                }
+                self.release_dead_borrows(&live);
+            }
+            let mut next_outer = saved_outer.clone();
+            for rem in &block.stmts[idx + 1..] {
+                collect_idents_stmt(rem, &mut next_outer);
+            }
+            if let Some(texpr) = &block.tail {
+                collect_idents_expr(texpr, &mut next_outer);
+            }
+            self.outer_live = next_outer;
             let (mstmt, returns) = self.check_stmt(stmt, mode)?;
             if returns {
                 always_returns = true;
@@ -1533,7 +1694,13 @@ impl<'a> FnChecker<'a> {
             stmts.push(mstmt);
         }
 
+        self.outer_live = saved_outer;
         let (tail, ty, tail_returns) = if let Some(texpr) = &block.tail {
+            if !mode.is_spec() && !self.active_borrows.is_empty() {
+                let mut live = self.outer_live.clone();
+                collect_idents_expr(texpr, &mut live);
+                self.release_dead_borrows(&live);
+            }
             let me = self.check_expr(texpr, expected, mode)?;
             let ret = expr_always_returns(&me);
             let t = me.ty.clone();
@@ -1579,15 +1746,15 @@ impl<'a> FnChecker<'a> {
                     )?;
                 }
                 let final_ty = annotated.unwrap_or_else(|| init_mir.ty.clone());
-                let is_ref_ty = matches!(final_ty, Ty::Ref { .. } | Ty::SliceRef { .. });
-                let origins = if is_ref_ty {
+                let tracks_borrow = self.tc.ty_may_contain_borrow(&final_ty);
+                let origins = if tracks_borrow {
                     let mut o = Vec::new();
                     self.collect_ref_origins(&init_mir, &mut o);
                     Some(o)
                 } else {
                     None
                 };
-                let borrow_targets = if is_ref_ty && !mode.is_spec() {
+                let borrow_targets = if tracks_borrow && !mode.is_spec() {
                     let mut t = Vec::new();
                     self.collect_active_borrow_targets(&init_mir, &mut t);
                     t
@@ -1666,7 +1833,7 @@ impl<'a> FnChecker<'a> {
                 };
                 if !mode.is_spec()
                     && let MirPlaceKind::Local(lid) = place.kind
-                    && matches!(place.ty, Ty::Ref { .. } | Ty::SliceRef { .. })
+                    && self.tc.ty_may_contain_borrow(&place.ty)
                 {
                     let mut new_origins = Vec::new();
                     self.collect_ref_origins(&val_mir, &mut new_origins);
@@ -1698,7 +1865,7 @@ impl<'a> FnChecker<'a> {
                 let val_mir = if let Some(expr) = opt_val {
                     let me = self.check_expr(expr, Some(&expected), mode)?;
                     self.expect_ty(&me.ty, &expected, expr.span, "return value type mismatch")?;
-                    if matches!(expected, Ty::Ref { .. } | Ty::SliceRef { .. }) {
+                    if self.tc.ty_may_contain_borrow(&expected) {
                         self.check_no_dangling_return(&me, expr.span)?;
                     }
                     Some(me)
@@ -1784,9 +1951,23 @@ impl<'a> FnChecker<'a> {
                     });
                 }
 
+                let saved_outer = self.outer_live.clone();
+                if !mode.is_spec() {
+                    let mut loop_live = saved_outer.clone();
+                    collect_idents_expr(cond, &mut loop_live);
+                    for inv in invariants {
+                        collect_idents_expr(&inv.expr, &mut loop_live);
+                    }
+                    for dec in decreases {
+                        collect_idents_expr(&dec.expr, &mut loop_live);
+                    }
+                    collect_idents_block(body, &mut loop_live);
+                    self.outer_live = loop_live;
+                }
                 self.loop_depth += 1;
                 let res = self.check_block(body, Some(&Ty::Unit), mode);
                 self.loop_depth -= 1;
+                self.outer_live = saved_outer;
                 let (body_mir, body_ty, _) = res?;
                 self.expect_ty(
                     &body_ty,
@@ -1927,9 +2108,21 @@ impl<'a> FnChecker<'a> {
                     span: stmt.span,
                 };
 
+                let saved_outer = self.outer_live.clone();
+                if !mode.is_spec() {
+                    let mut loop_live = saved_outer.clone();
+                    collect_idents_expr(start, &mut loop_live);
+                    collect_idents_expr(end, &mut loop_live);
+                    for inv in invariants {
+                        collect_idents_expr(&inv.expr, &mut loop_live);
+                    }
+                    collect_idents_block(body, &mut loop_live);
+                    self.outer_live = loop_live;
+                }
                 self.loop_depth += 1;
                 let res = self.check_block(body, Some(&Ty::Unit), mode);
                 self.loop_depth -= 1;
+                self.outer_live = saved_outer;
                 let (body_mir, body_ty, _) = res?;
                 self.expect_ty(
                     &body_ty,
@@ -3188,9 +3381,14 @@ impl<'a> FnChecker<'a> {
                     cond.span,
                     "if condition must be bool",
                 )?;
+                let saved_borrows = self.active_borrows.clone();
                 let (tb, tty, t_ret) = self.check_block(then_block, expected, mode)?;
+                let then_borrows = std::mem::take(&mut self.active_borrows);
                 if let Some(eb) = else_branch {
+                    self.active_borrows = saved_borrows.clone();
                     let e_mir = self.check_expr(eb, expected.or(Some(&tty)), mode)?;
+                    let else_borrows = std::mem::take(&mut self.active_borrows);
+                    self.merge_branch_borrows(&saved_borrows, vec![then_borrows, else_borrows]);
                     let e_ret = expr_always_returns(&e_mir);
                     let ety = e_mir.ty.clone();
                     let final_ty = if t_ret && e_ret {
@@ -3213,6 +3411,7 @@ impl<'a> FnChecker<'a> {
                         span: expr.span,
                     })
                 } else {
+                    self.merge_branch_borrows(&saved_borrows, vec![then_borrows]);
                     if !t_ret {
                         self.expect_ty(
                             &tty,
@@ -3264,8 +3463,11 @@ impl<'a> FnChecker<'a> {
 
         let mut mir_arms = Vec::with_capacity(arms.len());
         let mut inferred_ty: Option<Ty> = expected.cloned();
+        let saved_borrows = self.active_borrows.clone();
+        let mut arm_borrows = Vec::with_capacity(arms.len());
 
         for arm in arms {
+            self.active_borrows = saved_borrows.clone();
             self.push_scope();
             let mir_pat = match (&arm.pattern.kind, &scrut_ty) {
                 (PatternKind::Wildcard, _) => {
@@ -3427,6 +3629,7 @@ impl<'a> FnChecker<'a> {
             let body_mir = self.check_expr(&arm.body, inferred_ty.as_ref(), mode)?;
             let arm_ret = expr_always_returns(&body_mir);
             self.pop_scope();
+            arm_borrows.push(std::mem::take(&mut self.active_borrows));
 
             if !arm_ret {
                 if let Some(ref exp) = inferred_ty {
@@ -3444,6 +3647,7 @@ impl<'a> FnChecker<'a> {
         }
 
         // Exhaustiveness check
+        self.merge_branch_borrows(&saved_borrows, arm_borrows);
         match &scrut_ty {
             Ty::Enum(eid) => {
                 if !has_wildcard {
@@ -4541,7 +4745,24 @@ impl<'a> FnChecker<'a> {
     ) -> Result<(), Diagnostic> {
         let mut borrows: Vec<(LocalId, bool, Span)> = Vec::new();
         for arg in args {
-            if let Some((lid, is_mut)) = Self::borrowed_root_local(arg) {
+            let mut arg_roots: Vec<(LocalId, bool)> = Vec::new();
+            self.collect_expr_borrowed_roots(arg, &mut arg_roots);
+            // Transitively expand active borrow holders so e.g. `swap_bad(p, r)`
+            // (where `r = &mut *p`) and `f(&mut p.a, &mut q.a)` detect aliasing on `p`.
+            let mut idx = 0;
+            while idx < arg_roots.len() {
+                let (lid, is_mut) = arg_roots[idx];
+                idx += 1;
+                for b in &self.active_borrows {
+                    if b.holder == lid {
+                        Self::push_unique_borrow_pair(
+                            &mut arg_roots,
+                            (b.target, is_mut || b.mutable),
+                        );
+                    }
+                }
+            }
+            for &(lid, is_mut) in &arg_roots {
                 for &(prev_lid, prev_mut, prev_span) in &borrows {
                     if prev_lid == lid && (is_mut || prev_mut) {
                         let name = &self.locals[lid].name;
@@ -4558,10 +4779,95 @@ impl<'a> FnChecker<'a> {
                         )));
                     }
                 }
+            }
+            for (lid, is_mut) in arg_roots {
                 borrows.push((lid, is_mut, arg.span));
             }
         }
         Ok(())
+    }
+
+    fn collect_expr_borrowed_roots(&self, expr: &MirExpr, out: &mut Vec<(LocalId, bool)>) {
+        match &expr.kind {
+            MirExprKind::AddrOf { place, mutable } => {
+                if let Some(id) = Self::root_local_of_place(place) {
+                    Self::push_unique_borrow_pair(out, (id, *mutable));
+                }
+            }
+            MirExprKind::ArrayToSlice { place, mutable, .. } => {
+                if let Some(id) = Self::root_local_of_place(place) {
+                    Self::push_unique_borrow_pair(out, (id, *mutable));
+                }
+            }
+            MirExprKind::SubSlice { base, .. } => {
+                let is_mut = matches!(expr.ty, Ty::SliceRef { mutable: true, .. });
+                let mut inner = Vec::new();
+                self.collect_expr_borrowed_roots(base, &mut inner);
+                for (id, _) in inner {
+                    Self::push_unique_borrow_pair(out, (id, is_mut));
+                }
+            }
+            MirExprKind::Local(lid) => {
+                if self.tc.ty_may_contain_borrow(&expr.ty) {
+                    let is_mut = matches!(
+                        expr.ty,
+                        Ty::Ref { mutable: true, .. } | Ty::SliceRef { mutable: true, .. }
+                    );
+                    Self::push_unique_borrow_pair(out, (*lid, is_mut));
+                }
+            }
+            MirExprKind::Field { base, .. } | MirExprKind::Deref(base) => {
+                if self.tc.ty_may_contain_borrow(&expr.ty) {
+                    self.collect_expr_borrowed_roots(base, out);
+                }
+            }
+            MirExprKind::StructLit { fields, .. } => {
+                for f in fields {
+                    if self.tc.ty_may_contain_borrow(&f.ty) {
+                        self.collect_expr_borrowed_roots(f, out);
+                    }
+                }
+            }
+            MirExprKind::EnumLit {
+                payload: Some(p), ..
+            } => {
+                if self.tc.ty_may_contain_borrow(&p.ty) {
+                    self.collect_expr_borrowed_roots(p, out);
+                }
+            }
+            MirExprKind::Block(b) => {
+                if let Some(tail) = &b.tail {
+                    self.collect_expr_borrowed_roots(tail, out);
+                }
+            }
+            MirExprKind::If {
+                then_block,
+                else_expr,
+                ..
+            } => {
+                if let Some(tail) = &then_block.tail {
+                    self.collect_expr_borrowed_roots(tail, out);
+                }
+                if let Some(eb) = else_expr {
+                    self.collect_expr_borrowed_roots(eb, out);
+                }
+            }
+            MirExprKind::Match { arms, .. } => {
+                for arm in arms {
+                    self.collect_expr_borrowed_roots(&arm.body, out);
+                }
+            }
+            MirExprKind::Call { args, .. } | MirExprKind::ExternCall { args, .. }
+                if self.tc.ty_may_contain_borrow(&expr.ty) =>
+            {
+                for a in args {
+                    if self.tc.ty_may_contain_borrow(&a.ty) {
+                        self.collect_expr_borrowed_roots(a, out);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn borrowed_root_local(expr: &MirExpr) -> Option<(LocalId, bool)> {
@@ -4575,6 +4881,9 @@ impl<'a> FnChecker<'a> {
             MirExprKind::SubSlice { base, .. } => {
                 let is_mut = matches!(expr.ty, Ty::SliceRef { mutable: true, .. });
                 Self::borrowed_root_local(base).map(|(id, _)| (id, is_mut))
+            }
+            MirExprKind::Field { base, .. } | MirExprKind::Deref(base) => {
+                Self::borrowed_root_local(base)
             }
             MirExprKind::Local(lid) => match expr.ty {
                 Ty::Ref { mutable, .. } | Ty::SliceRef { mutable, .. } => Some((*lid, mutable)),
@@ -4592,6 +4901,138 @@ impl<'a> FnChecker<'a> {
             }
             MirPlaceKind::Deref(expr) => Self::borrowed_root_local(expr).map(|(id, _)| id),
         }
+    }
+}
+
+fn collect_idents_block(block: &Block, out: &mut HashSet<String>) {
+    for stmt in &block.stmts {
+        collect_idents_stmt(stmt, out);
+    }
+    if let Some(t) = &block.tail {
+        collect_idents_expr(t, out);
+    }
+}
+
+fn collect_idents_stmt(stmt: &Stmt, out: &mut HashSet<String>) {
+    match &stmt.kind {
+        StmtKind::Let { init, .. } => collect_idents_expr(init, out),
+        StmtKind::Assign { target, value, .. } => {
+            collect_idents_expr(target, out);
+            collect_idents_expr(value, out);
+        }
+        StmtKind::Return(Some(e))
+        | StmtKind::Assert(e)
+        | StmtKind::Assume(e)
+        | StmtKind::Expr(e) => collect_idents_expr(e, out),
+        StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
+        StmtKind::While {
+            cond,
+            invariants,
+            decreases,
+            body,
+        } => {
+            collect_idents_expr(cond, out);
+            for inv in invariants {
+                collect_idents_expr(&inv.expr, out);
+            }
+            for dec in decreases {
+                collect_idents_expr(&dec.expr, out);
+            }
+            collect_idents_block(body, out);
+        }
+        StmtKind::For {
+            start,
+            end,
+            invariants,
+            body,
+            ..
+        } => {
+            collect_idents_expr(start, out);
+            collect_idents_expr(end, out);
+            for inv in invariants {
+                collect_idents_expr(&inv.expr, out);
+            }
+            collect_idents_block(body, out);
+        }
+    }
+}
+
+fn collect_idents_expr(expr: &Expr, out: &mut HashSet<String>) {
+    match &expr.kind {
+        ExprKind::Ident(name) => {
+            out.insert(name.clone());
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_idents_expr(lhs, out);
+            collect_idents_expr(rhs, out);
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Field { base: inner, .. }
+        | ExprKind::ArrayRepeat { elem: inner, .. }
+        | ExprKind::Old(inner) => collect_idents_expr(inner, out),
+        ExprKind::Call { args, .. }
+        | ExprKind::AssocCall { args, .. }
+        | ExprKind::ArrayLit(args) => {
+            for a in args {
+                collect_idents_expr(a, out);
+            }
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            collect_idents_expr(receiver, out);
+            for a in args {
+                collect_idents_expr(a, out);
+            }
+        }
+        ExprKind::Index { base, index } => {
+            collect_idents_expr(base, out);
+            collect_idents_expr(index, out);
+        }
+        ExprKind::Slice { base, start, end } => {
+            collect_idents_expr(base, out);
+            if let Some(s) = start {
+                collect_idents_expr(s, out);
+            }
+            if let Some(e) = end {
+                collect_idents_expr(e, out);
+            }
+        }
+        ExprKind::StructLit { fields, .. } => {
+            for (_, fexpr, _) in fields {
+                collect_idents_expr(fexpr, out);
+            }
+        }
+        ExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            collect_idents_expr(cond, out);
+            collect_idents_block(then_block, out);
+            if let Some(eb) = else_branch {
+                collect_idents_expr(eb, out);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_idents_expr(scrutinee, out);
+            for arm in arms {
+                collect_idents_expr(&arm.body, out);
+            }
+        }
+        ExprKind::Block(b) => collect_idents_block(b, out),
+        ExprKind::Forall {
+            start, end, body, ..
+        } => {
+            collect_idents_expr(start, out);
+            collect_idents_expr(end, out);
+            collect_idents_expr(body, out);
+        }
+        ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::StrLit(_)
+        | ExprKind::UnitLit
+        | ExprKind::EnumUnit { .. } => {}
     }
 }
 
