@@ -166,25 +166,27 @@ When linking an executable (`rattlec build`, `run`, or `test`), `src/codegen/lin
 Runtime responsibilities:
 - **Process (`std::process`)**: `__rt_exit` (terminates with the given `i32` exit status).
 - **Args & Env**: `__rt_init_args`, `__rt_args_count`, `__rt_arg_ptr`, `__rt_arg_len`, `__rt_getenv_found`, `__rt_getenv_ptr`, `__rt_getenv_len`.
-- **Heap & Strings**: `__rt_alloc` (`calloc`, exits `104` on OOM), `__rt_realloc` (exits `104` on OOM), `__rt_free`, `__rt_memcpy` (`memmove`), `__rt_memcpy_at` (overflow-checked offset `memmove`), `__rt_str_eq`, `__rt_str_hash` (FNV-1a), `__rt_i64_format`.
+- **Heap & Strings**: `__rt_alloc` (`calloc`, exits `104` on OOM), `__rt_realloc` (exits `104` on OOM), `__rt_free`, `__rt_memcpy` (`memmove`), `__rt_memcpy_at` (overflow-checked offset `memmove`), `__rt_str_eq`, `__rt_str_hash` (FNV-1a), `__rt_i64_format`, `__rt_usize_format`.
 - **I/O & Floats**: `__rt_print_f64` (`%.6g`), `__rt_eprint_str`, `__rt_stdin_read_line` (handles `EINTR`, strips `\r\n`).
 - **Filesystem (`std::fs`)**: `__rt_fs_write`, `__rt_fs_append` (both `fflush` + `fsync` + `fclose`), `__rt_fs_read_alloc`, `__rt_fs_exists`, `__rt_fs_remove`, `__rt_fs_rename`.
 - **IPv4 TCP (`std::net`)**: `__rt_tcp_listen` (`SO_REUSEADDR`, backlog `128`), `__rt_tcp_local_port`, `__rt_tcp_accept` / `__rt_tcp_accept_timeout` (`poll(2)`), `__rt_tcp_connect`, `__rt_tcp_write`, `__rt_tcp_read`, `__rt_tcp_close`, `__rt_tcp_set_timeout_ms` (`SO_RCVTIMEO`/`SO_SNDTIMEO`, uses `SO_NOSIGPIPE` on macOS and `MSG_NOSIGNAL` on Linux, retries on `EINTR`).
+- **Time (`std::time`)**: `__rt_monotonic_ms` (`clock_gettime(CLOCK_MONOTONIC, ...)`), `__rt_sleep_ms` (`nanosleep` with `EINTR` retry; no-op for `ms <= 0`).
 
 ---
 
 ## Embedded Standard Library Modules (`src/stdlib.rs`)
 
-All 12 modules exposed by `get_std_module(name)` are pure `.rt` sources verified on import:
+All 13 modules exposed by `get_std_module(name)` are pure `.rt` sources verified on import:
 1. `std::option` — `OptionI64`, `OptionUsize`, generic `Option<T>`, generic `Result<T, E>`
-2. `std::math` — `abs_i64`, `min_i64`, `max_i64`, `clamp_i64`, `min_usize`, `max_usize`, `checked_div_i64`
+2. `std::math` — `abs_i64`, `min_i64`, `max_i64`, `clamp_i64`, `min_usize`, `max_usize`, `checked_div_i64`, `checked_add_i64`, `checked_sub_i64`, `checked_mul_i64`, `saturating_add_i64`, `saturating_sub_i64`, `checked_add_usize`, `checked_sub_usize`
 3. `std::mem` — `swap_i64`, `swap_usize`
 4. `std::slice` — `sum_i64`, `min_i64`, `max_i64`, `find_i64`, `binary_search`, `fill_i64`, `swap_at`, `reverse_i64`, `is_sorted_i64`
 5. `std::vec` — generic `Vec<T>` backed by packed `HeapPtr<T>` (with proved `ensures` length contracts)
-6. `std::string` — growable UTF-8 `String` (with proved `ensures` length contracts)
+6. `std::string` — growable UTF-8 `String` (with proved `ensures` length contracts), `str_byte_at`, `str_eq`, `parse_i64`, `parse_usize`, `starts_with`, `ends_with`, `find_byte`, `push_usize`
 7. `std::map` — open-addressing `HashMapI64<V>` (SplitMix64) and `StrMap<V>` (owned `String` keys, FNV-1a), with proved `ensures` length contracts on `new`/`len`/`is_empty`/`free`
-8. `std::env` — `args_count`, `arg_at`, `get_var`
+8. `std::env` — `args_count`, `arg_at`, `get_var`, `var`
 9. `std::io` — `eprint_str`, `eprintln_str`, `read_line`
 10. `std::fs` — `write_string`, `read_to_string`, `exists`, `remove_file`
 11. `std::net` — IPv4 TCP `TcpListener` and `TcpStream`
 12. `std::process` — `exit(code: i32)` (with `ensures { false }`)
+13. `std::time` — `monotonic_ms() -> i64`, `sleep_ms(ms: i64)`

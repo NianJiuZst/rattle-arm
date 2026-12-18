@@ -16,12 +16,12 @@ Unlike the original `anthropics/rattle` research preview (which requires a 32 Gi
 - **Generics & Monomorphization (`<T>`)**:
   - Generic `struct`, `enum`, `impl`, and `fn` definitions with turbofish syntax (`Pair::<i64, f64>::new(...)`, `identity::<i64>(...)`) and demand-driven AST monomorphization (`src/generics.rs`).
   - Ships generic `std::option::Option<T>` and `std::option::Result<T, E>` alongside v0.2.0's `OptionI64` / `OptionUsize`, plus user-defined types like `Pair<A, B>`.
-- **Full Numeric Widths & Hardware IEEE-754 `f64`**:
-  - Sized integer types `u8`, `i32`, `u32`, `i64`, `usize` (with width invariants in the verifier and exact signed/unsigned narrowing & extension in codegen).
+- **Full Numeric Widths, Byte Literals & Hardware IEEE-754 `f64`**:
+  - Sized integer types `u8`, `i32`, `u32`, `i64`, `usize` (with width invariants in the verifier and exact signed/unsigned narrowing & extension in codegen), plus strictly typed `u8` byte literals (`b'a'`, `b'\n'`, `b'\xNN'`).
   - Hardware IEEE-754 `f64` literals (including scientific notation), arithmetic, casts, comparisons, `print_f64` / `println_f64`, and `assert_approx_f64(a, b, eps)`.
-- **Heap Containers & Complete POSIX Standard Library (12 `std::*` Modules)**:
+- **Heap Containers & Complete POSIX Standard Library (13 `std::*` Modules)**:
   - Verified-interface heap containers backed by packed `HeapPtr<T>`: `std::vec::Vec<T>`, `std::string::String`, and open-addressing `std::map::{HashMapI64<V>, StrMap<V>}`.
-  - Full POSIX systems libraries across ARM64 & x86-64 (macOS & Linux): `std::env` (CLI args & env vars), `std::io` (`eprint_str`, `eprintln_str`, `read_line`), `std::fs` (`write_string`, `read_to_string`, `exists`, `remove_file`), IPv4 TCP `std::net` (`TcpListener`, `TcpStream`), and `std::process` (`exit`).
+  - Full POSIX systems libraries across ARM64 & x86-64 (macOS & Linux): `std::env` (CLI args & env vars), `std::io` (`eprint_str`, `eprintln_str`, `read_line`), `std::fs` (`write_string`, `read_to_string`, `exists`, `remove_file`), IPv4 TCP `std::net` (`TcpListener`, `TcpStream`), `std::process` (`exit`), and `std::time` (`monotonic_ms`, `sleep_ms`).
   - Retains all v0.2.0 modules (`std::option`, `std::math`, `std::mem`, `std::slice`) with full backward compatibility.
 - **Scope-Aware Borrow & Dangling-Reference Checker**:
   - Rejects returning references or slices to local variables (directly or through `let` aliases, `if`, `match`, or blocks), while permitting reborrowing/subslicing input parameters.

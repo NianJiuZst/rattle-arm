@@ -34,6 +34,7 @@ For compiler internals, monomorphization, packed heap layout, C ABI details, and
   - Always typed as IEEE-754 double-precision `f64`.
 - **Boolean literals**: `true`, `false`.
 - **String literals**: Double-quoted UTF-8 strings (`"hello\n"`) supporting escapes `\n`, `\r`, `\t`, `\\`, `\"`, and `\0`.
+- **Byte literals (`u8`)**: Single-quoted ASCII bytes (`b'a'`, `b'\n'`, `b'\r'`, `b'\t'`, `b'\0'`, `b'\\'`, `b'\''`, `b'"'`, `b'\"'`, and hex escapes `b'\xNN'`). Rejects empty, multi-character, non-ASCII, unescaped control, invalid escape, malformed `\x`, and unterminated literals. Strictly typed as `u8` and valid in `const`, runtime expressions, `match` patterns, `for` ranges, and contracts. `rattlec fmt` emits canonical `b'...'` forms (lowercase `\xNN` for non-printable bytes).
 - **Keywords**:
   `fn`, `pub`, `mod`, `use`, `const`, `struct`, `enum`, `impl`, `extern`, `let`, `mut`, `if`, `else`, `match`, `while`, `for`, `in`, `break`, `continue`, `return`, `true`, `false`, `as`, `unsafe`, `requires`, `ensures`, `invariant`, `decreases`, `assert`, `assume`, `old`, `forall`.
 - **Attributes**: `#[total]` and `#[test]`. Attributes are placed **before** visibility (`pub`) and `fn`:
@@ -519,9 +520,9 @@ opt = true
 
 When you run `rattlec check`, `rattlec build`, `rattlec run`, `rattlec test`, or `rattlec fmt` with no file argument (or pass a directory path containing `rattle.toml`), `rattlec` automatically discovers `rattle.toml` in the current or ancestor directory.
 
-### 6.4 Embedded Standard Library (`std::*` — All 11 Modules)
+### 6.4 Embedded Standard Library (`std::*` — All 13 Modules)
 
-Rattle-ARM bundles 11 embedded standard library modules written in `.rt` itself—every imported `std::*` module is parsed, monomorphized, type-checked, and verified alongside your program.
+Rattle-ARM bundles 13 embedded standard library modules written in `.rt` itself—every imported `std::*` module is parsed, monomorphized, type-checked, and verified alongside your program.
 
 #### `std::option`
 - `pub enum OptionI64 { None, Some(i64) }` — `is_some(&self) -> bool`, `unwrap_or(&self, fallback: i64) -> i64`
@@ -539,6 +540,13 @@ Rattle-ARM bundles 11 embedded standard library modules written in `.rt` itself�
 | `min_usize` | `#[total] pub fn min_usize(a: usize, b: usize) -> usize` — `ensures { result <= a && result <= b }` |
 | `max_usize` | `#[total] pub fn max_usize(a: usize, b: usize) -> usize` — `ensures { result >= a && result >= b }` |
 | `checked_div_i64` | `#[total] pub fn checked_div_i64(a: i64, b: i64) -> OptionI64` — returns `OptionI64::None` when `b == 0` or `(a == -9223372036854775808 && b == -1)` |
+| `checked_add_i64` | `#[total] pub fn checked_add_i64(a: i64, b: i64) -> OptionI64` — exact `ensures` over `i64` range |
+| `checked_sub_i64` | `#[total] pub fn checked_sub_i64(a: i64, b: i64) -> OptionI64` — exact `ensures` over `i64` range |
+| `checked_mul_i64` | `#[total] pub fn checked_mul_i64(a: i64, b: i64) -> OptionI64` — overflow-checked across all sign quadrants (including `i64::MIN * -1`), `ensures` for zero operands |
+| `saturating_add_i64` | `#[total] pub fn saturating_add_i64(a: i64, b: i64) -> i64` — clamps to `[i64::MIN, i64::MAX]` with exact `ensures` |
+| `saturating_sub_i64` | `#[total] pub fn saturating_sub_i64(a: i64, b: i64) -> i64` — clamps to `[i64::MIN, i64::MAX]` with exact `ensures` |
+| `checked_add_usize` | `#[total] pub fn checked_add_usize(a: usize, b: usize) -> OptionUsize` — exact `ensures` over `u64` range |
+| `checked_sub_usize` | `#[total] pub fn checked_sub_usize(a: usize, b: usize) -> OptionUsize` — exact `ensures` (`None` when `a < b`) |
 
 #### `std::mem`
 | Function | Signature & Contracts |
@@ -588,11 +596,16 @@ Growable UTF-8 buffer `pub struct String` with proved length contracts (explicit
 - `push_byte(&mut self, b: u8)` — `ensures { old(self.len) < 18446744073709551615 ==> self.len == old(self.len) + 1 }`
 - `push_str(&mut self, s: str)` — `ensures { old(self.len) <= 18446744073709551615 - len(s) ==> self.len == old(self.len) + len(s) }`
 - `push_i64(&mut self, v: i64)`
+- `push_usize(&mut self, v: usize)`
 - `#[total] byte_at(&self, i: usize) -> u8` — `requires { i < self.len }`
 - `as_str(&self) -> str`, `eq_str(&self, other: str) -> bool`, `hash(&self) -> usize` (FNV-1a)
+- `#[total] starts_with(&self, prefix: str) -> bool`, `#[total] ends_with(&self, suffix: str) -> bool`, `#[total] find_byte(&self, b: u8) -> OptionUsize`
 - `#[total] clear(&mut self)` — `ensures { self.len == 0 }`
 - `free(&mut self)` — `ensures { self.len == 0 }`
-- `str_byte_at(s: str, i: usize) -> u8` — `requires { i < len(s) }` (safe byte indexing into `str`)
+- `#[total] str_byte_at(s: str, i: usize) -> u8` — `requires { i < len(s) }` (safe byte indexing into `str`)
+- `str_eq(a: str, b: str) -> bool`
+- `#[total] parse_i64(s: str) -> OptionI64` — optional leading `+`/`-`, rejects empty/whitespace/non-digits/overflow outside `[i64::MIN, i64::MAX]`
+- `#[total] parse_usize(s: str) -> OptionUsize` — strict ASCII digits only (rejects empty/whitespace/`+`/`-`/overflow above `u64::MAX`)
 
 #### `std::map`
 Open-addressing hash tables with tombstone reuse, automatic rehashing, and proved length contracts (explicit manual release via `.free()`):
@@ -611,7 +624,7 @@ Open-addressing hash tables with tombstone reuse, automatic rehashing, and prove
 Process CLI arguments (initialized via `__rt_init_args(argc, argv)` in C `main` on all 4 targets) and environment variables:
 - `args_count() -> usize`
 - `arg_at(i: usize) -> String`
-- `get_var(key: str) -> Option<String>` (distinguishes unset vs. empty string `""`)
+- `get_var(key: str) -> Option<String>` / `var(name: str) -> Option<String>` (distinguishes unset `None` vs. empty `Some("")`)
 
 #### `std::io`
 - `eprint_str(s: str)` — writes UTF-8 bytes to `stderr`
@@ -648,6 +661,10 @@ POSIX IPv4 TCP networking (`"localhost"` maps to `"127.0.0.1"`; `SO_NOSIGPIPE` o
 
 #### `std::process`
 - `exit(code: i32)` (terminates the process immediately with `code`; carries `ensures { false }` so callers can rely on unreachable paths after `exit(...)` during verification)
+
+#### `std::time`
+- `monotonic_ms() -> i64` — monotonic timestamp in milliseconds (`clock_gettime(CLOCK_MONOTONIC, ...)`)
+- `sleep_ms(ms: i64)` — sleeps at least `ms` milliseconds (`nanosleep` with `EINTR` retry; safe no-op for `ms <= 0`)
 
 ### 6.5 Built-in I/O and Container Intrinsics
 

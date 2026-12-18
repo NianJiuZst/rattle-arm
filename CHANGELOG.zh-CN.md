@@ -4,6 +4,18 @@
 
 ## [未发布]
 
+### 新增
+- **字节字面量（`u8`）（`src/lexer.rs`、`src/ast.rs`、`src/parser.rs`、`src/module.rs`、`src/generics.rs`、`src/typeck.rs`、`src/fmt.rs`）**：
+  - 新增严格 `u8` 类型的字节字面量（`b'a'`、`\n`、`\r`、`\t`、`\0`、`\\`、`\'`、`"`、`\"` 与 `\xNN` 十六进制转义），支持 `const`、运行时表达式、`match` 模式、`for` 区间推导与契约，并在 `rattlec fmt` 中规范输出 `b'...'` 且修复注释扫描器遇到 `b'"'` 的边界。
+  - 直接降级到既有 `MirExprKind::UsizeLit` / `MirPattern::UsizeLit`（无需改动 MIR/验证器/优化器/后端）；在词法阶段拒绝空、多字符、非 ASCII、未转义控制字符、非法转义、不完整 `\x` 及未闭合字面量。
+- **标准库补全与 `std::time` 模块（`src/stdlib.rs`、`src/codegen/runtime_c.rs`、`src/module.rs`）**：
+  - `std::string`：新增 `str_eq`、`String::{starts_with, ends_with, find_byte, push_usize}`（底层 `__rt_usize_format`）、`parse_i64`（可选前导 `+`/`-`，严格校验 `i64::MIN`/`i64::MAX` 溢出）及严格纯数字 `parse_usize`（校验 `u64::MAX` 溢出），保留既有 `String::eq_str`。
+  - `std::math`：新增 `#[total]` 已验证函数 `checked_add_i64`、`checked_sub_i64`、`checked_mul_i64`（覆盖全部符号象限及 `i64::MIN * -1`）、`saturating_add_i64`、`saturating_sub_i64`、`checked_add_usize` 与 `checked_sub_usize`（0 `assume`）。
+  - `std::env`：新增 `var(name: str) -> Option<String>` 别名并保留既有 `get_var`。
+  - `std::time`（第 13 个标准库模块）：新增 `monotonic_ms() -> i64`（`clock_gettime(CLOCK_MONOTONIC, ...)`）与 `sleep_ms(ms: i64)`（带 `EINTR` 重试的 `nanosleep`，`ms <= 0` 为安全空操作）。
+- **CI 跨平台 Release 与真实应用回归矩阵（`.github/workflows/ci.yml`）**：
+  - 在 `ubuntu-latest`、`ubuntu-24.04-arm` 与 `macos-15` 上新增 `cargo test --release -- --nocapture`、`cargo build --release`，并原生执行全部 5 个已验证应用的 `apps/*/run_tests.sh` 差分测试套。
+
 ### 修复
 - **`rattlec fmt` 注释与空行保留（`src/fmt.rs`）**：
   - 使用基于 `Span` 的 `TriviaCursor` 替代仅保留文件头注释的实现，幂等保留文件头、前置、行尾、契约/函数体之间、`else` 前、`match` 分支、嵌套 `/* ... */` 块注释、空块及文件末尾注释，并保留有意空行（连续 2 个及以上空行折叠为 1 个）（`#D6`）。

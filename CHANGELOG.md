@@ -4,6 +4,18 @@ All notable changes to **Rattle-ARM (`rattlec`)** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Byte Literals (`u8`) (`src/lexer.rs`, `src/ast.rs`, `src/parser.rs`, `src/module.rs`, `src/generics.rs`, `src/typeck.rs`, `src/fmt.rs`)**:
+  - Added strictly typed `u8` byte literals (`b'a'`, `\n`, `\r`, `\t`, `\0`, `\\`, `\'`, `"`, `\"`, and `\xNN` hex escapes) supporting `const`, runtime expressions, `match` patterns, `for`-range inference, and contracts, with canonical `rattlec fmt` formatting and comment-scanner support (`b'"'` followed by comments).
+  - Lowered directly to existing `MirExprKind::UsizeLit` / `MirPattern::UsizeLit` (no MIR, verifier, optimizer, or backend changes); rejects empty, multi-character, non-ASCII, unescaped control, bad escape, malformed `\x`, and unterminated literals.
+- **Standard Library Completions & `std::time` (`src/stdlib.rs`, `src/codegen/runtime_c.rs`, `src/module.rs`)**:
+  - `std::string`: added `str_eq`, `String::{starts_with, ends_with, find_byte, push_usize}` (via `__rt_usize_format`), `parse_i64` (optional leading `+`/`-`, overflow-checked against `i64::MIN`/`i64::MAX`), and strict digits-only `parse_usize` (overflow-checked against `u64::MAX`), preserving existing `String::eq_str`.
+  - `std::math`: added `#[total]` verified `checked_add_i64`, `checked_sub_i64`, `checked_mul_i64` (all sign quadrants including `i64::MIN * -1`), `saturating_add_i64`, `saturating_sub_i64`, `checked_add_usize`, and `checked_sub_usize` with zero `assume`.
+  - `std::env`: added `var(name: str) -> Option<String>` alias delegating to existing `get_var`.
+  - `std::time` (13th module): added `monotonic_ms() -> i64` (`clock_gettime(CLOCK_MONOTONIC, ...)`) and `sleep_ms(ms: i64)` (`nanosleep` with `EINTR` retry; safe no-op for `ms <= 0`).
+- **CI Cross-Platform Release & App Test Matrix (`.github/workflows/ci.yml`)**:
+  - Added `cargo test --release -- --nocapture`, `cargo build --release`, and native execution of all five verified `apps/*/run_tests.sh` suites across `ubuntu-latest`, `ubuntu-24.04-arm`, and `macos-15`.
+
 ### Fixed
 - **Comment & Blank-Line Preservation in `rattlec fmt` (`src/fmt.rs`)**:
   - Replaced leading-only comment stripping with a span-driven `TriviaCursor` preserving file-header, leading, trailing, contract/pre-body, pre-`else`, `match`-arm, nested `/* ... */` block, empty-block, and EOF comments plus intentional blank lines (collapsing 2+ blank lines to 1) idempotently (`#D6`).
