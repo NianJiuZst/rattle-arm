@@ -1,8 +1,26 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::codegen::runtime_c::RT_RUNTIME_C;
 use crate::span::{DiagStage, Diagnostic};
 use crate::target::{Arch, Os, Target};
+
+static RT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn temp_runtime_c_path() -> PathBuf {
+    let pid = std::process::id();
+    let seq = RT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("rattle_rt_{pid}_{seq}.c"))
+}
 
 pub fn assemble_object(asm_path: &Path, obj_path: &Path, target: Target) -> Result<(), Diagnostic> {
     let mut cmd = base_clang_cmd(target);
@@ -11,8 +29,28 @@ pub fn assemble_object(asm_path: &Path, obj_path: &Path, target: Target) -> Resu
 }
 
 pub fn link_executable(asm_path: &Path, out_path: &Path, target: Target) -> Result<(), Diagnostic> {
+    let rt_c_path = temp_runtime_c_path();
+    std::fs::write(&rt_c_path, RT_RUNTIME_C).map_err(|e| {
+        Diagnostic::new(
+            DiagStage::Linker,
+            None,
+            format!(
+                "failed to write temporary C runtime '{}': {e}",
+                rt_c_path.display()
+            ),
+        )
+    })?;
+    let _guard = TempFileGuard(rt_c_path.clone());
+
     let mut cmd = base_clang_cmd(target);
-    cmd.arg(asm_path).arg("-o").arg(out_path);
+    cmd.arg("-std=c99")
+        .arg(asm_path)
+        .arg(&rt_c_path)
+        .arg("-o")
+        .arg(out_path);
+    if target.os == Os::Linux {
+        cmd.arg("-lm");
+    }
     run_clang(cmd, "failed to link executable")
 }
 

@@ -1,7 +1,9 @@
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use rattle_arm::target::Target;
 use rattle_arm::{CompileOptions, build_executable, compile_source};
@@ -763,4 +765,988 @@ fn main() { println_i64(trusted_div(84, 2)); }
     let (code, run_out, run_err) = run_source_native("unsafe_audit_run", trusted, false, true);
     assert_eq!(code, 0, "stderr: {run_err}");
     assert_eq!(run_out, "42\n");
+}
+
+fn build_native_exe(name: &str, source: &str, opt: bool) -> PathBuf {
+    let exe = unique_tmp(name, "bin");
+    let target = Target::host().expect("host target");
+    build_executable(
+        source,
+        &exe,
+        &CompileOptions {
+            target,
+            unproved: false,
+            optimize: opt,
+            base_dir: None,
+        },
+        false,
+    )
+    .unwrap_or_else(|d| panic!("failed to build {name}:\n{}", d.render(name, source)));
+    exe
+}
+
+fn assemble_all_four_targets(name: &str, source: &str) {
+    for target in Target::ALL {
+        let obj = unique_tmp(&format!("{name}_{}", target.triple()), "o");
+        build_executable(
+            source,
+            &obj,
+            &CompileOptions {
+                target,
+                unproved: false,
+                optimize: true,
+                base_dir: None,
+            },
+            true,
+        )
+        .unwrap_or_else(|d| {
+            panic!(
+                "cross-target assembly failed for {name} on {target}:\n{}",
+                d.render(name, source)
+            )
+        });
+        assert!(
+            obj.exists() && std::fs::metadata(&obj).unwrap().len() > 0,
+            "missing object file for {name} on {target}"
+        );
+        let _ = std::fs::remove_file(&obj);
+    }
+}
+
+#[test]
+fn generics_monomorphization_structs_enums_and_nested_vec() {
+    let source = r#"
+use std::option::Option;
+use std::option::Result;
+use std::vec::Vec;
+
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+impl<A, B> Pair<A, B> {
+    #[total]
+    fn new(first: A, second: B) -> Pair<A, B> {
+        Pair::<A, B> { first: first, second: second }
+    }
+
+    #[total]
+    fn swap(&self) -> Pair<B, A> {
+        Pair::<B, A> { first: self.second, second: self.first }
+    }
+}
+
+fn identity<T>(x: T) -> T {
+    x
+}
+
+fn pick_first<T>(a: T, _b: T) -> T {
+    a
+}
+
+fn parse_pos(x: i64) -> Result<i64, i32> {
+    if x > 0 {
+        Result::<i64, i32>::Ok(x * 2)
+    } else {
+        Result::<i64, i32>::Err(-1)
+    }
+}
+
+fn main() {
+    let a = identity::<i64>(11);
+    let b = identity::<f64>(2.5);
+    let c = pick_first::<i64>(a, 99);
+    let p = Pair::<i64, f64>::new(c, b);
+    let sp = p.swap();
+    println_i64(p.first);
+    println_f64(p.second);
+    println_f64(sp.first);
+    println_i64(sp.second);
+
+    let ok_res = parse_pos(7);
+    let err_res = parse_pos(-3);
+    assert_eq_bool(ok_res.is_ok(), true);
+    assert_eq_bool(ok_res.is_err(), false);
+    assert_eq_bool(err_res.is_ok(), false);
+    assert_eq_bool(err_res.is_err(), true);
+    println_i64(ok_res.unwrap_or(-1));
+    println_i64(err_res.unwrap_or(-9));
+
+    let none_i: Option<i64> = Option::<i64>::None;
+    let some_i: Option<i64> = Option::<i64>::Some(55);
+    assert_eq_bool(none_i.is_none(), true);
+    assert_eq_bool(some_i.is_some(), true);
+    println_i64(none_i.unwrap_or(0));
+    println_i64(some_i.unwrap_or(0));
+
+    let mut nested = Vec::<Option<i64>>::new();
+    nested.push(Option::<i64>::Some(10));
+    nested.push(Option::<i64>::None);
+    nested.push(Option::<i64>::Some(30));
+    assert_eq_usize(nested.len(), 3);
+    let n = nested.len();
+    let mut i: usize = 0;
+    while i < n {
+        let item = nested.at(i);
+        println_i64(item.unwrap_or(-1));
+        i += 1;
+    }
+    // Verify `unsafe { heap_write::<Option<i64>>(ptr, 0, Option::None); }` infers Option arg
+    let raw_p = unsafe { heap_alloc::<Option<i64>>(2) };
+    unsafe { heap_write::<Option<i64>>(raw_p, 0, Option::None); };
+    unsafe { heap_write::<Option<i64>>(raw_p, 1, Option::Some(7)); };
+    let r0 = unsafe { heap_read::<Option<i64>>(raw_p, 0) };
+    let r1 = unsafe { heap_read::<Option<i64>>(raw_p, 1) };
+    assert_eq_i64(r0.unwrap_or(-5), -5);
+    assert_eq_i64(r1.unwrap_or(-5), 7);
+    unsafe { heap_free::<Option<i64>>(raw_p); };
+
+    nested.free();
+}
+"#;
+    for opt in [false, true] {
+        let (code, stdout, stderr) = run_source_native("generics_mono", source, false, opt);
+        assert_eq!(code, 0, "opt={opt}, stderr: {stderr}");
+        assert_eq!(stdout, "11\n2.5\n2.5\n11\n14\n-9\n0\n55\n10\n-1\n30\n");
+    }
+    assemble_all_four_targets("generics_mono", source);
+}
+
+#[test]
+fn numeric_widths_and_ieee754_f64_runtime_and_verifier() {
+    let source = r#"
+fn idx_by_u8(tbl: &[i64], b: u8) -> i64
+    requires { len(tbl) == 256 }
+{
+    tbl[b as usize]
+}
+
+fn check_width_bounds(a: u8, b: u32, c: i32) {
+    assert { a >= 0 && a <= 255 };
+    assert { b >= 0 && b <= 4294967295 };
+    assert { c >= -2147483648 && c <= 2147483647 };
+}
+
+fn main() {
+    // Narrow integer widths & wrap/sign-extension
+    let mut tbl: [i64; 256] = [0; 256];
+    tbl[255] = 77;
+    let b1: u8 = 200;
+    let b2: u8 = 100;
+    let wrapped_u8: u8 = b1 + b2;
+    assert_eq_i64(wrapped_u8 as i64, 44);
+    println_i64(idx_by_u8(&tbl, 255));
+    println_i64(wrapped_u8 as i64);
+
+    let s32: i32 = -12345;
+    let u32_hi: u32 = 4294967295;
+    check_width_bounds(b1, u32_hi, s32);
+    let s32_ext: i64 = s32 as i64;
+    let u32_ext: i64 = u32_hi as i64;
+    println_i64(s32_ext);
+    println_i64(u32_ext);
+
+    let big_i64: i64 = 300;
+    let trunc_u8: u8 = big_i64 as u8;
+    println_i64(trunc_u8 as i64);
+
+    let neg_one_i64: i64 = -1;
+    let as_i32: i32 = neg_one_i64 as i32;
+    println_i64(as_i32 as i64);
+
+    // IEEE-754 f64 arithmetic, compound assign, unary neg, comparisons & casts
+    let mut x: f64 = 1.5;
+    x += 2.25;
+    let y: f64 = 0.5;
+    assert_approx_f64(x + y, 4.25, 0.000001);
+    assert_approx_f64(x - y, 3.25, 0.000001);
+    assert_approx_f64(x * y, 1.875, 0.000001);
+    assert_approx_f64(x / y, 7.5, 0.000001);
+    assert_approx_f64(-x, -3.75, 0.000001);
+    assert_eq_bool(x == 3.75, true);
+    assert_eq_bool(x != 2.0, true);
+    assert_eq_bool(y < x, true);
+    assert_eq_bool(y <= 0.5, true);
+    assert_eq_bool(x > y, true);
+    assert_eq_bool(x >= 3.75, true);
+
+    // IEEE-754 NaN must NOT trap on 0.0 / 0.0 and must behave unordered
+    let z: f64 = 0.0;
+    let nan: f64 = z / z;
+    assert_eq_bool(nan == nan, false);
+    assert_eq_bool(nan != nan, true);
+    assert_eq_bool(nan < 1.0, false);
+    assert_eq_bool(nan <= 1.0, false);
+    assert_eq_bool(nan > 1.0, false);
+    assert_eq_bool(nan >= 1.0, false);
+
+    // Casts int <-> f64 (including unsigned usize -> f64 and negative i64 -> f64 -> i64)
+    let neg: i64 = -42;
+    let neg_f: f64 = neg as f64;
+    let back_i: i64 = neg_f as i64;
+    assert_approx_f64(neg_f, -42.0, 0.000001);
+    assert_eq_i64(back_i, -42);
+
+    let big_u: usize = 1000000;
+    let big_uf: f64 = big_u as f64;
+    let big_u_back: usize = big_uf as usize;
+    assert_eq_usize(big_u_back, 1000000);
+
+    println_f64(x / y);
+    println_f64(-y);
+}
+"#;
+    for opt in [false, true] {
+        let (code, stdout, stderr) = run_source_native("widths_and_f64", source, false, opt);
+        assert_eq!(code, 0, "opt={opt}, stderr: {stderr}");
+        assert_eq!(stdout, "77\n44\n-12345\n4294967295\n44\n-1\n7.5\n-0.5\n");
+    }
+
+    // assert_approx_f64 traps with exit 103 when outside epsilon
+    let bad_approx = r#"
+fn main() {
+    assert_approx_f64(1.0, 2.0, 0.001);
+}
+"#;
+    let (code, _, stderr) = run_source_native("bad_approx_f64", bad_approx, false, true);
+    assert_eq!(code, 103, "expected assert trap exit 103, stderr: {stderr}");
+
+    // Verifier rejects negative i32 -> usize / u8 casts and catches u8 width invariant
+    let bad_i32_to_usize = r#"
+fn bad(x: i32) -> usize {
+    x as usize
+}
+"#;
+    let (ok, _, stderr) = check_source_cli("bad_i32_to_usize", bad_i32_to_usize);
+    assert!(!ok, "expected negative-capable i32 -> usize cast to fail");
+    assert!(stderr.contains("non-negative"), "stderr: {stderr}");
+
+    let bad_u8_assert = r#"
+fn bad_u8(x: u8) {
+    assert { x < 200 };
+}
+"#;
+    let (ok, _, _) = check_source_cli("bad_u8_assert", bad_u8_assert);
+    assert!(!ok, "expected unproved u8 < 200 assertion to fail");
+
+    let bad_i32_assert = r#"
+fn bad_i32(x: i32) {
+    assert { x >= 0 };
+}
+"#;
+    let (ok, _, _) = check_source_cli("bad_i32_assert", bad_i32_assert);
+    assert!(!ok, "expected unproved i32 >= 0 assertion to fail");
+
+    // Distinct conditional f64 values must not collide on a single symbolic term
+    let distinct_f64_ite = r#"
+fn bad_f64_merge(c1: bool, c2: bool) {
+    let a: f64 = if c1 { 1.0 } else { 2.0 };
+    let b: f64 = if c2 { 3.0 } else { 4.0 };
+    assert { a == b };
+}
+"#;
+    let (ok, _, _) = check_source_cli("distinct_f64_ite", distinct_f64_ite);
+    assert!(
+        !ok,
+        "expected distinct merged f64 values not to compare equal"
+    );
+
+    // i32::MIN / -1 wraps to i32::MIN in verifier and matches NarrowInt(32, true)
+    let i32_div_wrap = r#"
+fn check_i32_div_wrap() {
+    let m: i32 = -2147483648;
+    let neg1: i32 = -1;
+    let q: i32 = m / neg1;
+    assert { q == -2147483648 };
+}
+fn main() { check_i32_div_wrap(); }
+"#;
+    let (code, _, stderr) = run_source_native("i32_div_wrap", i32_div_wrap, false, true);
+    assert_eq!(code, 0, "stderr: {stderr}");
+
+    assemble_all_four_targets("widths_and_f64", source);
+}
+
+#[test]
+fn heap_containers_vec_string_hashmap_and_strmap() {
+    let source = r#"
+use std::option::Option;
+use std::vec::Vec;
+use std::string::String;
+use std::map::HashMapI64;
+use std::map::StrMap;
+
+fn main() {
+    // 1. Vec<i64>: push beyond initial capacity (8), set, at, pop, clear, free
+    let mut v = Vec::<i64>::with_capacity(2);
+    assert_eq_bool(v.is_empty(), true);
+    let mut i: i64 = 0;
+    while i < 25 {
+        v.push(i * 10);
+        i += 1;
+    }
+    assert_eq_usize(v.len(), 25);
+    assert_eq_bool(v.cap() >= 25, true);
+    if 5 < v.len() {
+        v.set(5, 555);
+        assert_eq_i64(v.at(5), 555);
+    } else {
+        runtime_assert(false);
+    }
+    let last = v.pop();
+    assert_eq_i64(last.unwrap_or(-1), 240);
+    assert_eq_usize(v.len(), 24);
+    v.clear();
+    assert_eq_bool(v.is_empty(), true);
+    let empty_pop = v.pop();
+    assert_eq_bool(empty_pop.is_none(), true);
+    v.free();
+
+    // Packed heap element widths: Vec<u8>, Vec<i32>, Vec<u32>
+    let mut vb = Vec::<u8>::new();
+    vb.push(0);
+    vb.push(127);
+    vb.push(255);
+    if 2 < vb.len() {
+        assert_eq_i64(vb.at(0) as i64, 0);
+        assert_eq_i64(vb.at(1) as i64, 127);
+        assert_eq_i64(vb.at(2) as i64, 255);
+    }
+    vb.free();
+
+    let mut vi32 = Vec::<i32>::new();
+    vi32.push(-2147483648);
+    vi32.push(-1);
+    vi32.push(2147483647);
+    if 2 < vi32.len() {
+        assert_eq_i64(vi32.at(0) as i64, -2147483648);
+        assert_eq_i64(vi32.at(1) as i64, -1);
+        assert_eq_i64(vi32.at(2) as i64, 2147483647);
+    }
+    vi32.free();
+
+    let mut vu32 = Vec::<u32>::new();
+    vu32.push(0);
+    vu32.push(4294967295);
+    if 1 < vu32.len() {
+        assert_eq_i64(vu32.at(0) as i64, 0);
+        assert_eq_i64(vu32.at(1) as i64, 4294967295);
+    }
+    vu32.free();
+
+    // 2. String: from_str, push_str, push_byte, push_i64 (including i64::MIN), eq_str, byte_at, free
+    let mut s = String::from_str("val=");
+    s.push_i64(42);
+    s.push_byte(44); // ','
+    s.push_str("min=");
+    s.push_i64(-9223372036854775808);
+    assert_eq_bool(s.eq_str("val=42,min=-9223372036854775808"), true);
+    assert_eq_bool(s.eq_str("val=42"), false);
+    if 0 < s.len() {
+        assert_eq_i64(s.byte_at(0) as i64, 118); // 'v'
+    }
+    println_str(s.as_str());
+    s.free();
+
+    // 3. HashMapI64<i64>: extreme keys, overwrite, remove, tombstone reuse, rehash
+    let mut imap = HashMapI64::<i64>::new();
+    assert_eq_bool(imap.is_empty(), true);
+    imap.insert(-9223372036854775808, 1);
+    imap.insert(9223372036854775807, 2);
+    imap.insert(0, 3);
+    imap.insert(-1, 4);
+    imap.insert(0, 30); // overwrite
+    assert_eq_usize(imap.len(), 4);
+    assert_eq_bool(imap.contains(-9223372036854775808), true);
+    let g0 = imap.get(0);
+    assert_eq_i64(g0.unwrap_or(-1), 30);
+    assert_eq_bool(imap.remove(-1), true);
+    assert_eq_bool(imap.remove(-1), false);
+    assert_eq_bool(imap.contains(-1), false);
+    assert_eq_usize(imap.len(), 3);
+    // Trigger multiple resizes
+    let mut k: i64 = 1;
+    while k <= 40 {
+        imap.insert(k, k * k);
+        k += 1;
+    }
+    assert_eq_usize(imap.len(), 43);
+    let g_min = imap.get(-9223372036854775808);
+    let g_max = imap.get(9223372036854775807);
+    let g_37 = imap.get(37);
+    assert_eq_i64(g_min.unwrap_or(0), 1);
+    assert_eq_i64(g_max.unwrap_or(0), 2);
+    assert_eq_i64(g_37.unwrap_or(0), 1369);
+    imap.free();
+
+    // 4. StrMap<i32>: empty key, overwrite, remove, reinsert, resize
+    let mut smap = StrMap::<i32>::new();
+    smap.insert("", 7);
+    smap.insert("alpha", 10);
+    smap.insert("beta", -20);
+    smap.insert("alpha", 100);
+    assert_eq_usize(smap.len(), 3);
+    assert_eq_bool(smap.contains(""), true);
+    let ga = smap.get("alpha");
+    let gb = smap.get("beta");
+    let ge = smap.get("");
+    assert_eq_i64(ga.unwrap_or(0) as i64, 100);
+    assert_eq_i64(gb.unwrap_or(0) as i64, -20);
+    assert_eq_i64(ge.unwrap_or(0) as i64, 7);
+    assert_eq_bool(smap.remove("beta"), true);
+    assert_eq_bool(smap.contains("beta"), false);
+    smap.insert("beta", 200);
+    let gb2 = smap.get("beta");
+    assert_eq_i64(gb2.unwrap_or(0) as i64, 200);
+    assert_eq_usize(smap.len(), 3);
+
+    // Resize StrMap past 16
+    let mut j: i64 = 0;
+    while j < 25 {
+        let mut ks = String::from_str("key_");
+        ks.push_i64(j);
+        smap.insert(ks.as_str(), j as i32);
+        ks.free();
+        j += 1;
+    }
+    assert_eq_usize(smap.len(), 28);
+    let gk24 = smap.get("key_24");
+    assert_eq_i64(gk24.unwrap_or(-1) as i64, 24);
+    smap.free();
+
+    println_str("containers ok");
+}
+"#;
+    for opt in [false, true] {
+        let (code, stdout, stderr) = run_source_native("heap_containers", source, false, opt);
+        assert_eq!(code, 0, "opt={opt}, stderr: {stderr}");
+        assert_eq!(stdout, "val=42,min=-9223372036854775808\ncontainers ok\n");
+    }
+
+    // Verifier must reject unproved bounds on Vec::at and String::byte_at
+    let bad_vec_at = r#"
+use std::vec::Vec;
+fn main() {
+    let v = Vec::<i64>::new();
+    let _x = v.at(0);
+}
+"#;
+    let (ok, _, stderr) = check_source_cli("bad_vec_at", bad_vec_at);
+    assert!(!ok, "expected unproved Vec::at(0) to fail verification");
+    assert!(stderr.contains("requires"), "stderr: {stderr}");
+
+    let bad_str_at = r#"
+use std::string::String;
+fn main() {
+    let s = String::from_str("hi");
+    let _b = s.byte_at(10);
+}
+"#;
+    let (ok, _, stderr) = check_source_cli("bad_str_at", bad_str_at);
+    assert!(!ok, "expected unproved String::byte_at(10) to fail");
+    assert!(stderr.contains("requires"), "stderr: {stderr}");
+
+    assemble_all_four_targets("heap_containers", source);
+}
+
+#[test]
+fn scope_aware_borrow_and_lifetime_checker() {
+    // Rejections
+    let reject_cases = [
+        (
+            "ret_local_ref",
+            "fn bad() -> &i64 { let x: i64 = 1; &x }",
+            "local",
+        ),
+        (
+            "ret_local_mut_ref",
+            "fn bad() -> &mut i64 { let mut x: i64 = 1; &mut x }",
+            "local",
+        ),
+        (
+            "ret_local_arr_slice",
+            "fn bad() -> &[i64] { let a: [i64; 3] = [1, 2, 3]; &a }",
+            "local",
+        ),
+        (
+            "ret_local_ref_alias",
+            "fn bad() -> &i64 { let x: i64 = 1; let r = &x; return r; }",
+            "local",
+        ),
+        (
+            "mutate_while_imm_borrowed",
+            "fn bad() { let mut x: i64 = 1; let r = &x; x = 2; println_i64(*r); }",
+            "borrowed",
+        ),
+        (
+            "mutate_while_mut_borrowed",
+            "fn bad() { let mut x: i64 = 1; let r = &mut x; x = 2; *r = 3; }",
+            "borrowed",
+        ),
+        (
+            "mut_borrow_while_imm_borrowed",
+            "fn bad() { let mut x: i64 = 1; let r1 = &x; let r2 = &mut x; println_i64(*r1 + *r2); }",
+            "borrow",
+        ),
+        (
+            "ret_local_ref_via_call",
+            "fn id(p: &i64) -> &i64 { p }\nfn bad() -> &i64 { let x: i64 = 1; id(&x) }",
+            "local",
+        ),
+        (
+            "mutate_after_alias_rebind",
+            "fn bad() { let mut x: i64 = 1; let mut y: i64 = 2; let mut r = &x; let r2 = r; r = &y; x = 99; println_i64(*r + *r2); }",
+            "borrow",
+        ),
+        (
+            "mutate_after_inner_scope_rebind",
+            "fn bad() { let mut x: i64 = 1; let mut y: i64 = 2; let mut r = &x; if true { r = &y; } y = 3; println_i64(*r); }",
+            "borrow",
+        ),
+    ];
+    for (name, src, needle) in reject_cases {
+        let (ok, _, stderr) = check_source_cli(name, src);
+        assert!(!ok, "expected {name} to be rejected by borrow checker");
+        assert!(
+            stderr.to_lowercase().contains(needle),
+            "{name} expected '{needle}' in stderr: {stderr}"
+        );
+    }
+
+    // Valid programs: non-overlapping lexical scopes & returning reborrowed/subslice of input params
+    let valid_source = r#"
+fn pass_ref(x: &i64) -> &i64 {
+    x
+}
+
+fn tail_slice(s: &[i64]) -> &[i64]
+    requires { len(s) > 0 }
+    ensures { len(result) == len(s) - 1 }
+{
+    &s[1..len(s)]
+}
+
+fn main() {
+    let mut x: i64 = 10;
+    {
+        let r = &x;
+        println_i64(*r);
+    }
+    x = 20;
+    {
+        let rm = &mut x;
+        *rm += 5;
+    }
+    println_i64(x);
+
+    let y: i64 = 99;
+    let ry = pass_ref(&y);
+    println_i64(*ry);
+
+    let arr: [i64; 4] = [10, 20, 30, 40];
+    let sub = tail_slice(&arr);
+    assert { len(sub) == 3 };
+    println_i64(sub[0] + sub[2]);
+}
+"#;
+    let (code, stdout, stderr) = run_source_native("valid_borrows", valid_source, false, true);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(stdout, "10\n25\n99\n60\n");
+}
+
+#[test]
+fn extern_c_ffi_abi_unsafe_gate_and_cert_audit() {
+    let source = r#"
+extern "C" {
+    fn abs(x: i32) -> i32;
+    fn strlen(p: HeapPtr<u8>) -> usize;
+    fn sqrt(x: f64) -> f64
+        requires { x >= 0.0 }
+        ensures { result >= 0.0 };
+    fn fabs(x: f64) -> f64;
+    fn ldexp(x: f64, exp: i32) -> f64;
+    fn fmod(x: f64, y: f64) -> f64;
+}
+
+fn main() {
+    let a: i32 = unsafe { abs(-42) };
+    let msg = "rattle-ffi";
+    let n: usize = unsafe { strlen(str_ptr(msg)) };
+    let r: f64 = unsafe { sqrt(16.0) };
+    let fa: f64 = unsafe { fabs(-3.5) };
+    let ld: f64 = unsafe { ldexp(1.5, 4) };
+    let fm: f64 = unsafe { fmod(10.5, 4.0) };
+
+    assert_approx_f64(r, 4.0, 0.000001);
+    assert_approx_f64(fa, 3.5, 0.000001);
+    assert_approx_f64(ld, 24.0, 0.000001);
+    assert_approx_f64(fm, 2.5, 0.000001);
+
+    println_i64(a as i64);
+    println_usize(n);
+    println_f64(r);
+    println_f64(fa);
+    println_f64(ld);
+    println_f64(fm);
+}
+"#;
+    for opt in [false, true] {
+        let (code, stdout, stderr) = run_source_native("extern_c_ffi", source, false, opt);
+        assert_eq!(code, 0, "opt={opt}, stderr: {stderr}");
+        assert_eq!(stdout, "42\n10\n4\n3.5\n24\n2.5\n");
+    }
+
+    // Calling extern "C" outside unsafe must be rejected
+    let unsafe_missing = r#"
+extern "C" { fn abs(x: i32) -> i32; }
+fn main() { let _v = abs(-5); }
+"#;
+    let (ok, _, stderr) = check_source_cli("ffi_no_unsafe", unsafe_missing);
+    assert!(!ok, "expected extern call outside unsafe to fail");
+    assert!(stderr.contains("unsafe"), "stderr: {stderr}");
+
+    // Violating extern "C" concrete f64 precondition must be rejected
+    let bad_sqrt = r#"
+extern "C" {
+    fn sqrt(x: f64) -> f64
+        requires { x >= 0.0 }
+        ensures { result >= 0.0 };
+}
+fn main() { let _v = unsafe { sqrt(-1.0) }; }
+"#;
+    let (ok, _, stderr) = check_source_cli("ffi_bad_sqrt", bad_sqrt);
+    assert!(!ok, "expected sqrt(-1.0) to fail precondition");
+    assert!(stderr.contains("precondition"), "stderr: {stderr}");
+
+    // Verification report & JSON certificate must audit ffi_calls
+    let src_path = unique_tmp("ffi_cert_src", "rt");
+    let cert_path = unique_tmp("ffi_cert", "json");
+    std::fs::write(&src_path, source).expect("write ffi src");
+    let out = Command::new(rattlec_bin())
+        .arg("check")
+        .arg("--emit-cert")
+        .arg(&cert_path)
+        .arg(&src_path)
+        .output()
+        .expect("run rattlec check --emit-cert");
+    let _ = std::fs::remove_file(&src_path);
+    assert!(
+        out.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rep_stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        rep_stdout.contains("! FFI call (extern \"C\", trusted ABI): abs"),
+        "stdout:\n{rep_stdout}"
+    );
+    assert!(
+        rep_stdout.contains("! FFI call (extern \"C\", trusted ABI): sqrt"),
+        "stdout:\n{rep_stdout}"
+    );
+    let cert_json = std::fs::read_to_string(&cert_path).expect("read ffi cert json");
+    let _ = std::fs::remove_file(&cert_path);
+    assert!(
+        cert_json.contains("\"ffi_calls_count\": 6"),
+        "cert:\n{cert_json}"
+    );
+    for sym in ["abs", "strlen", "sqrt", "fabs", "ldexp", "fmod"] {
+        assert!(
+            cert_json.contains(&format!("\"{sym}\"")),
+            "missing '{sym}' in cert:\n{cert_json}"
+        );
+    }
+
+    assemble_all_four_targets("extern_c_ffi", source);
+}
+
+#[test]
+fn std_env_io_fs_and_net_real_host_e2e() {
+    // 1. std::env: args_count, arg_at, get_var (set / empty / unset)
+    let env_src = r#"
+use std::option::Option;
+use std::string::String;
+use std::env::args_count;
+use std::env::arg_at;
+use std::env::get_var;
+
+fn main() {
+    let argc = args_count();
+    println_usize(argc);
+    let mut i: usize = 1;
+    while i < argc {
+        let mut a = arg_at(i);
+        println_str(a.as_str());
+        a.free();
+        i += 1;
+    }
+
+    match get_var("RATTLE_E2E_VAR") {
+        Option::<String>::Some(v) => {
+            let mut s = v;
+            println_str(s.as_str());
+            s.free();
+        }
+        Option::<String>::None => println_str("MISSING"),
+    }
+    match get_var("RATTLE_E2E_EMPTY") {
+        Option::<String>::Some(v) => {
+            let mut s = v;
+            print_str("EMPTY:");
+            println_usize(s.len());
+            s.free();
+        }
+        Option::<String>::None => println_str("MISSING_EMPTY"),
+    }
+    match get_var("RATTLE_E2E_UNSET_ZZZ") {
+        Option::<String>::Some(v) => {
+            let mut s = v;
+            println_str(s.as_str());
+            s.free();
+        }
+        Option::<String>::None => println_str("UNSET_OK"),
+    }
+}
+"#;
+    let env_exe = build_native_exe("std_env_e2e", env_src, true);
+    let env_out = Command::new(&env_exe)
+        .args(["alpha", "", "hello world"])
+        .env("RATTLE_E2E_VAR", "verified_value")
+        .env("RATTLE_E2E_EMPTY", "")
+        .env_remove("RATTLE_E2E_UNSET_ZZZ")
+        .output()
+        .expect("run std_env binary");
+    let _ = std::fs::remove_file(&env_exe);
+    assert!(
+        env_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&env_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&env_out.stdout),
+        "4\nalpha\n\nhello world\nverified_value\nEMPTY:0\nUNSET_OK\n"
+    );
+
+    // 2. std::io: piped stdin read_line + stderr eprint_str/eprintln_str
+    let io_src = r#"
+use std::io::eprint_str;
+use std::io::eprintln_str;
+use std::io::read_line;
+
+fn main() {
+    let mut line1 = read_line();
+    let mut line2 = read_line();
+    println_str(line1.as_str());
+    println_str(line2.as_str());
+    eprint_str("err:");
+    eprintln_str(line1.as_str());
+    line1.free();
+    line2.free();
+}
+"#;
+    let io_exe = build_native_exe("std_io_e2e", io_src, true);
+    let mut io_child = Command::new(&io_exe)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn std_io binary");
+    io_child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"first line\r\nsecond line")
+        .expect("write stdin");
+    drop(io_child.stdin.take());
+    let io_out = io_child.wait_with_output().expect("wait std_io binary");
+    let _ = std::fs::remove_file(&io_exe);
+    assert!(io_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&io_out.stdout),
+        "first line\nsecond line\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&io_out.stderr), "err:first line\n");
+
+    // 3. std::fs: exists, write_string, read_to_string, overwrite empty, remove_file
+    let tmp_file = unique_tmp("std_fs_payload", "txt");
+    let tmp_file_str = tmp_file.to_string_lossy().to_string();
+    let fs_src = format!(
+        r#"
+use std::option::Option;
+use std::string::String;
+use std::fs::exists;
+use std::fs::read_to_string;
+use std::fs::remove_file;
+use std::fs::write_string;
+
+fn main() {{
+    let p = "{tmp_file_str}";
+    assert_eq_bool(exists(p), false);
+    assert_eq_bool(remove_file(p), false);
+    assert_eq_bool(write_string(p, "hello rattle fs\nline 2"), true);
+    assert_eq_bool(exists(p), true);
+    match read_to_string(p) {{
+        Option::<String>::Some(rb) => {{
+            let mut s = rb;
+            assert_eq_bool(s.eq_str("hello rattle fs\nline 2"), true);
+            println_str(s.as_str());
+            s.free();
+        }}
+        Option::<String>::None => runtime_assert(false),
+    }}
+    assert_eq_bool(write_string(p, ""), true);
+    match read_to_string(p) {{
+        Option::<String>::Some(rb) => {{
+            let mut s = rb;
+            assert_eq_usize(s.len(), 0);
+            s.free();
+        }}
+        Option::<String>::None => runtime_assert(false),
+    }}
+    assert_eq_bool(remove_file(p), true);
+    assert_eq_bool(exists(p), false);
+    match read_to_string(p) {{
+        Option::<String>::Some(rb) => {{
+            let mut s = rb;
+            s.free();
+            runtime_assert(false);
+        }}
+        Option::<String>::None => println_str("fs ok"),
+    }}
+}}
+"#
+    );
+    let (code, stdout, stderr) = run_source_native("std_fs_e2e", &fs_src, false, true);
+    let _ = std::fs::remove_file(&tmp_file);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(stdout, "hello rattle fs\nline 2\nfs ok\n");
+
+    // 4. std::net server: Rattle binds 127.0.0.1:0, Rust connects and exchanges HTTP request/response
+    let server_src = r#"
+use std::option::Option;
+use std::net::TcpListener;
+use std::net::TcpStream;
+
+fn main() {
+    match TcpListener::bind("127.0.0.1", 0) {
+        Option::<TcpListener>::Some(l) => {
+            let mut listener = l;
+            println_i64(listener.local_port());
+            match listener.accept() {
+                Option::<TcpStream>::Some(c) => {
+                    let mut conn = c;
+                    let mut req = conn.read_string(256);
+                    if req.eq_str("GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n") {
+                        let _w = conn.write_str("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong");
+                    } else {
+                        let _w = conn.write_str("BAD_REQ");
+                    }
+                    req.free();
+                    conn.close();
+                }
+                Option::<TcpStream>::None => runtime_assert(false),
+            }
+            listener.close();
+        }
+        Option::<TcpListener>::None => runtime_assert(false),
+    }
+}
+"#;
+    let server_exe = build_native_exe("std_net_server_e2e", server_src, true);
+    let mut server_child = Command::new(&server_exe)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rattle tcp server");
+    let mut port_line = String::new();
+    BufReader::new(server_child.stdout.take().unwrap())
+        .read_line(&mut port_line)
+        .expect("read bound port");
+    let port: u16 = port_line.trim().parse().expect("parse bound port");
+    let mut rust_client =
+        StdTcpStream::connect(("127.0.0.1", port)).expect("connect to rattle server");
+    rust_client
+        .write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .expect("send HTTP request");
+    let mut resp = String::new();
+    rust_client
+        .read_to_string(&mut resp)
+        .expect("read HTTP response");
+    assert_eq!(resp, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong");
+    let srv_out = server_child.wait_with_output().expect("wait rattle server");
+    let _ = std::fs::remove_file(&server_exe);
+    assert!(
+        srv_out.status.success(),
+        "server stderr: {}",
+        String::from_utf8_lossy(&srv_out.stderr)
+    );
+
+    // 5. std::net client: Rust binds 127.0.0.1:0, Rattle connects and exchanges TCP message
+    let rust_listener = StdTcpListener::bind("127.0.0.1:0").expect("bind rust listener");
+    let cport = rust_listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = rust_listener.accept().expect("accept rattle client");
+        let mut buf = [0u8; 64];
+        let n = stream.read(&mut buf).expect("read client msg");
+        assert_eq!(&buf[..n], b"hello from rattle");
+        stream.write_all(b"ack from rust").expect("send ack");
+    });
+    let client_src = format!(
+        r#"
+use std::option::Option;
+use std::net::TcpStream;
+
+fn main() {{
+    match TcpStream::connect("127.0.0.1", {cport}) {{
+        Option::<TcpStream>::Some(s) => {{
+            let mut stream = s;
+            assert_eq_i64(stream.write_str("hello from rattle"), 17);
+            let mut reply = stream.read_string(64);
+            assert_eq_bool(reply.eq_str("ack from rust"), true);
+            println_str(reply.as_str());
+            reply.free();
+            stream.close();
+        }}
+        Option::<TcpStream>::None => runtime_assert(false),
+    }}
+}}
+"#
+    );
+    let (code, stdout, stderr) = run_source_native("std_net_client_e2e", &client_src, false, true);
+    handle.join().expect("join listener thread");
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(stdout, "ack from rust\n");
+
+    assemble_all_four_targets("std_net_server", server_src);
+    assemble_all_four_targets("std_env_e2e", env_src);
+}
+
+#[test]
+fn systems_demo_example_runs_formats_and_cross_assembles() {
+    let path = manifest_dir().join("examples/systems_demo.rt");
+    let source = std::fs::read_to_string(&path).expect("read systems_demo.rt");
+
+    for opt in [false, true] {
+        let (code, stdout, stderr) = run_example("examples/systems_demo.rt", opt);
+        assert_eq!(code, 0, "opt={opt}, stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "sqrt(9) = 3\nabs(-42) = 42\nratio = 5.25\n25\n-1\n99\nrattle-v0.3-2026\n420\n2.71828\nrattle-v0.3-2026\npong\n"
+        );
+    }
+
+    let fmt_out = Command::new(rattlec_bin())
+        .arg("fmt")
+        .arg("--check")
+        .arg(&path)
+        .output()
+        .expect("run rattlec fmt --check on systems_demo.rt");
+    assert!(
+        fmt_out.status.success(),
+        "fmt --check failed:\nstderr: {}",
+        String::from_utf8_lossy(&fmt_out.stderr)
+    );
+
+    assemble_all_four_targets("systems_demo", &source);
 }

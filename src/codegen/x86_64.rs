@@ -2,7 +2,10 @@ use std::fmt::Write;
 
 use crate::ast::BinOp;
 use crate::codegen::{align16, emit_bytes_directive};
-use crate::mir::{Builtin, CfgFn, CfgInst, CfgProgram, MirUnaryOp, SlotRef, Terminator};
+use crate::mir::{
+    Builtin, CArgKind, CRetKind, CfgFn, CfgInst, CfgProgram, HeapElemKind, MirUnaryOp, NumKind,
+    SlotRef, Terminator,
+};
 use crate::target::{Os, Target};
 
 const ARG_REGS: [&str; 6] = ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"];
@@ -35,7 +38,10 @@ pub fn emit(cfg: &CfgProgram, target: Target) -> String {
 
     for (i, s) in cfg.strings.iter().enumerate() {
         let _ = writeln!(out, "{lpre}rt_str_{i}:");
-        emit_bytes_directive(&mut out, s.as_bytes());
+        // Append a trailing NUL byte so `str_ptr("...")` works with C string APIs; `str.len` stays `s.len()`.
+        let mut bytes = s.as_bytes().to_vec();
+        bytes.push(0);
+        emit_bytes_directive(&mut out, &bytes);
     }
     let _ = writeln!(out, "{lpre}rt_true:");
     emit_bytes_directive(&mut out, b"true");
@@ -144,6 +150,10 @@ fn emit_inst(
                 u64::from(*val),
                 slot_off(frame_bytes, *dst)
             );
+        }
+        CfgInst::ConstF64 { dst, val_bits } => {
+            let _ = writeln!(out, "    movabsq ${}, %rax", *val_bits as i64);
+            let _ = writeln!(out, "    movq %rax, {}(%rbp)", slot_off(frame_bytes, *dst));
         }
         CfgInst::ConstStr { dst, str_id, len } => {
             let _ = writeln!(out, "    leaq {lpre}rt_str_{str_id}(%rip), %rax");
@@ -276,6 +286,107 @@ fn emit_inst(
                     let _ = writeln!(out, "    movzbq %al, %rax");
                 }
             }
+            let _ = writeln!(out, "    movq %rax, {doff}(%rbp)");
+        }
+        CfgInst::BinaryF64 { dst, op, lhs, rhs } => {
+            let lo = slot_off(frame_bytes, *lhs);
+            let ro = slot_off(frame_bytes, *rhs);
+            let doff = slot_off(frame_bytes, *dst);
+            let _ = writeln!(out, "    movsd {lo}(%rbp), %xmm0");
+            let _ = writeln!(out, "    movsd {ro}(%rbp), %xmm1");
+            match op {
+                BinOp::Add => {
+                    let _ = writeln!(out, "    addsd %xmm1, %xmm0");
+                    let _ = writeln!(out, "    movsd %xmm0, {doff}(%rbp)");
+                }
+                BinOp::Sub => {
+                    let _ = writeln!(out, "    subsd %xmm1, %xmm0");
+                    let _ = writeln!(out, "    movsd %xmm0, {doff}(%rbp)");
+                }
+                BinOp::Mul => {
+                    let _ = writeln!(out, "    mulsd %xmm1, %xmm0");
+                    let _ = writeln!(out, "    movsd %xmm0, {doff}(%rbp)");
+                }
+                BinOp::Div => {
+                    let _ = writeln!(out, "    divsd %xmm1, %xmm0");
+                    let _ = writeln!(out, "    movsd %xmm0, {doff}(%rbp)");
+                }
+                BinOp::Eq => {
+                    // `ucomisd` sets ZF=1,PF=1,CF=1 for NaN: require ZF=1 && PF=0.
+                    let _ = writeln!(out, "    ucomisd %xmm1, %xmm0");
+                    let _ = writeln!(out, "    sete %al");
+                    let _ = writeln!(out, "    setnp %cl");
+                    let _ = writeln!(out, "    andb %cl, %al");
+                    let _ = writeln!(out, "    movzbq %al, %rax");
+                    let _ = writeln!(out, "    movq %rax, {doff}(%rbp)");
+                }
+                BinOp::Ne => {
+                    let _ = writeln!(out, "    ucomisd %xmm1, %xmm0");
+                    let _ = writeln!(out, "    setne %al");
+                    let _ = writeln!(out, "    setp %cl");
+                    let _ = writeln!(out, "    orb %cl, %al");
+                    let _ = writeln!(out, "    movzbq %al, %rax");
+                    let _ = writeln!(out, "    movq %rax, {doff}(%rbp)");
+                }
+                BinOp::Gt => {
+                    let _ = writeln!(out, "    ucomisd %xmm1, %xmm0");
+                    let _ = writeln!(out, "    seta %al");
+                    let _ = writeln!(out, "    movzbq %al, %rax");
+                    let _ = writeln!(out, "    movq %rax, {doff}(%rbp)");
+                }
+                BinOp::Ge => {
+                    let _ = writeln!(out, "    ucomisd %xmm1, %xmm0");
+                    let _ = writeln!(out, "    setae %al");
+                    let _ = writeln!(out, "    movzbq %al, %rax");
+                    let _ = writeln!(out, "    movq %rax, {doff}(%rbp)");
+                }
+                BinOp::Lt => {
+                    // Swap operands: `a < b` iff `b > a` (returns false on NaN since CF=1).
+                    let _ = writeln!(out, "    ucomisd %xmm0, %xmm1");
+                    let _ = writeln!(out, "    seta %al");
+                    let _ = writeln!(out, "    movzbq %al, %rax");
+                    let _ = writeln!(out, "    movq %rax, {doff}(%rbp)");
+                }
+                BinOp::Le => {
+                    let _ = writeln!(out, "    ucomisd %xmm0, %xmm1");
+                    let _ = writeln!(out, "    setae %al");
+                    let _ = writeln!(out, "    movzbq %al, %rax");
+                    let _ = writeln!(out, "    movq %rax, {doff}(%rbp)");
+                }
+                _ => unreachable!("unsupported f64 binary op"),
+            }
+        }
+        CfgInst::UnaryF64 { dst, op, src } => {
+            let so = slot_off(frame_bytes, *src);
+            let doff = slot_off(frame_bytes, *dst);
+            match op {
+                MirUnaryOp::Neg => {
+                    let _ = writeln!(out, "    movq {so}(%rbp), %rax");
+                    let _ = writeln!(out, "    movabsq $-9223372036854775808, %rcx");
+                    let _ = writeln!(out, "    xorq %rcx, %rax");
+                    let _ = writeln!(out, "    movq %rax, {doff}(%rbp)");
+                }
+                MirUnaryOp::Not => unreachable!("logical not invalid on f64"),
+            }
+        }
+        CfgInst::Cast { dst, src, from, to } => {
+            let so = slot_off(frame_bytes, *src);
+            let doff = slot_off(frame_bytes, *dst);
+            let lbl = format!("{fn_prefix}_cast_{bb_id}_{iidx}");
+            let _ = writeln!(out, "    movq {so}(%rbp), %rax");
+            emit_cast(out, *from, *to, &lbl);
+            let _ = writeln!(out, "    movq %rax, {doff}(%rbp)");
+        }
+        CfgInst::NarrowInt {
+            dst,
+            src,
+            bits,
+            signed,
+        } => {
+            let so = slot_off(frame_bytes, *src);
+            let doff = slot_off(frame_bytes, *dst);
+            let _ = writeln!(out, "    movq {so}(%rbp), %rax");
+            emit_narrow_int(out, *bits, *signed);
             let _ = writeln!(out, "    movq %rax, {doff}(%rbp)");
         }
         CfgInst::AddrOfSlot { dst, slot } => {
@@ -525,6 +636,250 @@ fn emit_inst(
                 }
             }
         }
+        CfgInst::ExternCall {
+            dst,
+            c_sym,
+            args,
+            ret_kind,
+        } => {
+            let mut int_idx = 0usize;
+            let mut flt_idx = 0usize;
+            let mut overflow_words = 0usize;
+            for (_, kind) in args {
+                match kind {
+                    CArgKind::Int => {
+                        if int_idx < ARG_REGS.len() {
+                            int_idx += 1;
+                        } else {
+                            overflow_words += 1;
+                        }
+                    }
+                    CArgKind::F64 => {
+                        if flt_idx < 8 {
+                            flt_idx += 1;
+                        } else {
+                            overflow_words += 1;
+                        }
+                    }
+                }
+            }
+            let used_xmm = flt_idx;
+            let stack_bytes = align16(overflow_words * 8);
+            if stack_bytes > 0 {
+                let _ = writeln!(out, "    subq ${stack_bytes}, %rsp");
+            }
+
+            // Fill overflow stack arguments first.
+            let mut int_idx = 0usize;
+            let mut flt_idx = 0usize;
+            let mut ov_idx = 0usize;
+            for (slot_ref, kind) in args {
+                let overflow = match kind {
+                    CArgKind::Int if int_idx < ARG_REGS.len() => {
+                        int_idx += 1;
+                        false
+                    }
+                    CArgKind::F64 if flt_idx < 8 => {
+                        flt_idx += 1;
+                        false
+                    }
+                    _ => true,
+                };
+                if overflow {
+                    let stack_off = ov_idx * 8;
+                    let so = slot_off(frame_bytes, *slot_ref);
+                    let _ = writeln!(out, "    movq {so}(%rbp), %rax");
+                    let _ = writeln!(out, "    movq %rax, {stack_off}(%rsp)");
+                    ov_idx += 1;
+                }
+            }
+
+            // Fill register arguments (`rdi..r9` and `xmm0..xmm7` independently per SysV AMD64).
+            let mut int_idx = 0usize;
+            let mut flt_idx = 0usize;
+            for (slot_ref, kind) in args {
+                let so = slot_off(frame_bytes, *slot_ref);
+                match kind {
+                    CArgKind::Int if int_idx < ARG_REGS.len() => {
+                        let _ = writeln!(out, "    movq {so}(%rbp), {}", ARG_REGS[int_idx]);
+                        int_idx += 1;
+                    }
+                    CArgKind::F64 if flt_idx < 8 => {
+                        let _ = writeln!(out, "    movsd {so}(%rbp), %xmm{flt_idx}");
+                        flt_idx += 1;
+                    }
+                    _ => {}
+                }
+            }
+
+            if used_xmm == 0 {
+                let _ = writeln!(out, "    xorl %eax, %eax");
+            } else {
+                let _ = writeln!(out, "    movl ${used_xmm}, %eax");
+            }
+            let _ = writeln!(out, "    call {}", target.sym(c_sym));
+
+            if stack_bytes > 0 {
+                let _ = writeln!(out, "    addq ${stack_bytes}, %rsp");
+            }
+
+            if let Some(d) = dst {
+                let doff = slot_off(frame_bytes, *d);
+                match ret_kind {
+                    CRetKind::Void => {}
+                    CRetKind::Int => {
+                        let _ = writeln!(out, "    movq %rax, {doff}(%rbp)");
+                    }
+                    CRetKind::I32 => {
+                        let _ = writeln!(out, "    movslq %eax, %rax");
+                        let _ = writeln!(out, "    movq %rax, {doff}(%rbp)");
+                    }
+                    CRetKind::U32 => {
+                        let _ = writeln!(out, "    movl %eax, %eax");
+                        let _ = writeln!(out, "    movq %rax, {doff}(%rbp)");
+                    }
+                    CRetKind::U8 => {
+                        let _ = writeln!(out, "    movzbq %al, %rax");
+                        let _ = writeln!(out, "    movq %rax, {doff}(%rbp)");
+                    }
+                    CRetKind::Bool => {
+                        let _ = writeln!(out, "    testb %al, %al");
+                        let _ = writeln!(out, "    setne %al");
+                        let _ = writeln!(out, "    movzbq %al, %rax");
+                        let _ = writeln!(out, "    movq %rax, {doff}(%rbp)");
+                    }
+                    CRetKind::F64 => {
+                        let _ = writeln!(out, "    movsd %xmm0, {doff}(%rbp)");
+                    }
+                }
+            }
+        }
+        CfgInst::HeapAlloc { dst, count, elem } => {
+            let co = slot_off(frame_bytes, *count);
+            let doff = slot_off(frame_bytes, *dst);
+            let _ = writeln!(out, "    movq {co}(%rbp), %rdi");
+            emit_scale_heap_count(out, "%rdi", *elem);
+            let _ = writeln!(out, "    xorl %eax, %eax");
+            let _ = writeln!(out, "    call {}", target.sym("__rt_alloc"));
+            let _ = writeln!(out, "    movq %rax, {doff}(%rbp)");
+        }
+        CfgInst::HeapRealloc {
+            dst,
+            ptr,
+            new_count,
+            elem,
+        } => {
+            let po = slot_off(frame_bytes, *ptr);
+            let co = slot_off(frame_bytes, *new_count);
+            let doff = slot_off(frame_bytes, *dst);
+            let _ = writeln!(out, "    movq {po}(%rbp), %rdi");
+            let _ = writeln!(out, "    movq {co}(%rbp), %rsi");
+            emit_scale_heap_count(out, "%rsi", *elem);
+            let _ = writeln!(out, "    xorl %eax, %eax");
+            let _ = writeln!(out, "    call {}", target.sym("__rt_realloc"));
+            let _ = writeln!(out, "    movq %rax, {doff}(%rbp)");
+        }
+        CfgInst::HeapFree { ptr } => {
+            let po = slot_off(frame_bytes, *ptr);
+            let _ = writeln!(out, "    movq {po}(%rbp), %rdi");
+            let _ = writeln!(out, "    xorl %eax, %eax");
+            let _ = writeln!(out, "    call {}", target.sym("__rt_free"));
+        }
+        CfgInst::HeapRead {
+            dst,
+            ptr,
+            index,
+            elem,
+        } => {
+            let po = slot_off(frame_bytes, *ptr);
+            let io = slot_off(frame_bytes, *index);
+            let _ = writeln!(out, "    movq {po}(%rbp), %r10");
+            let _ = writeln!(out, "    movq {io}(%rbp), %rcx");
+            match elem {
+                HeapElemKind::U8 => {
+                    let doff = slot_off(frame_bytes, *dst);
+                    let _ = writeln!(out, "    movzbq (%r10, %rcx, 1), %rax");
+                    let _ = writeln!(out, "    movq %rax, {doff}(%rbp)");
+                }
+                HeapElemKind::I32 => {
+                    let doff = slot_off(frame_bytes, *dst);
+                    let _ = writeln!(out, "    movslq (%r10, %rcx, 4), %rax");
+                    let _ = writeln!(out, "    movq %rax, {doff}(%rbp)");
+                }
+                HeapElemKind::U32 => {
+                    let doff = slot_off(frame_bytes, *dst);
+                    let _ = writeln!(out, "    movl (%r10, %rcx, 4), %eax");
+                    let _ = writeln!(out, "    movq %rax, {doff}(%rbp)");
+                }
+                HeapElemKind::Slots(1) => {
+                    let doff = slot_off(frame_bytes, *dst);
+                    let _ = writeln!(out, "    movq (%r10, %rcx, 8), %rax");
+                    let _ = writeln!(out, "    movq %rax, {doff}(%rbp)");
+                }
+                HeapElemKind::Slots(n) => {
+                    if *n > 0 {
+                        emit_mul_stride(out, "%rcx", (*n * 8) as u64);
+                        let _ = writeln!(out, "    addq %rcx, %r10");
+                        for w in 0..*n {
+                            let byte_off = w * 8;
+                            let doff = slot_off(
+                                frame_bytes,
+                                SlotRef {
+                                    offset: dst.offset + w,
+                                },
+                            );
+                            let _ = writeln!(out, "    movq {byte_off}(%r10), %rax");
+                            let _ = writeln!(out, "    movq %rax, {doff}(%rbp)");
+                        }
+                    }
+                }
+            }
+        }
+        CfgInst::HeapWrite {
+            ptr,
+            index,
+            src,
+            elem,
+        } => {
+            let po = slot_off(frame_bytes, *ptr);
+            let io = slot_off(frame_bytes, *index);
+            let _ = writeln!(out, "    movq {po}(%rbp), %r10");
+            let _ = writeln!(out, "    movq {io}(%rbp), %rcx");
+            match elem {
+                HeapElemKind::U8 => {
+                    let soff = slot_off(frame_bytes, *src);
+                    let _ = writeln!(out, "    movq {soff}(%rbp), %rax");
+                    let _ = writeln!(out, "    movb %al, (%r10, %rcx, 1)");
+                }
+                HeapElemKind::I32 | HeapElemKind::U32 => {
+                    let soff = slot_off(frame_bytes, *src);
+                    let _ = writeln!(out, "    movq {soff}(%rbp), %rax");
+                    let _ = writeln!(out, "    movl %eax, (%r10, %rcx, 4)");
+                }
+                HeapElemKind::Slots(1) => {
+                    let soff = slot_off(frame_bytes, *src);
+                    let _ = writeln!(out, "    movq {soff}(%rbp), %rax");
+                    let _ = writeln!(out, "    movq %rax, (%r10, %rcx, 8)");
+                }
+                HeapElemKind::Slots(n) => {
+                    if *n > 0 {
+                        emit_mul_stride(out, "%rcx", (*n * 8) as u64);
+                        let _ = writeln!(out, "    addq %rcx, %r10");
+                        for w in 0..*n {
+                            let byte_off = w * 8;
+                            let soff = slot_off(
+                                frame_bytes,
+                                SlotRef {
+                                    offset: src.offset + w,
+                                },
+                            );
+                            let _ = writeln!(out, "    movq {soff}(%rbp), %rax");
+                            let _ = writeln!(out, "    movq %rax, {byte_off}(%r10)");
+                        }
+                    }
+                }
+            }
+        }
         CfgInst::Builtin { builtin, args } => match builtin {
             Builtin::PrintI64 | Builtin::PrintlnI64 => {
                 let _ = writeln!(
@@ -545,6 +900,17 @@ fn emit_inst(
                 let nl = u64::from(*builtin == Builtin::PrintlnUsize);
                 let _ = writeln!(out, "    movq ${nl}, %rsi");
                 let _ = writeln!(out, "    call {}", target.sym("__rt_print_u64"));
+            }
+            Builtin::PrintF64 | Builtin::PrintlnF64 => {
+                let _ = writeln!(
+                    out,
+                    "    movsd {}(%rbp), %xmm0",
+                    slot_off(frame_bytes, args[0])
+                );
+                let nl = u64::from(*builtin == Builtin::PrintlnF64);
+                let _ = writeln!(out, "    movq ${nl}, %rdi");
+                let _ = writeln!(out, "    movl $1, %eax");
+                let _ = writeln!(out, "    call {}", target.sym("__rt_print_f64"));
             }
             Builtin::PrintBool | Builtin::PrintlnBool => {
                 let _ = writeln!(
@@ -579,7 +945,8 @@ fn emit_inst(
             Builtin::RuntimeAssert
             | Builtin::AssertEqI64
             | Builtin::AssertEqUsize
-            | Builtin::AssertEqBool => {
+            | Builtin::AssertEqBool
+            | Builtin::AssertApproxF64 => {
                 unreachable!("assert builtins lowered to AssertTrap before codegen")
             }
         },
@@ -654,12 +1021,139 @@ fn emit_c_main(out: &mut String, main_sym: &str, returns_i64: bool, target: Targ
     let _ = writeln!(out, "{c_main}:");
     let _ = writeln!(out, "    pushq %rbp");
     let _ = writeln!(out, "    movq %rsp, %rbp");
+    // Forward C (argc, argv) already in (%rdi, %rsi).
+    let _ = writeln!(out, "    call {}", target.sym("__rt_init_args"));
     let _ = writeln!(out, "    call {}", target.sym(main_sym));
     if !returns_i64 {
         let _ = writeln!(out, "    xorl %eax, %eax");
     }
     let _ = writeln!(out, "    popq %rbp");
     let _ = writeln!(out, "    ret");
+}
+
+fn emit_narrow_int(out: &mut String, bits: u8, signed: bool) {
+    match (bits, signed) {
+        (8, false) => {
+            let _ = writeln!(out, "    movzbq %al, %rax");
+        }
+        (8, true) => {
+            let _ = writeln!(out, "    movsbq %al, %rax");
+        }
+        (32, false) => {
+            let _ = writeln!(out, "    movl %eax, %eax");
+        }
+        (32, true) => {
+            let _ = writeln!(out, "    movslq %eax, %rax");
+        }
+        _ => {}
+    }
+}
+
+fn emit_cast(out: &mut String, from: NumKind, to: NumKind, lbl: &str) {
+    if from == to {
+        return;
+    }
+    match (from, to) {
+        (NumKind::F64, NumKind::Bool) => {
+            let _ = writeln!(out, "    movq %rax, %xmm0");
+            let _ = writeln!(out, "    xorpd %xmm1, %xmm1");
+            let _ = writeln!(out, "    ucomisd %xmm1, %xmm0");
+            let _ = writeln!(out, "    setne %al");
+            let _ = writeln!(out, "    setp %cl");
+            let _ = writeln!(out, "    orb %cl, %al");
+            let _ = writeln!(out, "    movzbq %al, %rax");
+        }
+        (NumKind::F64, NumKind::I64) => {
+            let _ = writeln!(out, "    movq %rax, %xmm0");
+            let _ = writeln!(out, "    cvttsd2siq %xmm0, %rax");
+        }
+        (NumKind::F64, NumKind::I32) => {
+            let _ = writeln!(out, "    movq %rax, %xmm0");
+            let _ = writeln!(out, "    cvttsd2siq %xmm0, %rax");
+            emit_narrow_int(out, 32, true);
+        }
+        (NumKind::F64, NumKind::Usize | NumKind::U32 | NumKind::U8) => {
+            let _ = writeln!(out, "    movq %rax, %xmm0");
+            let _ = writeln!(out, "    xorpd %xmm1, %xmm1");
+            let _ = writeln!(out, "    ucomisd %xmm1, %xmm0");
+            let _ = writeln!(out, "    jae {lbl}_nonneg");
+            let _ = writeln!(out, "    xorl %eax, %eax");
+            let _ = writeln!(out, "    jmp {lbl}_done");
+            let _ = writeln!(out, "{lbl}_nonneg:");
+            let _ = writeln!(out, "    movabsq $4890909195324358656, %rcx"); // 2^63 (0x43e0000000000000)
+            let _ = writeln!(out, "    movq %rcx, %xmm1");
+            let _ = writeln!(out, "    ucomisd %xmm1, %xmm0");
+            let _ = writeln!(out, "    jae {lbl}_hi");
+            let _ = writeln!(out, "    cvttsd2siq %xmm0, %rax");
+            let _ = writeln!(out, "    jmp {lbl}_done");
+            let _ = writeln!(out, "{lbl}_hi:");
+            let _ = writeln!(out, "    subsd %xmm1, %xmm0");
+            let _ = writeln!(out, "    cvttsd2siq %xmm0, %rax");
+            let _ = writeln!(out, "    movabsq $-9223372036854775808, %rcx");
+            let _ = writeln!(out, "    xorq %rcx, %rax");
+            let _ = writeln!(out, "{lbl}_done:");
+            if to == NumKind::U8 {
+                emit_narrow_int(out, 8, false);
+            } else if to == NumKind::U32 {
+                emit_narrow_int(out, 32, false);
+            }
+        }
+        (
+            NumKind::I64 | NumKind::I32 | NumKind::U32 | NumKind::U8 | NumKind::Bool,
+            NumKind::F64,
+        ) => {
+            let _ = writeln!(out, "    cvtsi2sdq %rax, %xmm0");
+            let _ = writeln!(out, "    movq %xmm0, %rax");
+        }
+        (NumKind::Usize, NumKind::F64) => {
+            let _ = writeln!(out, "    testq %rax, %rax");
+            let _ = writeln!(out, "    js {lbl}_hi");
+            let _ = writeln!(out, "    cvtsi2sdq %rax, %xmm0");
+            let _ = writeln!(out, "    jmp {lbl}_done");
+            let _ = writeln!(out, "{lbl}_hi:");
+            let _ = writeln!(out, "    movq %rax, %rcx");
+            let _ = writeln!(out, "    shrq $1, %rax");
+            let _ = writeln!(out, "    andq $1, %rcx");
+            let _ = writeln!(out, "    orq %rcx, %rax");
+            let _ = writeln!(out, "    cvtsi2sdq %rax, %xmm0");
+            let _ = writeln!(out, "    addsd %xmm0, %xmm0");
+            let _ = writeln!(out, "{lbl}_done:");
+            let _ = writeln!(out, "    movq %xmm0, %rax");
+        }
+        (_, NumKind::Bool) => {
+            let _ = writeln!(out, "    cmpq $0, %rax");
+            let _ = writeln!(out, "    setne %al");
+            let _ = writeln!(out, "    movzbq %al, %rax");
+        }
+        (_, NumKind::U8) => emit_narrow_int(out, 8, false),
+        (_, NumKind::U32) => emit_narrow_int(out, 32, false),
+        (_, NumKind::I32) => emit_narrow_int(out, 32, true),
+        (_, NumKind::I64 | NumKind::Usize) => {}
+        (NumKind::F64, NumKind::F64) => {}
+    }
+}
+
+fn emit_mul_stride(out: &mut String, reg: &str, stride: u64) {
+    if stride <= i32::MAX as u64 {
+        let _ = writeln!(out, "    imulq ${stride}, {reg}, {reg}");
+    } else {
+        let _ = writeln!(out, "    movabsq ${}, %rax", stride as i64);
+        let _ = writeln!(out, "    imulq %rax, {reg}");
+    }
+}
+
+fn emit_scale_heap_count(out: &mut String, reg: &str, elem: HeapElemKind) {
+    let sz = elem.byte_size() as u64;
+    match sz {
+        1 => {}
+        4 => {
+            let _ = writeln!(out, "    shlq $2, {reg}");
+        }
+        8 => {
+            let _ = writeln!(out, "    shlq $3, {reg}");
+        }
+        _ => emit_mul_stride(out, reg, sz),
+    }
 }
 
 fn emit_runtime(out: &mut String, target: Target) {

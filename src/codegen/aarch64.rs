@@ -2,7 +2,10 @@ use std::fmt::Write;
 
 use crate::ast::BinOp;
 use crate::codegen::{align16, emit_bytes_directive};
-use crate::mir::{Builtin, CfgFn, CfgInst, CfgProgram, MirUnaryOp, SlotRef, Terminator};
+use crate::mir::{
+    Builtin, CArgKind, CRetKind, CfgFn, CfgInst, CfgProgram, HeapElemKind, MirUnaryOp, NumKind,
+    SlotRef, Terminator,
+};
 use crate::target::{Os, Target};
 
 pub fn emit(cfg: &CfgProgram, target: Target) -> String {
@@ -34,7 +37,10 @@ pub fn emit(cfg: &CfgProgram, target: Target) -> String {
 
     for (i, s) in cfg.strings.iter().enumerate() {
         let _ = writeln!(out, "{lpre}rt_str_{i}:");
-        emit_bytes_directive(&mut out, s.as_bytes());
+        // Append a trailing NUL byte so `str_ptr("...")` works with C string APIs; `str.len` stays `s.len()`.
+        let mut bytes = s.as_bytes().to_vec();
+        bytes.push(0);
+        emit_bytes_directive(&mut out, &bytes);
     }
     let _ = writeln!(out, "{lpre}rt_true:");
     emit_bytes_directive(&mut out, b"true");
@@ -146,6 +152,10 @@ fn emit_inst(
         }
         CfgInst::ConstBool { dst, val } => {
             let _ = writeln!(out, "    mov x9, #{}", u64::from(*val));
+            store_slot(out, frame_bytes, *dst, "x9");
+        }
+        CfgInst::ConstF64 { dst, val_bits } => {
+            emit_mov_imm64(out, "x9", *val_bits);
             store_slot(out, frame_bytes, *dst, "x9");
         }
         CfgInst::ConstStr { dst, str_id, len } => {
@@ -270,6 +280,73 @@ fn emit_inst(
                     let _ = writeln!(out, "    cset x9, eq");
                 }
             }
+            store_slot(out, frame_bytes, *dst, "x9");
+        }
+        CfgInst::BinaryF64 { dst, op, lhs, rhs } => {
+            load_slot(out, frame_bytes, *lhs, "x9");
+            load_slot(out, frame_bytes, *rhs, "x10");
+            let _ = writeln!(out, "    fmov d0, x9");
+            let _ = writeln!(out, "    fmov d1, x10");
+            match op {
+                BinOp::Add => {
+                    let _ = writeln!(out, "    fadd d0, d0, d1");
+                    let _ = writeln!(out, "    fmov x9, d0");
+                }
+                BinOp::Sub => {
+                    let _ = writeln!(out, "    fsub d0, d0, d1");
+                    let _ = writeln!(out, "    fmov x9, d0");
+                }
+                BinOp::Mul => {
+                    let _ = writeln!(out, "    fmul d0, d0, d1");
+                    let _ = writeln!(out, "    fmov x9, d0");
+                }
+                BinOp::Div => {
+                    let _ = writeln!(out, "    fdiv d0, d0, d1");
+                    let _ = writeln!(out, "    fmov x9, d0");
+                }
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    // ARM64 `fcmp` sets NZCV=0011 for unordered (NaN), so eq/ne/mi/ls/gt/ge are IEEE-754 exact.
+                    let cond = match op {
+                        BinOp::Eq => "eq",
+                        BinOp::Ne => "ne",
+                        BinOp::Lt => "mi",
+                        BinOp::Le => "ls",
+                        BinOp::Gt => "gt",
+                        BinOp::Ge => "ge",
+                        _ => unreachable!(),
+                    };
+                    let _ = writeln!(out, "    fcmp d0, d1");
+                    let _ = writeln!(out, "    cset x9, {cond}");
+                }
+                _ => unreachable!("unsupported f64 binary op"),
+            }
+            store_slot(out, frame_bytes, *dst, "x9");
+        }
+        CfgInst::UnaryF64 { dst, op, src } => {
+            match op {
+                MirUnaryOp::Neg => {
+                    load_slot(out, frame_bytes, *src, "x9");
+                    let _ = writeln!(out, "    fmov d0, x9");
+                    let _ = writeln!(out, "    fneg d0, d0");
+                    let _ = writeln!(out, "    fmov x9, d0");
+                }
+                MirUnaryOp::Not => unreachable!("logical not invalid on f64"),
+            }
+            store_slot(out, frame_bytes, *dst, "x9");
+        }
+        CfgInst::Cast { dst, src, from, to } => {
+            load_slot(out, frame_bytes, *src, "x9");
+            emit_cast(out, *from, *to);
+            store_slot(out, frame_bytes, *dst, "x9");
+        }
+        CfgInst::NarrowInt {
+            dst,
+            src,
+            bits,
+            signed,
+        } => {
+            load_slot(out, frame_bytes, *src, "x9");
+            emit_narrow_int(out, *bits, *signed);
             store_slot(out, frame_bytes, *dst, "x9");
         }
         CfgInst::AddrOfSlot { dst, slot } => {
@@ -509,6 +586,219 @@ fn emit_inst(
                 }
             }
         }
+        CfgInst::ExternCall {
+            dst,
+            c_sym,
+            args,
+            ret_kind,
+        } => {
+            let mut int_idx = 0usize;
+            let mut flt_idx = 0usize;
+            let mut overflow_words = 0usize;
+            for (_, kind) in args {
+                match kind {
+                    CArgKind::Int => {
+                        if int_idx < 8 {
+                            int_idx += 1;
+                        } else {
+                            overflow_words += 1;
+                        }
+                    }
+                    CArgKind::F64 => {
+                        if flt_idx < 8 {
+                            flt_idx += 1;
+                        } else {
+                            overflow_words += 1;
+                        }
+                    }
+                }
+            }
+            let stack_bytes = align16(overflow_words * 8);
+            if stack_bytes > 0 {
+                emit_sub_sp(out, stack_bytes);
+            }
+
+            // Populate overflow stack arguments first while x0..x7 and d0..d7 remain free.
+            let mut int_idx = 0usize;
+            let mut flt_idx = 0usize;
+            let mut ov_idx = 0usize;
+            for (slot_ref, kind) in args {
+                let overflow = match kind {
+                    CArgKind::Int if int_idx < 8 => {
+                        int_idx += 1;
+                        false
+                    }
+                    CArgKind::F64 if flt_idx < 8 => {
+                        flt_idx += 1;
+                        false
+                    }
+                    _ => true,
+                };
+                if overflow {
+                    load_slot(out, frame_bytes, *slot_ref, "x9");
+                    store_base_pos(out, "x9", "sp", ov_idx * 8);
+                    ov_idx += 1;
+                }
+            }
+
+            // Populate register arguments (`x0..x7` and `d0..d7` independently per AAPCS64).
+            let mut int_idx = 0usize;
+            let mut flt_idx = 0usize;
+            for (slot_ref, kind) in args {
+                match kind {
+                    CArgKind::Int if int_idx < 8 => {
+                        load_slot(out, frame_bytes, *slot_ref, &format!("x{int_idx}"));
+                        int_idx += 1;
+                    }
+                    CArgKind::F64 if flt_idx < 8 => {
+                        load_slot(out, frame_bytes, *slot_ref, "x9");
+                        let _ = writeln!(out, "    fmov d{flt_idx}, x9");
+                        flt_idx += 1;
+                    }
+                    _ => {}
+                }
+            }
+
+            let _ = writeln!(out, "    bl {}", target.sym(c_sym));
+
+            if stack_bytes > 0 {
+                emit_add_sp(out, stack_bytes);
+            }
+
+            if let Some(d) = dst {
+                match ret_kind {
+                    CRetKind::Void => {}
+                    CRetKind::Int => store_slot(out, frame_bytes, *d, "x0"),
+                    CRetKind::I32 => {
+                        let _ = writeln!(out, "    sxtw x9, w0");
+                        store_slot(out, frame_bytes, *d, "x9");
+                    }
+                    CRetKind::U32 => {
+                        let _ = writeln!(out, "    mov w9, w0");
+                        store_slot(out, frame_bytes, *d, "x9");
+                    }
+                    CRetKind::U8 => {
+                        let _ = writeln!(out, "    and x9, x0, #0xff");
+                        store_slot(out, frame_bytes, *d, "x9");
+                    }
+                    CRetKind::Bool => {
+                        let _ = writeln!(out, "    tst w0, #0xff");
+                        let _ = writeln!(out, "    cset x9, ne");
+                        store_slot(out, frame_bytes, *d, "x9");
+                    }
+                    CRetKind::F64 => {
+                        let _ = writeln!(out, "    fmov x9, d0");
+                        store_slot(out, frame_bytes, *d, "x9");
+                    }
+                }
+            }
+        }
+        CfgInst::HeapAlloc { dst, count, elem } => {
+            load_slot(out, frame_bytes, *count, "x0");
+            emit_scale_heap_count(out, "x0", *elem);
+            let _ = writeln!(out, "    bl {}", target.sym("__rt_alloc"));
+            store_slot(out, frame_bytes, *dst, "x0");
+        }
+        CfgInst::HeapRealloc {
+            dst,
+            ptr,
+            new_count,
+            elem,
+        } => {
+            load_slot(out, frame_bytes, *ptr, "x0");
+            load_slot(out, frame_bytes, *new_count, "x1");
+            emit_scale_heap_count(out, "x1", *elem);
+            let _ = writeln!(out, "    bl {}", target.sym("__rt_realloc"));
+            store_slot(out, frame_bytes, *dst, "x0");
+        }
+        CfgInst::HeapFree { ptr } => {
+            load_slot(out, frame_bytes, *ptr, "x0");
+            let _ = writeln!(out, "    bl {}", target.sym("__rt_free"));
+        }
+        CfgInst::HeapRead {
+            dst,
+            ptr,
+            index,
+            elem,
+        } => {
+            load_slot(out, frame_bytes, *ptr, "x11");
+            load_slot(out, frame_bytes, *index, "x10");
+            match elem {
+                HeapElemKind::U8 => {
+                    let _ = writeln!(out, "    ldrb w9, [x11, x10]");
+                    store_slot(out, frame_bytes, *dst, "x9");
+                }
+                HeapElemKind::I32 => {
+                    let _ = writeln!(out, "    ldrsw x9, [x11, x10, lsl #2]");
+                    store_slot(out, frame_bytes, *dst, "x9");
+                }
+                HeapElemKind::U32 => {
+                    let _ = writeln!(out, "    ldr w9, [x11, x10, lsl #2]");
+                    store_slot(out, frame_bytes, *dst, "x9");
+                }
+                HeapElemKind::Slots(1) => {
+                    let _ = writeln!(out, "    ldr x9, [x11, x10, lsl #3]");
+                    store_slot(out, frame_bytes, *dst, "x9");
+                }
+                HeapElemKind::Slots(n) => {
+                    if *n > 0 {
+                        emit_mov_imm64(out, "x12", (*n * 8) as u64);
+                        let _ = writeln!(out, "    madd x11, x10, x12, x11");
+                        for w in 0..*n {
+                            load_base_pos(out, "x9", "x11", w * 8);
+                            store_slot(
+                                out,
+                                frame_bytes,
+                                SlotRef {
+                                    offset: dst.offset + w,
+                                },
+                                "x9",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        CfgInst::HeapWrite {
+            ptr,
+            index,
+            src,
+            elem,
+        } => {
+            load_slot(out, frame_bytes, *ptr, "x11");
+            load_slot(out, frame_bytes, *index, "x10");
+            match elem {
+                HeapElemKind::U8 => {
+                    load_slot(out, frame_bytes, *src, "x9");
+                    let _ = writeln!(out, "    strb w9, [x11, x10]");
+                }
+                HeapElemKind::I32 | HeapElemKind::U32 => {
+                    load_slot(out, frame_bytes, *src, "x9");
+                    let _ = writeln!(out, "    str w9, [x11, x10, lsl #2]");
+                }
+                HeapElemKind::Slots(1) => {
+                    load_slot(out, frame_bytes, *src, "x9");
+                    let _ = writeln!(out, "    str x9, [x11, x10, lsl #3]");
+                }
+                HeapElemKind::Slots(n) => {
+                    if *n > 0 {
+                        emit_mov_imm64(out, "x12", (*n * 8) as u64);
+                        let _ = writeln!(out, "    madd x11, x10, x12, x11");
+                        for w in 0..*n {
+                            load_slot(
+                                out,
+                                frame_bytes,
+                                SlotRef {
+                                    offset: src.offset + w,
+                                },
+                                "x9",
+                            );
+                            store_base_pos(out, "x9", "x11", w * 8);
+                        }
+                    }
+                }
+            }
+        }
         CfgInst::Builtin { builtin, args } => match builtin {
             Builtin::PrintI64 | Builtin::PrintlnI64 => {
                 load_slot(out, frame_bytes, args[0], "x0");
@@ -521,6 +811,13 @@ fn emit_inst(
                 let nl = u64::from(*builtin == Builtin::PrintlnUsize);
                 let _ = writeln!(out, "    mov x1, #{nl}");
                 let _ = writeln!(out, "    bl {}", target.sym("__rt_print_u64"));
+            }
+            Builtin::PrintF64 | Builtin::PrintlnF64 => {
+                load_slot(out, frame_bytes, args[0], "x9");
+                let _ = writeln!(out, "    fmov d0, x9");
+                let nl = u64::from(*builtin == Builtin::PrintlnF64);
+                let _ = writeln!(out, "    mov x0, #{nl}");
+                let _ = writeln!(out, "    bl {}", target.sym("__rt_print_f64"));
             }
             Builtin::PrintBool | Builtin::PrintlnBool => {
                 load_slot(out, frame_bytes, args[0], "x0");
@@ -545,7 +842,8 @@ fn emit_inst(
             Builtin::RuntimeAssert
             | Builtin::AssertEqI64
             | Builtin::AssertEqUsize
-            | Builtin::AssertEqBool => {
+            | Builtin::AssertEqBool
+            | Builtin::AssertApproxF64 => {
                 unreachable!("assert builtins lowered to AssertTrap before codegen")
             }
         },
@@ -616,6 +914,8 @@ fn emit_c_main(out: &mut String, main_sym: &str, returns_i64: bool, target: Targ
     let _ = writeln!(out, "{c_main}:");
     let _ = writeln!(out, "    stp x29, x30, [sp, #-16]!");
     let _ = writeln!(out, "    mov x29, sp");
+    // Forward C (argc, argv) already in (x0, x1).
+    let _ = writeln!(out, "    bl {}", target.sym("__rt_init_args"));
     let _ = writeln!(out, "    bl {}", target.sym(main_sym));
     if !returns_i64 {
         let _ = writeln!(out, "    mov x0, #0");
@@ -783,6 +1083,94 @@ fn emit_runtime(out: &mut String, target: Target) {
 // ============================================================================
 // Low-level ARM64 addressing & immediate helpers (handles arbitrarily large offsets)
 // ============================================================================
+
+fn emit_narrow_int(out: &mut String, bits: u8, signed: bool) {
+    match (bits, signed) {
+        (8, false) => {
+            let _ = writeln!(out, "    and x9, x9, #0xff");
+        }
+        (8, true) => {
+            let _ = writeln!(out, "    sxtb x9, w9");
+        }
+        (32, false) => {
+            let _ = writeln!(out, "    mov w9, w9");
+        }
+        (32, true) => {
+            let _ = writeln!(out, "    sxtw x9, w9");
+        }
+        _ => {}
+    }
+}
+
+fn emit_cast(out: &mut String, from: NumKind, to: NumKind) {
+    if from == to {
+        return;
+    }
+    match (from, to) {
+        (NumKind::F64, NumKind::Bool) => {
+            let _ = writeln!(out, "    fmov d0, x9");
+            let _ = writeln!(out, "    fcmp d0, #0.0");
+            let _ = writeln!(out, "    cset x9, ne");
+        }
+        (NumKind::F64, NumKind::I64) => {
+            let _ = writeln!(out, "    fmov d0, x9");
+            let _ = writeln!(out, "    fcvtzs x9, d0");
+        }
+        (NumKind::F64, NumKind::I32) => {
+            let _ = writeln!(out, "    fmov d0, x9");
+            let _ = writeln!(out, "    fcvtzs x9, d0");
+            emit_narrow_int(out, 32, true);
+        }
+        (NumKind::F64, NumKind::Usize) => {
+            let _ = writeln!(out, "    fmov d0, x9");
+            let _ = writeln!(out, "    fcvtzu x9, d0");
+        }
+        (NumKind::F64, NumKind::U32) => {
+            let _ = writeln!(out, "    fmov d0, x9");
+            let _ = writeln!(out, "    fcvtzu x9, d0");
+            emit_narrow_int(out, 32, false);
+        }
+        (NumKind::F64, NumKind::U8) => {
+            let _ = writeln!(out, "    fmov d0, x9");
+            let _ = writeln!(out, "    fcvtzu x9, d0");
+            emit_narrow_int(out, 8, false);
+        }
+        (NumKind::I64 | NumKind::I32, NumKind::F64) => {
+            let _ = writeln!(out, "    scvtf d0, x9");
+            let _ = writeln!(out, "    fmov x9, d0");
+        }
+        (NumKind::Usize | NumKind::U32 | NumKind::U8 | NumKind::Bool, NumKind::F64) => {
+            let _ = writeln!(out, "    ucvtf d0, x9");
+            let _ = writeln!(out, "    fmov x9, d0");
+        }
+        (_, NumKind::Bool) => {
+            let _ = writeln!(out, "    cmp x9, #0");
+            let _ = writeln!(out, "    cset x9, ne");
+        }
+        (_, NumKind::U8) => emit_narrow_int(out, 8, false),
+        (_, NumKind::U32) => emit_narrow_int(out, 32, false),
+        (_, NumKind::I32) => emit_narrow_int(out, 32, true),
+        (_, NumKind::I64 | NumKind::Usize) => {}
+        (NumKind::F64, NumKind::F64) => {}
+    }
+}
+
+fn emit_scale_heap_count(out: &mut String, reg: &str, elem: HeapElemKind) {
+    let sz = elem.byte_size();
+    match sz {
+        1 => {}
+        4 => {
+            let _ = writeln!(out, "    lsl {reg}, {reg}, #2");
+        }
+        8 => {
+            let _ = writeln!(out, "    lsl {reg}, {reg}, #3");
+        }
+        _ => {
+            emit_mov_imm64(out, "x9", sz as u64);
+            let _ = writeln!(out, "    mul {reg}, {reg}, x9");
+        }
+    }
+}
 
 fn emit_sub_sp(out: &mut String, bytes: usize) {
     if bytes <= 4095 {

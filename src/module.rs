@@ -145,6 +145,12 @@ impl ModuleLoader {
                     kept_items.push(item);
                 }
                 Item::Impl(_) => kept_items.push(item),
+                Item::ExternBlock(ref eb) => {
+                    for f in &eb.fns {
+                        exports.insert(f.name.clone(), (Self::qualify(prefix, &f.name), f.is_pub));
+                    }
+                    kept_items.push(item);
+                }
             }
         }
 
@@ -186,7 +192,7 @@ impl ModuleLoader {
                 DiagStage::Parser,
                 Some(span),
                 format!(
-                    "unknown standard library module 'std::{name}' (available: std::math, std::slice, std::mem, std::option)"
+                    "unknown standard library module 'std::{name}' (available: std::math, std::slice, std::mem, std::option, std::vec, std::string, std::map, std::env, std::io, std::fs, std::net)"
                 ),
             )
         })?;
@@ -274,9 +280,14 @@ impl<'a> ModuleResolveEnv<'a> {
         if matches!(
             raw,
             "i64"
+                | "i32"
+                | "u32"
+                | "u8"
                 | "usize"
+                | "f64"
                 | "bool"
                 | "str"
+                | "HeapPtr"
                 | "len"
                 | "print_i64"
                 | "println_i64"
@@ -286,10 +297,22 @@ impl<'a> ModuleResolveEnv<'a> {
                 | "println_bool"
                 | "print_str"
                 | "println_str"
+                | "print_f64"
+                | "println_f64"
                 | "runtime_assert"
                 | "assert_eq_i64"
                 | "assert_eq_usize"
                 | "assert_eq_bool"
+                | "assert_approx_f64"
+                | "heap_alloc"
+                | "heap_realloc"
+                | "heap_free"
+                | "heap_read"
+                | "heap_write"
+                | "heap_null"
+                | "heap_is_null"
+                | "str_ptr"
+                | "str_from_raw"
         ) {
             return Ok(raw.to_string());
         }
@@ -362,38 +385,42 @@ impl<'a> ModuleResolveEnv<'a> {
     }
 
     fn rewrite_item(&self, item: &Item) -> Result<Item, Diagnostic> {
+        let empty_tp = HashSet::new();
         match item {
             Item::Const(c) => Ok(Item::Const(ConstDef {
                 is_pub: c.is_pub,
                 name: ModuleLoader::qualify(self.current_prefix, &c.name),
-                ty: self.rewrite_type(&c.ty)?,
-                value: self.rewrite_expr(&c.value, &HashSet::new())?,
+                ty: self.rewrite_type(&c.ty, &empty_tp)?,
+                value: self.rewrite_expr(&c.value, &HashSet::new(), &empty_tp)?,
                 span: c.span,
             })),
             Item::Struct(s) => {
+                let tp: HashSet<String> = s.type_params.iter().cloned().collect();
                 let mut fields = Vec::with_capacity(s.fields.len());
                 for f in &s.fields {
                     fields.push(FieldDef {
                         is_pub: f.is_pub,
                         name: f.name.clone(),
-                        ty: self.rewrite_type(&f.ty)?,
+                        ty: self.rewrite_type(&f.ty, &tp)?,
                         span: f.span,
                     });
                 }
                 Ok(Item::Struct(StructDef {
                     is_pub: s.is_pub,
                     name: ModuleLoader::qualify(self.current_prefix, &s.name),
+                    type_params: s.type_params.clone(),
                     fields,
                     span: s.span,
                 }))
             }
             Item::Enum(e) => {
+                let tp: HashSet<String> = e.type_params.iter().cloned().collect();
                 let mut variants = Vec::with_capacity(e.variants.len());
                 for v in &e.variants {
                     variants.push(VariantDef {
                         name: v.name.clone(),
                         payload: match &v.payload {
-                            Some(t) => Some(self.rewrite_type(t)?),
+                            Some(t) => Some(self.rewrite_type(t, &tp)?),
                             None => None,
                         },
                         span: v.span,
@@ -402,33 +429,97 @@ impl<'a> ModuleResolveEnv<'a> {
                 Ok(Item::Enum(EnumDef {
                     is_pub: e.is_pub,
                     name: ModuleLoader::qualify(self.current_prefix, &e.name),
+                    type_params: e.type_params.clone(),
                     variants,
                     span: e.span,
                 }))
             }
             Item::Impl(imp) => {
+                let tp: HashSet<String> = imp.type_params.iter().cloned().collect();
                 let target = self.resolve_symbol_path(&imp.target, imp.span)?;
+                let mut type_args = Vec::with_capacity(imp.type_args.len());
+                for a in &imp.type_args {
+                    type_args.push(self.rewrite_type(a, &tp)?);
+                }
                 let mut methods = Vec::with_capacity(imp.methods.len());
                 for m in &imp.methods {
-                    methods.push(self.rewrite_fn(m, false)?);
+                    methods.push(self.rewrite_fn(m, false, &tp)?);
                 }
                 Ok(Item::Impl(ImplBlock {
+                    type_params: imp.type_params.clone(),
                     target,
+                    type_args,
                     methods,
                     span: imp.span,
                 }))
             }
-            Item::Function(f) => Ok(Item::Function(self.rewrite_fn(f, true)?)),
+            Item::Function(f) => Ok(Item::Function(self.rewrite_fn(f, true, &empty_tp)?)),
+            Item::ExternBlock(eb) => {
+                let mut fns = Vec::with_capacity(eb.fns.len());
+                for f in &eb.fns {
+                    let mut params = Vec::with_capacity(f.params.len());
+                    let mut locals = HashSet::new();
+                    for p in &f.params {
+                        locals.insert(p.name.clone());
+                        params.push(Param {
+                            name: p.name.clone(),
+                            mutable: p.mutable,
+                            ty: self.rewrite_type(&p.ty, &empty_tp)?,
+                            span: p.span,
+                        });
+                    }
+                    let ret_ty = match &f.ret_ty {
+                        Some(t) => Some(self.rewrite_type(t, &empty_tp)?),
+                        None => None,
+                    };
+                    let contracts = FnContracts {
+                        requires: self.rewrite_clauses(
+                            &f.contracts.requires,
+                            &locals,
+                            &empty_tp,
+                        )?,
+                        ensures: self.rewrite_clauses(&f.contracts.ensures, &locals, &empty_tp)?,
+                        decreases: self.rewrite_clauses(
+                            &f.contracts.decreases,
+                            &locals,
+                            &empty_tp,
+                        )?,
+                    };
+                    fns.push(ExternFnDecl {
+                        is_pub: f.is_pub,
+                        name: ModuleLoader::qualify(self.current_prefix, &f.name),
+                        link_name: f.link_name.clone(),
+                        params,
+                        ret_ty,
+                        contracts,
+                        span: f.span,
+                    });
+                }
+                Ok(Item::ExternBlock(ExternBlock {
+                    abi: eb.abi.clone(),
+                    fns,
+                    span: eb.span,
+                }))
+            }
             Item::Mod(_) | Item::Use(_) => unreachable!(),
         }
     }
 
-    fn rewrite_fn(&self, f: &FnDef, qualify_name: bool) -> Result<FnDef, Diagnostic> {
+    fn rewrite_fn(
+        &self,
+        f: &FnDef,
+        qualify_name: bool,
+        outer_type_params: &HashSet<String>,
+    ) -> Result<FnDef, Diagnostic> {
         let name = if qualify_name {
             ModuleLoader::qualify(self.current_prefix, &f.name)
         } else {
             f.name.clone()
         };
+        let mut type_params = outer_type_params.clone();
+        for tp in &f.type_params {
+            type_params.insert(tp.clone());
+        }
         let mut params = Vec::with_capacity(f.params.len());
         let mut locals = HashSet::new();
         for p in &f.params {
@@ -436,28 +527,29 @@ impl<'a> ModuleResolveEnv<'a> {
             params.push(Param {
                 name: p.name.clone(),
                 mutable: p.mutable,
-                ty: self.rewrite_type(&p.ty)?,
+                ty: self.rewrite_type(&p.ty, &type_params)?,
                 span: p.span,
             });
         }
         let ret_ty = match &f.ret_ty {
-            Some(t) => Some(self.rewrite_type(t)?),
+            Some(t) => Some(self.rewrite_type(t, &type_params)?),
             None => None,
         };
         let contracts = FnContracts {
-            requires: self.rewrite_clauses(&f.contracts.requires, &locals)?,
-            ensures: self.rewrite_clauses(&f.contracts.ensures, &locals)?,
-            decreases: self.rewrite_clauses(&f.contracts.decreases, &locals)?,
+            requires: self.rewrite_clauses(&f.contracts.requires, &locals, &type_params)?,
+            ensures: self.rewrite_clauses(&f.contracts.ensures, &locals, &type_params)?,
+            decreases: self.rewrite_clauses(&f.contracts.decreases, &locals, &type_params)?,
         };
         Ok(FnDef {
             is_pub: f.is_pub,
             name,
+            type_params: f.type_params.clone(),
             is_total: f.is_total,
             is_test: f.is_test,
             params,
             ret_ty,
             contracts,
-            body: self.rewrite_block(&f.body, &locals)?,
+            body: self.rewrite_block(&f.body, &locals, &type_params)?,
             span: f.span,
         })
     }
@@ -466,36 +558,53 @@ impl<'a> ModuleResolveEnv<'a> {
         &self,
         clauses: &[ContractClause],
         locals: &HashSet<String>,
+        type_params: &HashSet<String>,
     ) -> Result<Vec<ContractClause>, Diagnostic> {
         let mut out = Vec::with_capacity(clauses.len());
         for c in clauses {
             out.push(ContractClause {
-                expr: self.rewrite_expr(&c.expr, locals)?,
+                expr: self.rewrite_expr(&c.expr, locals, type_params)?,
                 span: c.span,
             });
         }
         Ok(out)
     }
 
-    fn rewrite_type(&self, ty: &TypeExpr) -> Result<TypeExpr, Diagnostic> {
+    fn rewrite_type(
+        &self,
+        ty: &TypeExpr,
+        type_params: &HashSet<String>,
+    ) -> Result<TypeExpr, Diagnostic> {
         let kind = match &ty.kind {
             TypeExprKind::Unit => TypeExprKind::Unit,
             TypeExprKind::Named(name) => {
-                TypeExprKind::Named(self.resolve_symbol_path(name, ty.span)?)
+                if !name.contains("::") && type_params.contains(name) {
+                    TypeExprKind::Named(name.clone())
+                } else {
+                    TypeExprKind::Named(self.resolve_symbol_path(name, ty.span)?)
+                }
+            }
+            TypeExprKind::Generic(name, args) => {
+                let resolved_name = self.resolve_symbol_path(name, ty.span)?;
+                let mut rargs = Vec::with_capacity(args.len());
+                for a in args {
+                    rargs.push(self.rewrite_type(a, type_params)?);
+                }
+                TypeExprKind::Generic(resolved_name, rargs)
             }
             TypeExprKind::Array(elem, len) => {
                 let new_len = match len {
                     ArrayLen::Lit(n) => ArrayLen::Lit(*n),
                     ArrayLen::Const(c) => ArrayLen::Const(self.resolve_symbol_path(c, ty.span)?),
                 };
-                TypeExprKind::Array(Box::new(self.rewrite_type(elem)?), new_len)
+                TypeExprKind::Array(Box::new(self.rewrite_type(elem, type_params)?), new_len)
             }
             TypeExprKind::Ref { inner, mutable } => TypeExprKind::Ref {
-                inner: Box::new(self.rewrite_type(inner)?),
+                inner: Box::new(self.rewrite_type(inner, type_params)?),
                 mutable: *mutable,
             },
             TypeExprKind::SliceRef { elem, mutable } => TypeExprKind::SliceRef {
-                elem: Box::new(self.rewrite_type(elem)?),
+                elem: Box::new(self.rewrite_type(elem, type_params)?),
                 mutable: *mutable,
             },
         };
@@ -505,18 +614,31 @@ impl<'a> ModuleResolveEnv<'a> {
         })
     }
 
+    fn rewrite_type_list(
+        &self,
+        types: &[TypeExpr],
+        type_params: &HashSet<String>,
+    ) -> Result<Vec<TypeExpr>, Diagnostic> {
+        let mut out = Vec::with_capacity(types.len());
+        for t in types {
+            out.push(self.rewrite_type(t, type_params)?);
+        }
+        Ok(out)
+    }
+
     fn rewrite_block(
         &self,
         b: &Block,
         outer_locals: &HashSet<String>,
+        type_params: &HashSet<String>,
     ) -> Result<Block, Diagnostic> {
         let mut locals = outer_locals.clone();
         let mut stmts = Vec::with_capacity(b.stmts.len());
         for s in &b.stmts {
-            stmts.push(self.rewrite_stmt(s, &mut locals)?);
+            stmts.push(self.rewrite_stmt(s, &mut locals, type_params)?);
         }
         let tail = match &b.tail {
-            Some(t) => Some(Box::new(self.rewrite_expr(t, &locals)?)),
+            Some(t) => Some(Box::new(self.rewrite_expr(t, &locals, type_params)?)),
             None => None,
         };
         Ok(Block {
@@ -527,7 +649,12 @@ impl<'a> ModuleResolveEnv<'a> {
         })
     }
 
-    fn rewrite_stmt(&self, s: &Stmt, locals: &mut HashSet<String>) -> Result<Stmt, Diagnostic> {
+    fn rewrite_stmt(
+        &self,
+        s: &Stmt,
+        locals: &mut HashSet<String>,
+        type_params: &HashSet<String>,
+    ) -> Result<Stmt, Diagnostic> {
         let kind = match &s.kind {
             StmtKind::Let {
                 name,
@@ -535,25 +662,25 @@ impl<'a> ModuleResolveEnv<'a> {
                 ty,
                 init,
             } => {
-                let rinit = self.rewrite_expr(init, locals)?;
+                let rinit = self.rewrite_expr(init, locals, type_params)?;
                 locals.insert(name.clone());
                 StmtKind::Let {
                     name: name.clone(),
                     mutable: *mutable,
                     ty: match ty {
-                        Some(t) => Some(self.rewrite_type(t)?),
+                        Some(t) => Some(self.rewrite_type(t, type_params)?),
                         None => None,
                     },
                     init: rinit,
                 }
             }
             StmtKind::Assign { target, op, value } => StmtKind::Assign {
-                target: self.rewrite_expr(target, locals)?,
+                target: self.rewrite_expr(target, locals, type_params)?,
                 op: *op,
-                value: self.rewrite_expr(value, locals)?,
+                value: self.rewrite_expr(value, locals, type_params)?,
             },
             StmtKind::Return(v) => StmtKind::Return(match v {
-                Some(e) => Some(self.rewrite_expr(e, locals)?),
+                Some(e) => Some(self.rewrite_expr(e, locals, type_params)?),
                 None => None,
             }),
             StmtKind::Break => StmtKind::Break,
@@ -564,10 +691,10 @@ impl<'a> ModuleResolveEnv<'a> {
                 decreases,
                 body,
             } => StmtKind::While {
-                cond: self.rewrite_expr(cond, locals)?,
-                invariants: self.rewrite_clauses(invariants, locals)?,
-                decreases: self.rewrite_clauses(decreases, locals)?,
-                body: self.rewrite_block(body, locals)?,
+                cond: self.rewrite_expr(cond, locals, type_params)?,
+                invariants: self.rewrite_clauses(invariants, locals, type_params)?,
+                decreases: self.rewrite_clauses(decreases, locals, type_params)?,
+                body: self.rewrite_block(body, locals, type_params)?,
             },
             StmtKind::For {
                 var,
@@ -576,28 +703,34 @@ impl<'a> ModuleResolveEnv<'a> {
                 invariants,
                 body,
             } => {
-                let rstart = self.rewrite_expr(start, locals)?;
-                let rend = self.rewrite_expr(end, locals)?;
+                let rstart = self.rewrite_expr(start, locals, type_params)?;
+                let rend = self.rewrite_expr(end, locals, type_params)?;
                 let mut inner_locals = locals.clone();
                 inner_locals.insert(var.clone());
                 StmtKind::For {
                     var: var.clone(),
                     start: rstart,
                     end: rend,
-                    invariants: self.rewrite_clauses(invariants, &inner_locals)?,
-                    body: self.rewrite_block(body, &inner_locals)?,
+                    invariants: self.rewrite_clauses(invariants, &inner_locals, type_params)?,
+                    body: self.rewrite_block(body, &inner_locals, type_params)?,
                 }
             }
-            StmtKind::Assert(e) => StmtKind::Assert(self.rewrite_expr(e, locals)?),
-            StmtKind::Assume(e) => StmtKind::Assume(self.rewrite_expr(e, locals)?),
-            StmtKind::Expr(e) => StmtKind::Expr(self.rewrite_expr(e, locals)?),
+            StmtKind::Assert(e) => StmtKind::Assert(self.rewrite_expr(e, locals, type_params)?),
+            StmtKind::Assume(e) => StmtKind::Assume(self.rewrite_expr(e, locals, type_params)?),
+            StmtKind::Expr(e) => StmtKind::Expr(self.rewrite_expr(e, locals, type_params)?),
         };
         Ok(Stmt { kind, span: s.span })
     }
 
-    fn rewrite_expr(&self, e: &Expr, locals: &HashSet<String>) -> Result<Expr, Diagnostic> {
+    fn rewrite_expr(
+        &self,
+        e: &Expr,
+        locals: &HashSet<String>,
+        type_params: &HashSet<String>,
+    ) -> Result<Expr, Diagnostic> {
         let kind = match &e.kind {
             ExprKind::IntLit(v) => ExprKind::IntLit(*v),
+            ExprKind::FloatLit(v) => ExprKind::FloatLit(*v),
             ExprKind::BoolLit(b) => ExprKind::BoolLit(*b),
             ExprKind::StrLit(s) => ExprKind::StrLit(s.clone()),
             ExprKind::UnitLit => ExprKind::UnitLit,
@@ -620,66 +753,110 @@ impl<'a> ModuleResolveEnv<'a> {
             }
             ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
                 op: *op,
-                lhs: Box::new(self.rewrite_expr(lhs, locals)?),
-                rhs: Box::new(self.rewrite_expr(rhs, locals)?),
+                lhs: Box::new(self.rewrite_expr(lhs, locals, type_params)?),
+                rhs: Box::new(self.rewrite_expr(rhs, locals, type_params)?),
             },
             ExprKind::Unary { op, expr } => ExprKind::Unary {
                 op: *op,
-                expr: Box::new(self.rewrite_expr(expr, locals)?),
+                expr: Box::new(self.rewrite_expr(expr, locals, type_params)?),
             },
             ExprKind::Cast { expr, ty } => ExprKind::Cast {
-                expr: Box::new(self.rewrite_expr(expr, locals)?),
-                ty: self.rewrite_type(ty)?,
+                expr: Box::new(self.rewrite_expr(expr, locals, type_params)?),
+                ty: self.rewrite_type(ty, type_params)?,
             },
-            ExprKind::Call { callee, args } => {
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => {
                 let resolved = self.resolve_symbol_path(callee, e.span)?;
+                let rtype_args = self.rewrite_type_list(type_args, type_params)?;
                 let mut rargs = Vec::with_capacity(args.len());
                 for a in args {
-                    rargs.push(self.rewrite_expr(a, locals)?);
+                    rargs.push(self.rewrite_expr(a, locals, type_params)?);
                 }
                 ExprKind::Call {
                     callee: resolved,
+                    type_args: rtype_args,
                     args: rargs,
+                }
+            }
+            ExprKind::AssocCall {
+                type_name,
+                type_args,
+                member,
+                method_type_args,
+                args,
+            } => {
+                let resolved_type = self.resolve_symbol_path(type_name, e.span)?;
+                let rtype_args = self.rewrite_type_list(type_args, type_params)?;
+                let rmethod_type_args = self.rewrite_type_list(method_type_args, type_params)?;
+                let mut rargs = Vec::with_capacity(args.len());
+                for a in args {
+                    rargs.push(self.rewrite_expr(a, locals, type_params)?);
+                }
+                ExprKind::AssocCall {
+                    type_name: resolved_type,
+                    type_args: rtype_args,
+                    member: member.clone(),
+                    method_type_args: rmethod_type_args,
+                    args: rargs,
+                }
+            }
+            ExprKind::EnumUnit {
+                enum_name,
+                type_args,
+                variant,
+            } => {
+                let resolved_enum = self.resolve_symbol_path(enum_name, e.span)?;
+                let rtype_args = self.rewrite_type_list(type_args, type_params)?;
+                ExprKind::EnumUnit {
+                    enum_name: resolved_enum,
+                    type_args: rtype_args,
+                    variant: variant.clone(),
                 }
             }
             ExprKind::MethodCall {
                 receiver,
                 method,
+                type_args,
                 args,
             } => {
+                let rtype_args = self.rewrite_type_list(type_args, type_params)?;
                 let mut rargs = Vec::with_capacity(args.len());
                 for a in args {
-                    rargs.push(self.rewrite_expr(a, locals)?);
+                    rargs.push(self.rewrite_expr(a, locals, type_params)?);
                 }
                 ExprKind::MethodCall {
-                    receiver: Box::new(self.rewrite_expr(receiver, locals)?),
+                    receiver: Box::new(self.rewrite_expr(receiver, locals, type_params)?),
                     method: method.clone(),
+                    type_args: rtype_args,
                     args: rargs,
                 }
             }
             ExprKind::Field { base, field } => ExprKind::Field {
-                base: Box::new(self.rewrite_expr(base, locals)?),
+                base: Box::new(self.rewrite_expr(base, locals, type_params)?),
                 field: field.clone(),
             },
             ExprKind::Index { base, index } => ExprKind::Index {
-                base: Box::new(self.rewrite_expr(base, locals)?),
-                index: Box::new(self.rewrite_expr(index, locals)?),
+                base: Box::new(self.rewrite_expr(base, locals, type_params)?),
+                index: Box::new(self.rewrite_expr(index, locals, type_params)?),
             },
             ExprKind::Slice { base, start, end } => ExprKind::Slice {
-                base: Box::new(self.rewrite_expr(base, locals)?),
+                base: Box::new(self.rewrite_expr(base, locals, type_params)?),
                 start: match start {
-                    Some(s) => Some(Box::new(self.rewrite_expr(s, locals)?)),
+                    Some(s) => Some(Box::new(self.rewrite_expr(s, locals, type_params)?)),
                     None => None,
                 },
                 end: match end {
-                    Some(x) => Some(Box::new(self.rewrite_expr(x, locals)?)),
+                    Some(x) => Some(Box::new(self.rewrite_expr(x, locals, type_params)?)),
                     None => None,
                 },
             },
             ExprKind::ArrayLit(xs) => {
                 let mut rxs = Vec::with_capacity(xs.len());
                 for x in xs {
-                    rxs.push(self.rewrite_expr(x, locals)?);
+                    rxs.push(self.rewrite_expr(x, locals, type_params)?);
                 }
                 ExprKind::ArrayLit(rxs)
             }
@@ -689,18 +866,28 @@ impl<'a> ModuleResolveEnv<'a> {
                     ArrayLen::Const(c) => ArrayLen::Const(self.resolve_symbol_path(c, e.span)?),
                 };
                 ExprKind::ArrayRepeat {
-                    elem: Box::new(self.rewrite_expr(elem, locals)?),
+                    elem: Box::new(self.rewrite_expr(elem, locals, type_params)?),
                     count: new_count,
                 }
             }
-            ExprKind::StructLit { name, fields } => {
+            ExprKind::StructLit {
+                name,
+                type_args,
+                fields,
+            } => {
                 let resolved = self.resolve_symbol_path(name, e.span)?;
+                let rtype_args = self.rewrite_type_list(type_args, type_params)?;
                 let mut rfs = Vec::with_capacity(fields.len());
                 for (fnm, fv, fsp) in fields {
-                    rfs.push((fnm.clone(), self.rewrite_expr(fv, locals)?, *fsp));
+                    rfs.push((
+                        fnm.clone(),
+                        self.rewrite_expr(fv, locals, type_params)?,
+                        *fsp,
+                    ));
                 }
                 ExprKind::StructLit {
                     name: resolved,
+                    type_args: rtype_args,
                     fields: rfs,
                 }
             }
@@ -709,10 +896,10 @@ impl<'a> ModuleResolveEnv<'a> {
                 then_block,
                 else_branch,
             } => ExprKind::If {
-                cond: Box::new(self.rewrite_expr(cond, locals)?),
-                then_block: self.rewrite_block(then_block, locals)?,
+                cond: Box::new(self.rewrite_expr(cond, locals, type_params)?),
+                then_block: self.rewrite_block(then_block, locals, type_params)?,
                 else_branch: match else_branch {
-                    Some(eb) => Some(Box::new(self.rewrite_expr(eb, locals)?)),
+                    Some(eb) => Some(Box::new(self.rewrite_expr(eb, locals, type_params)?)),
                     None => None,
                 },
             },
@@ -723,6 +910,7 @@ impl<'a> ModuleResolveEnv<'a> {
                     let pat = match &arm.pattern.kind {
                         PatternKind::Variant {
                             enum_name,
+                            enum_type_args,
                             variant,
                             binding,
                         } => {
@@ -733,9 +921,12 @@ impl<'a> ModuleResolveEnv<'a> {
                                 Some(en) => Some(self.resolve_symbol_path(en, arm.pattern.span)?),
                                 None => None,
                             };
+                            let renum_type_args =
+                                self.rewrite_type_list(enum_type_args, type_params)?;
                             Pattern {
                                 kind: PatternKind::Variant {
                                     enum_name: resolved_enum,
+                                    enum_type_args: renum_type_args,
                                     variant: variant.clone(),
                                     binding: binding.clone(),
                                 },
@@ -749,17 +940,19 @@ impl<'a> ModuleResolveEnv<'a> {
                     };
                     rarms.push(MatchArm {
                         pattern: pat,
-                        body: self.rewrite_expr(&arm.body, &arm_locals)?,
+                        body: self.rewrite_expr(&arm.body, &arm_locals, type_params)?,
                         span: arm.span,
                     });
                 }
                 ExprKind::Match {
-                    scrutinee: Box::new(self.rewrite_expr(scrutinee, locals)?),
+                    scrutinee: Box::new(self.rewrite_expr(scrutinee, locals, type_params)?),
                     arms: rarms,
                 }
             }
-            ExprKind::Block(b) => ExprKind::Block(self.rewrite_block(b, locals)?),
-            ExprKind::Old(inner) => ExprKind::Old(Box::new(self.rewrite_expr(inner, locals)?)),
+            ExprKind::Block(b) => ExprKind::Block(self.rewrite_block(b, locals, type_params)?),
+            ExprKind::Old(inner) => {
+                ExprKind::Old(Box::new(self.rewrite_expr(inner, locals, type_params)?))
+            }
             ExprKind::Forall {
                 var,
                 start,
@@ -770,9 +963,9 @@ impl<'a> ModuleResolveEnv<'a> {
                 q_locals.insert(var.clone());
                 ExprKind::Forall {
                     var: var.clone(),
-                    start: Box::new(self.rewrite_expr(start, locals)?),
-                    end: Box::new(self.rewrite_expr(end, locals)?),
-                    body: Box::new(self.rewrite_expr(body, &q_locals)?),
+                    start: Box::new(self.rewrite_expr(start, locals, type_params)?),
+                    end: Box::new(self.rewrite_expr(end, locals, type_params)?),
+                    body: Box::new(self.rewrite_expr(body, &q_locals, type_params)?),
                 }
             }
         };

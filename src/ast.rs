@@ -14,6 +14,26 @@ pub enum Item {
     Enum(EnumDef),
     Impl(ImplBlock),
     Function(FnDef),
+    ExternBlock(ExternBlock),
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternBlock {
+    pub abi: String,
+    pub fns: Vec<ExternFnDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternFnDecl {
+    pub is_pub: bool,
+    pub name: String,
+    /// Raw C ABI link symbol name (kept unprefixed even when `name` is module-qualified).
+    pub link_name: String,
+    pub params: Vec<Param>,
+    pub ret_ty: Option<TypeExpr>,
+    pub contracts: FnContracts,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +64,7 @@ pub struct ConstDef {
 pub struct StructDef {
     pub is_pub: bool,
     pub name: String,
+    pub type_params: Vec<String>,
     pub fields: Vec<FieldDef>,
     pub span: Span,
 }
@@ -60,6 +81,7 @@ pub struct FieldDef {
 pub struct EnumDef {
     pub is_pub: bool,
     pub name: String,
+    pub type_params: Vec<String>,
     pub variants: Vec<VariantDef>,
     pub span: Span,
 }
@@ -73,7 +95,9 @@ pub struct VariantDef {
 
 #[derive(Debug, Clone)]
 pub struct ImplBlock {
+    pub type_params: Vec<String>,
     pub target: String,
+    pub type_args: Vec<TypeExpr>,
     pub methods: Vec<FnDef>,
     pub span: Span,
 }
@@ -82,6 +106,7 @@ pub struct ImplBlock {
 pub struct FnDef {
     pub is_pub: bool,
     pub name: String,
+    pub type_params: Vec<String>,
     pub is_total: bool,
     pub is_test: bool,
     pub params: Vec<Param>,
@@ -121,6 +146,7 @@ pub struct TypeExpr {
 #[derive(Debug, Clone)]
 pub enum TypeExprKind {
     Named(String),
+    Generic(String, Vec<TypeExpr>),
     Unit,
     Array(Box<TypeExpr>, ArrayLen),
     Ref { inner: Box<TypeExpr>, mutable: bool },
@@ -201,6 +227,7 @@ pub enum PatternKind {
     BoolLit(bool),
     Variant {
         enum_name: Option<String>,
+        enum_type_args: Vec<TypeExpr>,
         variant: String,
         binding: Option<String>,
     },
@@ -215,6 +242,7 @@ pub struct Expr {
 #[derive(Debug, Clone)]
 pub enum ExprKind {
     IntLit(i128),
+    FloatLit(f64),
     BoolLit(bool),
     StrLit(String),
     UnitLit,
@@ -234,11 +262,28 @@ pub enum ExprKind {
     },
     Call {
         callee: String,
+        type_args: Vec<TypeExpr>,
         args: Vec<Expr>,
+    },
+    /// Generic type associated call: `Vec::<i64>::new()`, `Option::<i64>::Some(42)`,
+    /// `Vec<i64>::new()`, `Vec::<i64>::convert::<bool>(x)`.
+    AssocCall {
+        type_name: String,
+        type_args: Vec<TypeExpr>,
+        member: String,
+        method_type_args: Vec<TypeExpr>,
+        args: Vec<Expr>,
+    },
+    /// Generic unit enum variant: `Option::<i64>::None`, `Option<i64>::None`.
+    EnumUnit {
+        enum_name: String,
+        type_args: Vec<TypeExpr>,
+        variant: String,
     },
     MethodCall {
         receiver: Box<Expr>,
         method: String,
+        type_args: Vec<TypeExpr>,
         args: Vec<Expr>,
     },
     Field {
@@ -261,6 +306,7 @@ pub enum ExprKind {
     },
     StructLit {
         name: String,
+        type_args: Vec<TypeExpr>,
         fields: Vec<(String, Expr, Span)>,
     },
     If {

@@ -29,6 +29,7 @@ pub fn render_certificate_json(
         .iter()
         .map(|f| f.trusted_assumptions.len())
         .sum();
+    let ffi_total: usize = report.functions.iter().map(|f| f.ffi_calls.len()).sum();
 
     let mut out = String::new();
     out.push_str("{\n");
@@ -63,7 +64,8 @@ pub fn render_certificate_json(
         "    \"div_checks_eliminated\": {},",
         report.total_div_eliminated
     );
-    let _ = writeln!(out, "    \"trusted_assumptions_count\": {trusted_total}");
+    let _ = writeln!(out, "    \"trusted_assumptions_count\": {trusted_total},");
+    let _ = writeln!(out, "    \"ffi_calls_count\": {ffi_total}");
     out.push_str("  },\n");
 
     if report.functions.is_empty() {
@@ -90,7 +92,7 @@ pub fn render_certificate_json(
                 func.div_checks_eliminated
             );
             if func.trusted_assumptions.is_empty() {
-                out.push_str("      \"trusted_assumptions\": []\n");
+                out.push_str("      \"trusted_assumptions\": [],\n");
             } else {
                 out.push_str("      \"trusted_assumptions\": [\n");
                 for (aidx, assume) in func.trusted_assumptions.iter().enumerate() {
@@ -100,6 +102,20 @@ pub fn render_certificate_json(
                         ""
                     };
                     let _ = writeln!(out, "        \"{}\"{comma}", escape_json_str(assume));
+                }
+                out.push_str("      ],\n");
+            }
+            if func.ffi_calls.is_empty() {
+                out.push_str("      \"ffi_calls\": []\n");
+            } else {
+                out.push_str("      \"ffi_calls\": [\n");
+                for (fidx, ffi) in func.ffi_calls.iter().enumerate() {
+                    let comma = if fidx + 1 < func.ffi_calls.len() {
+                        ","
+                    } else {
+                        ""
+                    };
+                    let _ = writeln!(out, "        \"{}\"{comma}", escape_json_str(ffi));
                 }
                 out.push_str("      ]\n");
             }

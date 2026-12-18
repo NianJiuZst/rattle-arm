@@ -2,6 +2,7 @@ pub mod ast;
 pub mod cert;
 pub mod codegen;
 pub mod fmt;
+pub mod generics;
 pub mod lexer;
 pub mod lsp;
 pub mod mir;
@@ -63,6 +64,7 @@ pub fn check_source_with_dir(
     unproved: bool,
 ) -> Result<(MirProgram, Option<VerificationReport>), Diagnostic> {
     let ast = module::resolve_program(source, base_dir)?;
+    let ast = generics::monomorphize(&ast)?;
     let mut mir = typeck::check_and_lower(&ast)?;
     let report = if unproved {
         None

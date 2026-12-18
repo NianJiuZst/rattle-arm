@@ -1,5 +1,6 @@
 pub mod aarch64;
 pub mod linker;
+pub mod runtime_c;
 pub mod x86_64;
 
 use crate::mir::CfgProgram;

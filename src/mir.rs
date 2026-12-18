@@ -4,19 +4,124 @@ use crate::ast::BinOp;
 use crate::span::Span;
 
 pub type FnId = usize;
+pub type ExternFnId = usize;
 pub type LocalId = usize;
 pub type StructId = usize;
 pub type EnumId = usize;
 pub type CheckId = usize;
 pub type BlockId = usize;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeapElemKind {
+    /// 1 byte, zero-extended on read (matches C `uint8_t*` and `str` bytes).
+    U8,
+    /// 4 bytes, sign-extended on read (matches C `int32_t*`).
+    I32,
+    /// 4 bytes, zero-extended on read (matches C `uint32_t*`).
+    U32,
+    /// `slots * 8` bytes, 8-byte word aligned.
+    Slots(usize),
+}
+
+impl HeapElemKind {
+    pub fn byte_size(self) -> usize {
+        match self {
+            HeapElemKind::U8 => 1,
+            HeapElemKind::I32 | HeapElemKind::U32 => 4,
+            HeapElemKind::Slots(n) => n * 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumKind {
+    I64,
+    I32,
+    Usize,
+    U32,
+    U8,
+    F64,
+    Bool,
+}
+
+impl NumKind {
+    pub fn from_ty(ty: &Ty) -> Option<Self> {
+        match ty {
+            Ty::I64 => Some(NumKind::I64),
+            Ty::I32 => Some(NumKind::I32),
+            Ty::Usize => Some(NumKind::Usize),
+            Ty::U32 => Some(NumKind::U32),
+            Ty::U8 => Some(NumKind::U8),
+            Ty::F64 => Some(NumKind::F64),
+            Ty::Bool => Some(NumKind::Bool),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CArgKind {
+    /// 64-bit integer, pointer, or bool (AAPCS64 `x0..x7`, SysV `rdi..r9`).
+    Int,
+    /// IEEE-754 double (AAPCS64 `d0..d7`, SysV `xmm0..xmm7`).
+    F64,
+}
+
+impl CArgKind {
+    pub fn from_ty(ty: &Ty) -> Option<Self> {
+        match ty {
+            Ty::F64 => Some(CArgKind::F64),
+            Ty::I64
+            | Ty::I32
+            | Ty::Usize
+            | Ty::U32
+            | Ty::U8
+            | Ty::Bool
+            | Ty::HeapPtr(_)
+            | Ty::Ref { .. } => Some(CArgKind::Int),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CRetKind {
+    Void,
+    Int,
+    I32,
+    U32,
+    U8,
+    Bool,
+    F64,
+}
+
+impl CRetKind {
+    pub fn from_ty(ty: &Ty) -> Option<Self> {
+        match ty {
+            Ty::Unit => Some(CRetKind::Void),
+            Ty::I64 | Ty::Usize | Ty::HeapPtr(_) | Ty::Ref { .. } => Some(CRetKind::Int),
+            Ty::I32 => Some(CRetKind::I32),
+            Ty::U32 => Some(CRetKind::U32),
+            Ty::U8 => Some(CRetKind::U8),
+            Ty::Bool => Some(CRetKind::Bool),
+            Ty::F64 => Some(CRetKind::F64),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
     I64,
+    I32,
     Usize,
+    U32,
+    U8,
+    F64,
     Bool,
     Unit,
     Str,
+    HeapPtr(Box<Ty>),
     Array(Box<Ty>, usize),
     SliceRef { elem: Box<Ty>, mutable: bool },
     Ref { inner: Box<Ty>, mutable: bool },
@@ -26,17 +131,51 @@ pub enum Ty {
 
 impl Ty {
     pub fn is_int(&self) -> bool {
-        matches!(self, Ty::I64 | Ty::Usize)
+        matches!(self, Ty::I64 | Ty::I32 | Ty::Usize | Ty::U32 | Ty::U8)
+    }
+
+    pub fn is_float(&self) -> bool {
+        matches!(self, Ty::F64)
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        self.is_int() || self.is_float()
     }
 
     pub fn is_signed(&self) -> bool {
-        matches!(self, Ty::I64)
+        matches!(self, Ty::I64 | Ty::I32)
+    }
+
+    pub fn int_bits(&self) -> Option<u8> {
+        match self {
+            Ty::U8 => Some(8),
+            Ty::I32 | Ty::U32 => Some(32),
+            Ty::I64 | Ty::Usize => Some(64),
+            _ => None,
+        }
+    }
+
+    pub fn heap_elem_kind(&self, structs: &[MirStruct], enums: &[MirEnum]) -> HeapElemKind {
+        match self {
+            Ty::U8 => HeapElemKind::U8,
+            Ty::I32 => HeapElemKind::I32,
+            Ty::U32 => HeapElemKind::U32,
+            _ => HeapElemKind::Slots(self.slots(structs, enums)),
+        }
     }
 
     pub fn slots(&self, structs: &[MirStruct], enums: &[MirEnum]) -> usize {
         match self {
             Ty::Unit => 0,
-            Ty::I64 | Ty::Usize | Ty::Bool | Ty::Ref { .. } => 1,
+            Ty::I64
+            | Ty::I32
+            | Ty::Usize
+            | Ty::U32
+            | Ty::U8
+            | Ty::F64
+            | Ty::Bool
+            | Ty::HeapPtr(_)
+            | Ty::Ref { .. } => 1,
             Ty::Str | Ty::SliceRef { .. } => 2,
             Ty::Array(elem, len) => elem.slots(structs, enums) * (*len),
             Ty::Struct(id) => structs[*id].total_slots,
@@ -47,10 +186,15 @@ impl Ty {
     pub fn display(&self, structs: &[MirStruct], enums: &[MirEnum]) -> String {
         match self {
             Ty::I64 => "i64".to_string(),
+            Ty::I32 => "i32".to_string(),
             Ty::Usize => "usize".to_string(),
+            Ty::U32 => "u32".to_string(),
+            Ty::U8 => "u8".to_string(),
+            Ty::F64 => "f64".to_string(),
             Ty::Bool => "bool".to_string(),
             Ty::Unit => "()".to_string(),
             Ty::Str => "str".to_string(),
+            Ty::HeapPtr(inner) => format!("HeapPtr<{}>", inner.display(structs, enums)),
             Ty::Array(e, n) => format!("[{}; {}]", e.display(structs, enums), n),
             Ty::SliceRef { elem, mutable } => {
                 if *mutable {
@@ -103,9 +247,24 @@ pub struct MirVariant {
 }
 
 #[derive(Debug, Clone)]
+pub struct MirExternFn {
+    pub id: ExternFnId,
+    pub name: String,
+    pub c_symbol: String,
+    pub params: Vec<(String, Ty)>,
+    pub ret_ty: Ty,
+    /// Contract expressions reference parameter `i` as `MirExprKind::Local(i)`
+    /// and the return value (in `ensures`) as `MirExprKind::ResultVal`.
+    pub requires: Vec<MirContract>,
+    pub ensures: Vec<MirContract>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct MirProgram {
     pub structs: Vec<MirStruct>,
     pub enums: Vec<MirEnum>,
+    pub extern_fns: Vec<MirExternFn>,
     pub functions: Vec<MirFn>,
     pub main_fn: Option<FnId>,
     pub test_fns: Vec<FnId>,
@@ -249,6 +408,8 @@ pub enum Builtin {
     PrintlnI64,
     PrintUsize,
     PrintlnUsize,
+    PrintF64,
+    PrintlnF64,
     PrintBool,
     PrintlnBool,
     PrintStr,
@@ -257,6 +418,7 @@ pub enum Builtin {
     AssertEqI64,
     AssertEqUsize,
     AssertEqBool,
+    AssertApproxF64,
 }
 
 #[derive(Debug, Clone)]
@@ -270,6 +432,7 @@ pub struct MirExpr {
 pub enum MirExprKind {
     IntLit(i64),
     UsizeLit(u64),
+    FloatLit(f64),
     BoolLit(bool),
     StrLit(String),
     Unit,
@@ -336,6 +499,44 @@ pub enum MirExprKind {
     Call {
         callee: FnId,
         args: Vec<MirExpr>,
+    },
+    ExternCall {
+        extern_id: ExternFnId,
+        args: Vec<MirExpr>,
+    },
+    HeapAlloc {
+        elem_ty: Ty,
+        count: Box<MirExpr>,
+    },
+    HeapRealloc {
+        ptr: Box<MirExpr>,
+        elem_ty: Ty,
+        new_count: Box<MirExpr>,
+    },
+    HeapFree {
+        ptr: Box<MirExpr>,
+    },
+    HeapRead {
+        ptr: Box<MirExpr>,
+        index: Box<MirExpr>,
+        elem_ty: Ty,
+    },
+    HeapWrite {
+        ptr: Box<MirExpr>,
+        index: Box<MirExpr>,
+        value: Box<MirExpr>,
+        elem_ty: Ty,
+    },
+    HeapNull {
+        elem_ty: Ty,
+    },
+    HeapIsNull {
+        ptr: Box<MirExpr>,
+    },
+    StrPtr(Box<MirExpr>),
+    StrFromRaw {
+        ptr: Box<MirExpr>,
+        len: Box<MirExpr>,
     },
     BuiltinCall {
         builtin: Builtin,
@@ -412,6 +613,10 @@ pub enum CfgInst {
         dst: SlotRef,
         val: u64,
     },
+    ConstF64 {
+        dst: SlotRef,
+        val_bits: u64,
+    },
     ConstBool {
         dst: SlotRef,
         val: bool,
@@ -437,6 +642,29 @@ pub enum CfgInst {
         dst: SlotRef,
         op: MirUnaryOp,
         src: SlotRef,
+    },
+    BinaryF64 {
+        dst: SlotRef,
+        op: BinOp,
+        lhs: SlotRef,
+        rhs: SlotRef,
+    },
+    UnaryF64 {
+        dst: SlotRef,
+        op: MirUnaryOp,
+        src: SlotRef,
+    },
+    Cast {
+        dst: SlotRef,
+        src: SlotRef,
+        from: NumKind,
+        to: NumKind,
+    },
+    NarrowInt {
+        dst: SlotRef,
+        src: SlotRef,
+        bits: u8,
+        signed: bool,
     },
     AddrOfSlot {
         dst: SlotRef,
@@ -504,6 +732,38 @@ pub enum CfgInst {
         args: Vec<(SlotRef, usize)>,
         ret_slots: usize,
     },
+    ExternCall {
+        dst: Option<SlotRef>,
+        c_sym: String,
+        args: Vec<(SlotRef, CArgKind)>,
+        ret_kind: CRetKind,
+    },
+    HeapAlloc {
+        dst: SlotRef,
+        count: SlotRef,
+        elem: HeapElemKind,
+    },
+    HeapRealloc {
+        dst: SlotRef,
+        ptr: SlotRef,
+        new_count: SlotRef,
+        elem: HeapElemKind,
+    },
+    HeapFree {
+        ptr: SlotRef,
+    },
+    HeapRead {
+        dst: SlotRef,
+        ptr: SlotRef,
+        index: SlotRef,
+        elem: HeapElemKind,
+    },
+    HeapWrite {
+        ptr: SlotRef,
+        index: SlotRef,
+        src: SlotRef,
+        elem: HeapElemKind,
+    },
     Builtin {
         builtin: Builtin,
         args: Vec<SlotRef>,
@@ -553,6 +813,14 @@ fn fmt_inst(inst: &CfgInst) -> String {
     match inst {
         CfgInst::ConstI64 { dst, val } => format!("s{} = const_i64 {}", dst.offset, val),
         CfgInst::ConstU64 { dst, val } => format!("s{} = const_u64 {}", dst.offset, val),
+        CfgInst::ConstF64 { dst, val_bits } => {
+            format!(
+                "s{} = const_f64 {} (0x{:016x})",
+                dst.offset,
+                f64::from_bits(*val_bits),
+                val_bits
+            )
+        }
         CfgInst::ConstBool { dst, val } => format!("s{} = const_bool {}", dst.offset, val),
         CfgInst::ConstStr { dst, str_id, len } => {
             format!("s{} = const_str #{} (len={})", dst.offset, str_id, len)
@@ -575,6 +843,34 @@ fn fmt_inst(inst: &CfgInst) -> String {
             if *signed { "signed" } else { "unsigned" }
         ),
         CfgInst::Unary { dst, op, src } => format!("s{} = {:?} s{}", dst.offset, op, src.offset),
+        CfgInst::BinaryF64 { dst, op, lhs, rhs } => {
+            format!(
+                "s{} = s{} {} s{} (f64)",
+                dst.offset,
+                lhs.offset,
+                op.as_str(),
+                rhs.offset
+            )
+        }
+        CfgInst::UnaryF64 { dst, op, src } => {
+            format!("s{} = {:?} s{} (f64)", dst.offset, op, src.offset)
+        }
+        CfgInst::Cast { dst, src, from, to } => format!(
+            "s{} = cast s{} ({:?} -> {:?})",
+            dst.offset, src.offset, from, to
+        ),
+        CfgInst::NarrowInt {
+            dst,
+            src,
+            bits,
+            signed,
+        } => format!(
+            "s{} = narrow_{}{} s{}",
+            dst.offset,
+            if *signed { "i" } else { "u" },
+            bits,
+            src.offset
+        ),
         CfgInst::AddrOfSlot { dst, slot } => format!("s{} = &s{}", dst.offset, slot.offset),
         CfgInst::PtrAddSlots {
             dst,
@@ -675,6 +971,62 @@ fn fmt_inst(inst: &CfgInst) -> String {
                 format!("call {}({})", callee_sym, arg_s.join(", "))
             }
         }
+        CfgInst::ExternCall {
+            dst,
+            c_sym,
+            args,
+            ret_kind,
+        } => {
+            let arg_s: Vec<String> = args
+                .iter()
+                .map(|(s, k)| format!("s{}({:?})", s.offset, k))
+                .collect();
+            if let Some(d) = dst {
+                format!(
+                    "s{} = extern_call {}({}) [ret={:?}]",
+                    d.offset,
+                    c_sym,
+                    arg_s.join(", "),
+                    ret_kind
+                )
+            } else {
+                format!("extern_call {}({})", c_sym, arg_s.join(", "))
+            }
+        }
+        CfgInst::HeapAlloc { dst, count, elem } => {
+            format!(
+                "s{} = heap_alloc(s{}, {:?})",
+                dst.offset, count.offset, elem
+            )
+        }
+        CfgInst::HeapRealloc {
+            dst,
+            ptr,
+            new_count,
+            elem,
+        } => format!(
+            "s{} = heap_realloc(s{}, s{}, {:?})",
+            dst.offset, ptr.offset, new_count.offset, elem
+        ),
+        CfgInst::HeapFree { ptr } => format!("heap_free(s{})", ptr.offset),
+        CfgInst::HeapRead {
+            dst,
+            ptr,
+            index,
+            elem,
+        } => format!(
+            "s{} = heap_read(s{}, s{}, {:?})",
+            dst.offset, ptr.offset, index.offset, elem
+        ),
+        CfgInst::HeapWrite {
+            ptr,
+            index,
+            src,
+            elem,
+        } => format!(
+            "heap_write(s{}, s{}, s{}, {:?})",
+            ptr.offset, index.offset, src.offset, elem
+        ),
         CfgInst::Builtin { builtin, args } => {
             let arg_s: Vec<String> = args.iter().map(|s| format!("s{}", s.offset)).collect();
             format!("builtin {:?}({})", builtin, arg_s.join(", "))
@@ -1278,6 +1630,14 @@ impl<'a> FnLowerer<'a> {
                 self.emit(CfgInst::ConstU64 { dst, val: *v });
                 (Some(dst), false)
             }
+            MirExprKind::FloatLit(v) => {
+                let dst = self.alloc_temp(1);
+                self.emit(CfgInst::ConstF64 {
+                    dst,
+                    val_bits: v.to_bits(),
+                });
+                (Some(dst), false)
+            }
             MirExprKind::BoolLit(v) => {
                 let dst = self.alloc_temp(1);
                 self.emit(CfgInst::ConstBool { dst, val: *v });
@@ -1371,6 +1731,16 @@ impl<'a> FnLowerer<'a> {
                 }
                 let l = l.expect("lhs");
                 let r = r.expect("rhs");
+                if lhs.ty.is_float() {
+                    let dst = self.alloc_temp(1);
+                    self.emit(CfgInst::BinaryF64 {
+                        dst,
+                        op: *op,
+                        lhs: l,
+                        rhs: r,
+                    });
+                    return (Some(dst), false);
+                }
                 if matches!(op, BinOp::Div | BinOp::Rem) && !*div_proved {
                     self.emit(CfgInst::DivZeroCheck {
                         divisor: r,
@@ -1385,6 +1755,16 @@ impl<'a> FnLowerer<'a> {
                     rhs: r,
                     signed: lhs.ty.is_signed(),
                 });
+                if let Some(bits) = expr.ty.int_bits()
+                    && bits < 64
+                {
+                    self.emit(CfgInst::NarrowInt {
+                        dst,
+                        src: dst,
+                        bits,
+                        signed: expr.ty.is_signed(),
+                    });
+                }
                 (Some(dst), false)
             }
             MirExprKind::Unary { op, expr: inner } => {
@@ -1392,15 +1772,51 @@ impl<'a> FnLowerer<'a> {
                 if term {
                     return (None, true);
                 }
+                let src = s.expect("unary operand");
                 let dst = self.alloc_temp(1);
-                self.emit(CfgInst::Unary {
-                    dst,
-                    op: *op,
-                    src: s.expect("unary operand"),
-                });
+                if expr.ty.is_float() {
+                    self.emit(CfgInst::UnaryF64 { dst, op: *op, src });
+                } else {
+                    self.emit(CfgInst::Unary { dst, op: *op, src });
+                    if let Some(bits) = expr.ty.int_bits()
+                        && bits < 64
+                    {
+                        self.emit(CfgInst::NarrowInt {
+                            dst,
+                            src: dst,
+                            bits,
+                            signed: expr.ty.is_signed(),
+                        });
+                    }
+                }
                 (Some(dst), false)
             }
-            MirExprKind::Cast { expr: inner, .. } => self.lower_expr(inner),
+            MirExprKind::Cast {
+                expr: inner,
+                from,
+                to,
+            } => {
+                if from == to {
+                    return self.lower_expr(inner);
+                }
+                let (s, term) = self.lower_expr(inner);
+                if term {
+                    return (None, true);
+                }
+                let src = s.expect("cast operand");
+                if let (Some(fk), Some(tk)) = (NumKind::from_ty(from), NumKind::from_ty(to)) {
+                    let dst = self.alloc_temp(1);
+                    self.emit(CfgInst::Cast {
+                        dst,
+                        src,
+                        from: fk,
+                        to: tk,
+                    });
+                    (Some(dst), false)
+                } else {
+                    (Some(src), false)
+                }
+            }
             MirExprKind::Deref(inner) => {
                 let (ptr, term) = self.lower_expr(inner);
                 if term {
@@ -1750,6 +2166,187 @@ impl<'a> FnLowerer<'a> {
                 });
                 (dst, false)
             }
+            MirExprKind::ExternCall { extern_id, args } => {
+                let mut arg_items = Vec::with_capacity(args.len());
+                for arg in args {
+                    let (aslot, term) = self.lower_expr(arg);
+                    if term {
+                        return (None, true);
+                    }
+                    let kind = CArgKind::from_ty(&arg.ty).expect("FFI-safe extern arg");
+                    arg_items.push((aslot.expect("extern arg"), kind));
+                }
+                let ext = &self.program.extern_fns[*extern_id];
+                let ret_kind = CRetKind::from_ty(&ext.ret_ty).expect("FFI-safe extern ret");
+                let dst = if ret_kind != CRetKind::Void {
+                    Some(self.alloc_temp(1))
+                } else {
+                    None
+                };
+                self.emit(CfgInst::ExternCall {
+                    dst,
+                    c_sym: ext.c_symbol.clone(),
+                    args: arg_items,
+                    ret_kind,
+                });
+                (dst, false)
+            }
+            MirExprKind::HeapAlloc { elem_ty, count } => {
+                let (cnt, term) = self.lower_expr(count);
+                if term {
+                    return (None, true);
+                }
+                let elem = elem_ty.heap_elem_kind(&self.program.structs, &self.program.enums);
+                let dst = self.alloc_temp(1);
+                self.emit(CfgInst::HeapAlloc {
+                    dst,
+                    count: cnt.expect("heap_alloc count"),
+                    elem,
+                });
+                (Some(dst), false)
+            }
+            MirExprKind::HeapRealloc {
+                ptr,
+                elem_ty,
+                new_count,
+            } => {
+                let (p, term1) = self.lower_expr(ptr);
+                if term1 {
+                    return (None, true);
+                }
+                let (cnt, term2) = self.lower_expr(new_count);
+                if term2 {
+                    return (None, true);
+                }
+                let elem = elem_ty.heap_elem_kind(&self.program.structs, &self.program.enums);
+                let dst = self.alloc_temp(1);
+                self.emit(CfgInst::HeapRealloc {
+                    dst,
+                    ptr: p.expect("heap_realloc ptr"),
+                    new_count: cnt.expect("heap_realloc count"),
+                    elem,
+                });
+                (Some(dst), false)
+            }
+            MirExprKind::HeapFree { ptr } => {
+                let (p, term) = self.lower_expr(ptr);
+                if term {
+                    return (None, true);
+                }
+                self.emit(CfgInst::HeapFree {
+                    ptr: p.expect("heap_free ptr"),
+                });
+                (None, false)
+            }
+            MirExprKind::HeapRead {
+                ptr,
+                index,
+                elem_ty,
+            } => {
+                let (p, term1) = self.lower_expr(ptr);
+                if term1 {
+                    return (None, true);
+                }
+                let (idx, term2) = self.lower_expr(index);
+                if term2 {
+                    return (None, true);
+                }
+                let slots = self.slots_of(elem_ty);
+                if slots == 0 {
+                    return (None, false);
+                }
+                let elem = elem_ty.heap_elem_kind(&self.program.structs, &self.program.enums);
+                let dst = self.alloc_temp(slots);
+                self.emit(CfgInst::HeapRead {
+                    dst,
+                    ptr: p.expect("heap_read ptr"),
+                    index: idx.expect("heap_read index"),
+                    elem,
+                });
+                (Some(dst), false)
+            }
+            MirExprKind::HeapWrite {
+                ptr,
+                index,
+                value,
+                elem_ty,
+            } => {
+                let (p, term1) = self.lower_expr(ptr);
+                if term1 {
+                    return (None, true);
+                }
+                let (idx, term2) = self.lower_expr(index);
+                if term2 {
+                    return (None, true);
+                }
+                let (val, term3) = self.lower_expr(value);
+                if term3 {
+                    return (None, true);
+                }
+                let slots = self.slots_of(elem_ty);
+                if slots == 0 {
+                    return (None, false);
+                }
+                let elem = elem_ty.heap_elem_kind(&self.program.structs, &self.program.enums);
+                self.emit(CfgInst::HeapWrite {
+                    ptr: p.expect("heap_write ptr"),
+                    index: idx.expect("heap_write index"),
+                    src: val.expect("heap_write value"),
+                    elem,
+                });
+                (None, false)
+            }
+            MirExprKind::HeapNull { .. } => {
+                let dst = self.alloc_temp(1);
+                self.emit(CfgInst::ConstU64 { dst, val: 0 });
+                (Some(dst), false)
+            }
+            MirExprKind::HeapIsNull { ptr } => {
+                let (p, term) = self.lower_expr(ptr);
+                if term {
+                    return (None, true);
+                }
+                let zero = self.alloc_temp(1);
+                self.emit(CfgInst::ConstU64 { dst: zero, val: 0 });
+                let dst = self.alloc_temp(1);
+                self.emit(CfgInst::Binary {
+                    dst,
+                    op: BinOp::Eq,
+                    lhs: p.expect("heap_is_null ptr"),
+                    rhs: zero,
+                    signed: false,
+                });
+                (Some(dst), false)
+            }
+            MirExprKind::StrPtr(s) => {
+                let (slice, term) = self.lower_expr(s);
+                if term {
+                    return (None, true);
+                }
+                let dst = self.alloc_temp(1);
+                self.emit(CfgInst::SlicePtr {
+                    dst,
+                    slice: slice.expect("str_ptr arg"),
+                });
+                (Some(dst), false)
+            }
+            MirExprKind::StrFromRaw { ptr, len } => {
+                let (p, term1) = self.lower_expr(ptr);
+                if term1 {
+                    return (None, true);
+                }
+                let (l, term2) = self.lower_expr(len);
+                if term2 {
+                    return (None, true);
+                }
+                let dst = self.alloc_temp(2);
+                self.emit(CfgInst::MakeSlice {
+                    dst,
+                    ptr: p.expect("str_from_raw ptr"),
+                    len: l.expect("str_from_raw len"),
+                });
+                (Some(dst), false)
+            }
             MirExprKind::BuiltinCall { builtin, args } => {
                 let mut arg_slots = Vec::with_capacity(args.len());
                 for arg in args {
@@ -1777,6 +2374,48 @@ impl<'a> FnLowerer<'a> {
                         });
                         self.emit(CfgInst::AssertTrap {
                             cond: eq,
+                            line: self.line_of(expr.span),
+                        });
+                    }
+                    Builtin::AssertApproxF64 => {
+                        let diff1 = self.alloc_temp(1);
+                        let ok1 = self.alloc_temp(1);
+                        let diff2 = self.alloc_temp(1);
+                        let ok2 = self.alloc_temp(1);
+                        let ok = self.alloc_temp(1);
+                        self.emit(CfgInst::BinaryF64 {
+                            dst: diff1,
+                            op: BinOp::Sub,
+                            lhs: arg_slots[0],
+                            rhs: arg_slots[1],
+                        });
+                        self.emit(CfgInst::BinaryF64 {
+                            dst: ok1,
+                            op: BinOp::Le,
+                            lhs: diff1,
+                            rhs: arg_slots[2],
+                        });
+                        self.emit(CfgInst::BinaryF64 {
+                            dst: diff2,
+                            op: BinOp::Sub,
+                            lhs: arg_slots[1],
+                            rhs: arg_slots[0],
+                        });
+                        self.emit(CfgInst::BinaryF64 {
+                            dst: ok2,
+                            op: BinOp::Le,
+                            lhs: diff2,
+                            rhs: arg_slots[2],
+                        });
+                        self.emit(CfgInst::Binary {
+                            dst: ok,
+                            op: BinOp::BitAnd,
+                            lhs: ok1,
+                            rhs: ok2,
+                            signed: false,
+                        });
+                        self.emit(CfgInst::AssertTrap {
+                            cond: ok,
                             line: self.line_of(expr.span),
                         });
                     }

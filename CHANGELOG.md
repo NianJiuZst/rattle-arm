@@ -2,6 +2,40 @@
 
 All notable changes to **Rattle-ARM (`rattlec`)** are documented in this file.
 
+## [0.3.0] - 2026-12-19
+
+### Added
+- **Generics & AST Monomorphization (`src/generics.rs`)**:
+  - Parameterized `struct`, `enum`, `impl`, and `fn` definitions with turbofish syntax (`Type::<T>::method`, `fn::<T>(...)`).
+  - Demand-driven fixed-point worklist monomorphization pass wired between module resolution and type checking (`module::resolve_program` -> `generics::monomorphize` -> `typeck::check_and_lower`), with deterministic symbol mangling (e.g., `Option__i64`, `Pair__i64__bool`) and recursion/instantiation bounds (`MAX_INSTANTIATIONS = 2048`, `MAX_TYPE_DEPTH = 32`).
+  - Preserves built-in `HeapPtr<T>` and generic heap intrinsics for type checking and packed lowering.
+- **Sized Integer Widths & Hardware IEEE-754 `f64`**:
+  - Added `u8`, `i32`, and `u32` alongside `i64` and `usize` across lexer, parser, `const` evaluation, type checker, MIR (`NumKind`, `NarrowInt`, `Cast`), verifier width invariants, and ARM64/x86-64 backends.
+  - Added hardware IEEE-754 `f64` type, decimal and scientific-notation float literals, arithmetic/comparison/negation/cast instructions (`ConstF64`, `BinaryF64`, `UnaryF64`, full-range `u64 <-> f64` conversions on x86-64, NaN-aware `ucomisd`/`fcmp`), plus `print_f64`, `println_f64`, and `assert_approx_f64(a, b, eps)` builtins.
+  - Verifier enforces non-negative (`>= 0`) proof obligations for signed-to-unsigned casts (`i64`/`i32` -> `usize`/`u32`/`u8`) and skips integer division-by-zero checks on `f64`.
+- **Heap Containers & Full POSIX Systems Standard Library (11 Modules in `src/stdlib.rs`)**:
+  - Added `HeapPtr<T>` and `unsafe` intrinsics: `heap_alloc::<T>`, `heap_realloc::<T>`, `heap_free::<T>`, `heap_read::<T>`, `heap_write::<T>`, `heap_null::<T>`, `heap_is_null::<T>`, `str_ptr`, and `str_from_raw`, backed by packed `HeapElemKind` (`U8` 1B, `I32`/`U32` 4B, `Slots(n)` `n*8`B).
+  - `std::option`: added generic `Option<T>` (`is_some`, `is_none`, `unwrap_or`) and `Result<T, E>` (`is_ok`, `is_err`, `unwrap_or`) while keeping `OptionI64` and `OptionUsize` intact.
+  - `std::vec`: generic `Vec<T>` (`new`, `with_capacity`, `len`, `cap`, `is_empty`, `push`, `pop`, `at`, `set`, `clear`, `free`).
+  - `std::string`: growable UTF-8 `String` (`new`, `with_capacity`, `from_raw_parts`, `from_str`, `len`, `is_empty`, `push_byte`, `push_str`, `push_i64`, `byte_at`, `as_str`, `eq_str`, `hash`, `clear`, `free`).
+  - `std::map`: open-addressing `HashMapI64<V>` (bijective SplitMix64 hash handling `i64::MIN`) and `StrMap<V>` (owned `String` keys via FNV-1a), both with tombstone reuse and rehashing.
+  - `std::env`: `args_count`, `arg_at`, `get_var` (distinguishes unset vs. empty values), wired to C `(argc, argv)` via `__rt_init_args` in `emit_c_main` on all 4 targets.
+  - `std::io`: `eprint_str`, `eprintln_str`, `read_line`.
+  - `std::fs`: `write_string`, `read_to_string`, `exists`, `remove_file`.
+  - `std::net`: IPv4 TCP `TcpListener` (`bind`, `local_port`, `accept`, idempotent `close`) and `TcpStream` (`connect`, `write_str`, `read_string`, idempotent `close`).
+- **`extern "C"` FFI Interoperability & Transparent Auditing**:
+  - `extern "C" { ... }` blocks with C ABI parameter/return validation (`CArgKind`, `CRetKind`), `requires`/`ensures` contracts (`result`, `old(...)`), and mandatory `unsafe { ... }` call sites.
+  - Symmetric AAPCS64 (`x0..x7` / `d0..d7`) and SysV AMD64 (`%rdi..%r9` / `%xmm0..%xmm7`, `%eax = used_xmm`) calling conventions with 16-byte stack alignment, stack overflow args, and proper return sign/zero extension (including `_Bool`).
+  - Embedded minimal C99 POSIX runtime (`src/codegen/runtime_c.rs`, linked via `clang -std=c99` with `SO_NOSIGPIPE`/`MSG_NOSIGNAL` and exit code `104` on OOM).
+  - Records deduplicated `ffi_calls` per function in `VerificationReport`, LSP hover diagnostics, and JSON verification certificates (`summary.ffi_calls_count` and per-function `ffi_calls` in `src/cert.rs`).
+- **Scope-Aware Borrow & Dangling-Reference Checker (`src/typeck.rs`)**:
+  - Rejects returning references or slices to local variables (through `return`, tail expressions, `let` aliases, `if`, `match`, or blocks) while allowing reborrowing/subslicing input parameters.
+  - Tracks lexical `let r = &x;` / `let r = &mut x;` borrows per scope depth, prevents conflicting aliasing and mutations while borrowed, and releases borrows on scope exit or rebinding.
+- **Examples & Toolchain**:
+  - Added flagship showcase `examples/systems_demo.rt` demonstrating generics, `f64`, narrow integer widths, `Vec<T>`, `String`, `HashMapI64<V>`, `StrMap<V>`, `extern "C"`, `std::fs`, and loopback `std::net`.
+  - Updated `src/opt.rs` to safely handle `ConstF64`, `Cast`, `NarrowInt`, `Heap*`, and side-effecting `ExternCall` instructions.
+  - Updated `src/lsp.rs` with `Item::ExternBlock` hover/document symbols and `FFI calls (extern "C")` counts.
+
 ## [0.2.0] - 2026-12-19
 
 ### Added

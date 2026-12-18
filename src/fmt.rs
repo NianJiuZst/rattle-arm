@@ -33,7 +33,7 @@ pub fn format_source(source: &str) -> Result<String, Diagnostic> {
 /// Formats a function signature and its contracts (without body), used by LSP hover.
 pub(crate) fn format_fn_header(func: &FnDef, impl_target: Option<&str>) -> String {
     let mut f = Formatter::new();
-    f.format_fn_signature_and_contracts(func, impl_target, 0);
+    f.format_fn_signature_and_contracts(func, impl_target.map(|t| (t, None)), 0);
     f.out
 }
 
@@ -134,7 +134,78 @@ impl Formatter {
             Item::Enum(e) => self.format_enum(e, indent),
             Item::Impl(imp) => self.format_impl(imp, indent),
             Item::Function(f) => self.format_fn(f, None, indent),
+            Item::ExternBlock(eb) => self.format_extern_block(eb, indent),
         }
+    }
+
+    fn format_type_params(&mut self, params: &[String]) {
+        if params.is_empty() {
+            return;
+        }
+        self.out.push('<');
+        for (i, p) in params.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            self.out.push_str(p);
+        }
+        self.out.push('>');
+    }
+
+    fn format_type_args(&mut self, args: &[TypeExpr]) {
+        if args.is_empty() {
+            return;
+        }
+        self.out.push('<');
+        for (i, arg) in args.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            self.format_type(arg);
+        }
+        self.out.push('>');
+    }
+
+    fn format_extern_block(&mut self, eb: &ExternBlock, indent: usize) {
+        self.write_indent(indent);
+        self.out.push_str("extern ");
+        self.format_str_lit(&eb.abi);
+        if eb.fns.is_empty() {
+            self.out.push_str(" {}");
+            return;
+        }
+        self.out.push_str(" {\n");
+        for (i, func) in eb.fns.iter().enumerate() {
+            if i > 0 && (has_contracts(&eb.fns[i - 1].contracts) || has_contracts(&func.contracts))
+            {
+                self.out.push('\n');
+            }
+            self.format_extern_fn(func, indent + 1);
+            self.out.push('\n');
+        }
+        self.write_indent(indent);
+        self.out.push('}');
+    }
+
+    fn format_extern_fn(&mut self, func: &ExternFnDecl, indent: usize) {
+        self.write_indent(indent);
+        if func.is_pub {
+            self.out.push_str("pub ");
+        }
+        let _ = write!(self.out, "fn {}(", func.name);
+        for (i, param) in func.params.iter().enumerate() {
+            if i > 0 {
+                self.out.push_str(", ");
+            }
+            self.format_param(param, false, None);
+        }
+        self.out.push(')');
+        if let Some(ret_ty) = &func.ret_ty {
+            self.out.push_str(" -> ");
+            self.format_type(ret_ty);
+        }
+        self.format_contracts(&func.contracts, indent);
+        self.out.push(';');
     }
 
     fn format_mod(&mut self, m: &ModDecl, indent: usize) {
@@ -183,6 +254,7 @@ impl Formatter {
             self.out.push_str("pub ");
         }
         let _ = write!(self.out, "struct {}", s.name);
+        self.format_type_params(&s.type_params);
         if s.fields.is_empty() {
             self.out.push_str(" {}");
             return;
@@ -207,6 +279,7 @@ impl Formatter {
             self.out.push_str("pub ");
         }
         let _ = write!(self.out, "enum {}", e.name);
+        self.format_type_params(&e.type_params);
         if e.variants.is_empty() {
             self.out.push_str(" {}");
             return;
@@ -228,7 +301,10 @@ impl Formatter {
 
     fn format_impl(&mut self, imp: &ImplBlock, indent: usize) {
         self.write_indent(indent);
-        let _ = write!(self.out, "impl {}", imp.target);
+        self.out.push_str("impl");
+        self.format_type_params(&imp.type_params);
+        let _ = write!(self.out, " {}", imp.target);
+        self.format_type_args(&imp.type_args);
         if imp.methods.is_empty() {
             self.out.push_str(" {}");
             return;
@@ -238,16 +314,25 @@ impl Formatter {
             if i > 0 {
                 self.out.push('\n');
             }
-            self.format_fn(method, Some(&imp.target), indent + 1);
+            self.format_fn(
+                method,
+                Some((&imp.target, Some(&imp.type_args))),
+                indent + 1,
+            );
             self.out.push('\n');
         }
         self.write_indent(indent);
         self.out.push('}');
     }
 
-    fn format_fn(&mut self, func: &FnDef, impl_target: Option<&str>, indent: usize) {
-        let has_contracts = self.format_fn_signature_and_contracts(func, impl_target, indent);
-        if has_contracts {
+    fn format_fn(
+        &mut self,
+        func: &FnDef,
+        impl_target: Option<(&str, Option<&[TypeExpr]>)>,
+        indent: usize,
+    ) {
+        let has_c = self.format_fn_signature_and_contracts(func, impl_target, indent);
+        if has_c {
             self.out.push('\n');
             self.write_indent(indent);
         } else {
@@ -259,7 +344,7 @@ impl Formatter {
     fn format_fn_signature_and_contracts(
         &mut self,
         func: &FnDef,
-        impl_target: Option<&str>,
+        impl_target: Option<(&str, Option<&[TypeExpr]>)>,
         indent: usize,
     ) -> bool {
         if func.is_total {
@@ -274,7 +359,9 @@ impl Formatter {
         if func.is_pub {
             self.out.push_str("pub ");
         }
-        let _ = write!(self.out, "fn {}(", func.name);
+        let _ = write!(self.out, "fn {}", func.name);
+        self.format_type_params(&func.type_params);
+        self.out.push('(');
         for (i, param) in func.params.iter().enumerate() {
             if i > 0 {
                 self.out.push_str(", ");
@@ -287,42 +374,55 @@ impl Formatter {
             self.format_type(ret_ty);
         }
 
-        let has_contracts = !func.contracts.requires.is_empty()
-            || !func.contracts.ensures.is_empty()
-            || !func.contracts.decreases.is_empty();
-        for clause in &func.contracts.requires {
+        self.format_contracts(&func.contracts, indent);
+        has_contracts(&func.contracts)
+    }
+
+    fn format_contracts(&mut self, contracts: &FnContracts, indent: usize) {
+        for clause in &contracts.requires {
             self.out.push('\n');
             self.write_indent(indent + 1);
             self.out.push_str("requires { ");
             self.format_expr(&clause.expr, indent + 1, false);
             self.out.push_str(" }");
         }
-        for clause in &func.contracts.ensures {
+        for clause in &contracts.ensures {
             self.out.push('\n');
             self.write_indent(indent + 1);
             self.out.push_str("ensures { ");
             self.format_expr(&clause.expr, indent + 1, false);
             self.out.push_str(" }");
         }
-        for clause in &func.contracts.decreases {
+        for clause in &contracts.decreases {
             self.out.push('\n');
             self.write_indent(indent + 1);
             self.out.push_str("decreases { ");
             self.format_expr(&clause.expr, indent + 1, false);
             self.out.push_str(" }");
         }
-        has_contracts
     }
 
-    fn format_param(&mut self, param: &Param, is_first: bool, impl_target: Option<&str>) {
+    fn format_param(
+        &mut self,
+        param: &Param,
+        is_first: bool,
+        impl_target: Option<(&str, Option<&[TypeExpr]>)>,
+    ) {
         if is_first
             && !param.mutable
             && param.name == "self"
-            && let Some(target) = impl_target
+            && let Some((target, target_args)) = impl_target
         {
+            let matches_target = |ty: &TypeExpr| match &ty.kind {
+                TypeExprKind::Named(n) => n == target && target_args.is_none_or(|a| a.is_empty()),
+                TypeExprKind::Generic(n, args) => {
+                    n == target
+                        && target_args.is_none_or(|expected| type_expr_slice_eq(args, expected))
+                }
+                _ => false,
+            };
             match &param.ty.kind {
-                TypeExprKind::Ref { inner, mutable } if matches!(&inner.kind, TypeExprKind::Named(n) if n == target) =>
-                {
+                TypeExprKind::Ref { inner, mutable } if matches_target(inner) => {
                     if *mutable {
                         self.out.push_str("&mut self");
                     } else {
@@ -330,7 +430,7 @@ impl Formatter {
                     }
                     return;
                 }
-                TypeExprKind::Named(n) if n == target => {
+                _ if matches_target(&param.ty) => {
                     self.out.push_str("self");
                     return;
                 }
@@ -347,6 +447,10 @@ impl Formatter {
     fn format_type(&mut self, ty: &TypeExpr) {
         match &ty.kind {
             TypeExprKind::Named(name) => self.out.push_str(name),
+            TypeExprKind::Generic(name, args) => {
+                self.out.push_str(name);
+                self.format_type_args(args);
+            }
             TypeExprKind::Unit => self.out.push_str("()"),
             TypeExprKind::Array(elem, len) => {
                 self.out.push('[');
@@ -549,6 +653,13 @@ impl Formatter {
             ExprKind::IntLit(v) => {
                 let _ = write!(self.out, "{v}");
             }
+            ExprKind::FloatLit(v) => {
+                let s = format!("{v}");
+                self.out.push_str(&s);
+                if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                    self.out.push_str(".0");
+                }
+            }
             ExprKind::BoolLit(b) => self.out.push_str(if *b { "true" } else { "false" }),
             ExprKind::StrLit(s) => self.format_str_lit(s),
             ExprKind::UnitLit => self.out.push_str("()"),
@@ -636,8 +747,16 @@ impl Formatter {
                 self.out.push_str(" as ");
                 self.format_type(ty);
             }
-            ExprKind::Call { callee, args } => {
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => {
                 self.out.push_str(callee);
+                if !type_args.is_empty() {
+                    self.out.push_str("::");
+                    self.format_type_args(type_args);
+                }
                 self.out.push('(');
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 {
@@ -647,13 +766,57 @@ impl Formatter {
                 }
                 self.out.push(')');
             }
+            ExprKind::AssocCall {
+                type_name,
+                type_args,
+                member,
+                method_type_args,
+                args,
+            } => {
+                self.out.push_str(type_name);
+                if !type_args.is_empty() {
+                    self.out.push_str("::");
+                    self.format_type_args(type_args);
+                }
+                let _ = write!(self.out, "::{member}");
+                if !method_type_args.is_empty() {
+                    self.out.push_str("::");
+                    self.format_type_args(method_type_args);
+                }
+                self.out.push('(');
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.format_expr(arg, indent, false);
+                }
+                self.out.push(')');
+            }
+            ExprKind::EnumUnit {
+                enum_name,
+                type_args,
+                variant,
+            } => {
+                self.out.push_str(enum_name);
+                if !type_args.is_empty() {
+                    self.out.push_str("::");
+                    self.format_type_args(type_args);
+                }
+                let _ = write!(self.out, "::{variant}");
+            }
             ExprKind::MethodCall {
                 receiver,
                 method,
+                type_args,
                 args,
             } => {
                 self.format_postfix_base(receiver, indent);
-                let _ = write!(self.out, ".{method}(");
+                let _ = write!(self.out, ".{method}");
+                if !type_args.is_empty() {
+                    self.out.push_str("::");
+                    self.format_type_args(type_args);
+                }
+                self.out.push('(');
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 {
                         self.out.push_str(", ");
@@ -701,8 +864,16 @@ impl Formatter {
                 self.format_array_len(count);
                 self.out.push(']');
             }
-            ExprKind::StructLit { name, fields } => {
+            ExprKind::StructLit {
+                name,
+                type_args,
+                fields,
+            } => {
                 self.out.push_str(name);
+                if !type_args.is_empty() {
+                    self.out.push_str("::");
+                    self.format_type_args(type_args);
+                }
                 if fields.is_empty() {
                     self.out.push_str(" {}");
                     return;
@@ -822,11 +993,17 @@ impl Formatter {
             PatternKind::BoolLit(b) => self.out.push_str(if *b { "true" } else { "false" }),
             PatternKind::Variant {
                 enum_name,
+                enum_type_args,
                 variant,
                 binding,
             } => {
                 if let Some(en) = enum_name {
-                    let _ = write!(self.out, "{en}::");
+                    self.out.push_str(en);
+                    if !enum_type_args.is_empty() {
+                        self.out.push_str("::");
+                        self.format_type_args(enum_type_args);
+                    }
+                    self.out.push_str("::");
                 }
                 self.out.push_str(variant);
                 if let Some(b) = binding {
@@ -851,6 +1028,55 @@ impl Formatter {
         }
         self.out.push('"');
     }
+}
+
+fn has_contracts(contracts: &FnContracts) -> bool {
+    !contracts.requires.is_empty()
+        || !contracts.ensures.is_empty()
+        || !contracts.decreases.is_empty()
+}
+
+fn type_expr_eq(a: &TypeExpr, b: &TypeExpr) -> bool {
+    match (&a.kind, &b.kind) {
+        (TypeExprKind::Unit, TypeExprKind::Unit) => true,
+        (TypeExprKind::Named(x), TypeExprKind::Named(y)) => x == y,
+        (TypeExprKind::Generic(xn, xa), TypeExprKind::Generic(yn, ya)) => {
+            xn == yn && type_expr_slice_eq(xa, ya)
+        }
+        (TypeExprKind::Array(ae, al), TypeExprKind::Array(be, bl)) => {
+            let len_eq = match (al, bl) {
+                (ArrayLen::Lit(x), ArrayLen::Lit(y)) => x == y,
+                (ArrayLen::Const(x), ArrayLen::Const(y)) => x == y,
+                _ => false,
+            };
+            len_eq && type_expr_eq(ae, be)
+        }
+        (
+            TypeExprKind::Ref {
+                inner: a,
+                mutable: am,
+            },
+            TypeExprKind::Ref {
+                inner: b,
+                mutable: bm,
+            },
+        ) => am == bm && type_expr_eq(a, b),
+        (
+            TypeExprKind::SliceRef {
+                elem: a,
+                mutable: am,
+            },
+            TypeExprKind::SliceRef {
+                elem: b,
+                mutable: bm,
+            },
+        ) => am == bm && type_expr_eq(a, b),
+        _ => false,
+    }
+}
+
+fn type_expr_slice_eq(a: &[TypeExpr], b: &[TypeExpr]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| type_expr_eq(x, y))
 }
 
 const CAST_BP: u8 = 17;

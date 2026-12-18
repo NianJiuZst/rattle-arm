@@ -11,6 +11,7 @@ pub enum TokenKind {
     Struct,
     Enum,
     Impl,
+    Extern,
     Let,
     Mut,
     If,
@@ -38,6 +39,7 @@ pub enum TokenKind {
     // Literals & identifiers
     Ident(String),
     Int(i128),
+    Float(String),
     Str(String),
 
     // Punctuation
@@ -237,6 +239,65 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                     "invalid integer literal",
                 ));
             }
+            if radix == 10 {
+                let mut is_float = false;
+                let mut float_str = digits.clone();
+
+                if pos + 1 < bytes.len() && bytes[pos] == b'.' && bytes[pos + 1].is_ascii_digit() {
+                    is_float = true;
+                    float_str.push('.');
+                    pos += 1;
+                    while pos < bytes.len() {
+                        let c = bytes[pos];
+                        if c == b'_' {
+                            pos += 1;
+                        } else if c.is_ascii_digit() {
+                            float_str.push(c as char);
+                            pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+
+                if pos < bytes.len() && (bytes[pos] == b'e' || bytes[pos] == b'E') {
+                    is_float = true;
+                    float_str.push(bytes[pos] as char);
+                    pos += 1;
+                    if pos < bytes.len() && (bytes[pos] == b'+' || bytes[pos] == b'-') {
+                        float_str.push(bytes[pos] as char);
+                        pos += 1;
+                    }
+                    let mut exp_digits = 0usize;
+                    while pos < bytes.len() {
+                        let c = bytes[pos];
+                        if c == b'_' {
+                            pos += 1;
+                        } else if c.is_ascii_digit() {
+                            float_str.push(c as char);
+                            exp_digits += 1;
+                            pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if exp_digits == 0 {
+                        return Err(Diagnostic::new(
+                            DiagStage::Lexer,
+                            Some(Span::new(start, pos)),
+                            "invalid float literal: expected exponent digits",
+                        ));
+                    }
+                }
+
+                if is_float {
+                    tokens.push(Token {
+                        kind: TokenKind::Float(float_str),
+                        span: Span::new(start, pos),
+                    });
+                    continue;
+                }
+            }
             let value = i128::from_str_radix(&digits, radix).map_err(|_| {
                 Diagnostic::new(
                     DiagStage::Lexer,
@@ -267,6 +328,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Diagnostic> {
                 "struct" => TokenKind::Struct,
                 "enum" => TokenKind::Enum,
                 "impl" => TokenKind::Impl,
+                "extern" => TokenKind::Extern,
                 "let" => TokenKind::Let,
                 "mut" => TokenKind::Mut,
                 "if" => TokenKind::If,

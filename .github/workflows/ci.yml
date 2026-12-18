@@ -34,6 +34,7 @@ jobs:
           cargo run -- run --verbose -O examples/binary_search.rt
           cargo run -- run --verbose -O examples/stats_slice.rt
           cargo run -- run --verbose -O examples/fib_total.rt
+          cargo run -- run --verbose -O examples/systems_demo.rt
 
       - name: Verify, test, and run multi-file package example
         run: |

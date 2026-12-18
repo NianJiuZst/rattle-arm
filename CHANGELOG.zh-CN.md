@@ -2,6 +2,40 @@
 
 本文档记录 **Rattle-ARM (`rattlec`)** 的所有重要变更。
 
+## [0.3.0] - 2026-12-19
+
+### 新增
+- **泛型与 AST 单态化（`src/generics.rs`）**：
+  - 支持泛型 `struct`、`enum`、`impl` 与 `fn` 定义及 turbofish 语法（`Type::<T>::method`、`fn::<T>(...)`）。
+  - 在模块解析与类型检查之间接入按需不动点工作表驱动的单态化 Pass（`module::resolve_program` -> `generics::monomorphize` -> `typeck::check_and_lower`），生成确定性修饰符号（如 `Option__i64`、`Pair__i64__bool`），并设置实例化上限与深度保护（`MAX_INSTANTIATIONS = 2048`、`MAX_TYPE_DEPTH = 32`）。
+  - 保留内建参数化指针 `HeapPtr<T>` 与泛型堆内建函数供类型检查和紧凑布局降级使用。
+- **定宽整数与硬件 IEEE-754 `f64`**：
+  - 在词法/语法分析、`const` 求值、类型检查、MIR（`NumKind`、`NarrowInt`、`Cast`）、验证器位宽不变式以及 ARM64/x86-64 双后端全面新增 `u8`、`i32`、`u32`。
+  - 新增硬件 IEEE-754 `f64` 类型、小数与科学计数法浮点字面量、算术/比较/取负/转换指令（`ConstF64`、`BinaryF64`、`UnaryF64`、x86-64 全范围 `u64 <-> f64` 转换及 NaN 感知的 `ucomisd`/`fcmp`），并新增 `print_f64`、`println_f64` 与 `assert_approx_f64(a, b, eps)` 内建函数。
+  - 验证器对有符号转无符号（`i64`/`i32` -> `usize`/`u32`/`u8`）强制证明非负（`>= 0`），并对 `f64` 除法跳过整数除零检查。
+- **堆容器与完整 POSIX 系统标准库（`src/stdlib.rs` 全部 11 个模块）**：
+  - 新增 `HeapPtr<T>` 与 9 个 `unsafe` 内建函数：`heap_alloc::<T>`、`heap_realloc::<T>`、`heap_free::<T>`、`heap_read::<T>`、`heap_write::<T>`、`heap_null::<T>`、`heap_is_null::<T>`、`str_ptr`、`str_from_raw`，底层对应紧凑布局 `HeapElemKind`（`U8` 1B、`I32`/`U32` 4B、`Slots(n)` `n*8`B）。
+  - `std::option`：新增泛型 `Option<T>`（`is_some`、`is_none`、`unwrap_or`）与 `Result<T, E>`（`is_ok`、`is_err`、`unwrap_or`），完整保留 `OptionI64` 与 `OptionUsize`。
+  - `std::vec`：泛型动态数组 `Vec<T>`（`new`、`with_capacity`、`len`、`cap`、`is_empty`、`push`、`pop`、`at`、`set`、`clear`、`free`）。
+  - `std::string`：可变 UTF-8 `String`（`new`、`with_capacity`、`from_raw_parts`、`from_str`、`len`、`is_empty`、`push_byte`、`push_str`、`push_i64`、`byte_at`、`as_str`、`eq_str`、`hash`、`clear`、`free`）。
+  - `std::map`：开放寻址哈希表 `HashMapI64<V>`（双射 SplitMix64 哈希，正确处理 `i64::MIN`）与 `StrMap<V>`（持有 `String` 键，FNV-1a 哈希），支持墓碑槽复用与自动扩缩容重哈希。
+  - `std::env`：`args_count`、`arg_at`、`get_var`（区分未设置与空字符串）；全部 4 个目标的 `emit_c_main` 均通过 `__rt_init_args` 转发 C `(argc, argv)`。
+  - `std::io`：`eprint_str`、`eprintln_str`、`read_line`。
+  - `std::fs`：`write_string`、`read_to_string`、`exists`、`remove_file`。
+  - `std::net`：IPv4 TCP `TcpListener`（`bind`、`local_port`、`accept`、幂等 `close`）与 `TcpStream`（`connect`、`write_str`、`read_string`、幂等 `close`）。
+- **`extern "C"` C FFI 互操作与透明审计**：
+  - 支持 `extern "C" { ... }` 声明块、C ABI 类型校验（`CArgKind`、`CRetKind`）、`requires`/`ensures` 契约（含 `result`、`old(...)`），并强制调用点位于 `unsafe { ... }` 内。
+  - 对称实现 AAPCS64（`x0..x7` / `d0..d7`）与 SysV AMD64（`%rdi..%r9` / `%xmm0..%xmm7`，`%eax = used_xmm`）C 调用约定，保证 16 字节栈对齐、支持栈溢出参数传递与返回值符号/零扩展（含 `_Bool`）。
+  - 内嵌极简 C99 POSIX 运行时（`src/codegen/runtime_c.rs`，由 `clang -std=c99` 链接，兼容 `SO_NOSIGPIPE`/`MSG_NOSIGNAL`，OOM 时以退出码 `104` 终止）。
+  - 在 `VerificationReport`、LSP Hover 与 JSON 验证证书（`src/cert.rs` 中的 `summary.ffi_calls_count` 及函数级 `ffi_calls`）中透明记录去重后的 FFI 调用列表。
+- **作用域感知借用检查与悬垂引用拦截（`src/typeck.rs`）**：
+  - 静态拒绝返回指向局部变量的引用或切片（覆盖 `return`、尾表达式、`let` 别名、`if`、`match` 与代码块），允许重借用或子切片返回输入引用参数。
+  - 按词法作用域深度追踪 `let r = &x;` / `let r = &mut x;` 借用，拦截借用期内的冲突借用与赋值，并在作用域退出或重新绑定时释放。
+- **示例与工具链**：
+  - 新增综合展示示例 `examples/systems_demo.rt`（覆盖泛型、`f64`、定宽整数、`Vec<T>`、`String`、`HashMapI64<V>`、`StrMap<V>`、`extern "C"`、`std::fs` 与回环 `std::net`）。
+  - 更新 `src/opt.rs` 以正确处理 `ConstF64`、`Cast`、`NarrowInt`、`Heap*` 以及带副作用的 `ExternCall`。
+  - 更新 `src/lsp.rs`，新增 `Item::ExternBlock` 的 Hover/文档符号及 `FFI calls (extern "C")` 计数展示。
+
 ## [0.2.0] - 2026-12-19
 
 ### 新增

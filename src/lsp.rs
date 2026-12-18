@@ -302,6 +302,33 @@ where
                 let body = crate::fmt::format_const_def(c);
                 return Some(format!("```rattle\n{body}\n```"));
             }
+            Item::ExternBlock(eb) => {
+                for f in &eb.fns {
+                    if f.name == ident || qualified == Some(f.name.as_str()) {
+                        let params: Vec<String> = f
+                            .params
+                            .iter()
+                            .map(|p| {
+                                let m = if p.mutable { "mut " } else { "" };
+                                format!("{m}{}: {}", p.name, format_type_brief(&p.ty))
+                            })
+                            .collect();
+                        let ret = f
+                            .ret_ty
+                            .as_ref()
+                            .map(|t| format!(" -> {}", format_type_brief(t)))
+                            .unwrap_or_default();
+                        let vis = if f.is_pub { "pub " } else { "" };
+                        let sig = format!(
+                            "extern \"{}\" {{ {vis}fn {}({}){ret}; }}",
+                            eb.abi,
+                            f.name,
+                            params.join(", ")
+                        );
+                        return Some(format!("```rattle\n{sig}\n```"));
+                    }
+                }
+            }
             Item::Mod(m) => {
                 if let Some(inline) = &m.inline_items
                     && let Some(md) = lookup_items_hover(inline, ident, qualified, find_verify)
@@ -354,6 +381,11 @@ fn collect_item_symbols(source: &str, items: &[Item], out: &mut Vec<Json>) {
                     out.push(make_symbol(source, &name, 6, method.span, None));
                 }
             }
+            Item::ExternBlock(eb) => {
+                for f in &eb.fns {
+                    out.push(make_symbol(source, &f.name, 12, f.span, None));
+                }
+            }
             Item::Use(_) => {}
         }
     }
@@ -373,8 +405,47 @@ fn render_fn_hover(signature: &str, summary: Option<&FnVerifySummary>) -> String
                 s.trusted_assumptions.len()
             ));
         }
+        if !s.ffi_calls.is_empty() {
+            out.push_str(&format!(
+                "\n\nFFI calls (extern \"C\"): {}",
+                s.ffi_calls.len()
+            ));
+        }
     }
     out
+}
+
+fn format_type_brief(ty: &crate::ast::TypeExpr) -> String {
+    use crate::ast::{ArrayLen, TypeExprKind};
+    match &ty.kind {
+        TypeExprKind::Unit => "()".to_string(),
+        TypeExprKind::Named(n) => n.clone(),
+        TypeExprKind::Generic(n, args) => {
+            let inner: Vec<String> = args.iter().map(format_type_brief).collect();
+            format!("{n}<{}>", inner.join(", "))
+        }
+        TypeExprKind::Array(elem, len) => {
+            let l = match len {
+                ArrayLen::Lit(n) => n.to_string(),
+                ArrayLen::Const(c) => c.clone(),
+            };
+            format!("[{}; {l}]", format_type_brief(elem))
+        }
+        TypeExprKind::Ref { inner, mutable } => {
+            if *mutable {
+                format!("&mut {}", format_type_brief(inner))
+            } else {
+                format!("&{}", format_type_brief(inner))
+            }
+        }
+        TypeExprKind::SliceRef { elem, mutable } => {
+            if *mutable {
+                format!("&mut [{}]", format_type_brief(elem))
+            } else {
+                format!("&[{}]", format_type_brief(elem))
+            }
+        }
+    }
 }
 
 fn make_symbol(

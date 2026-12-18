@@ -1,0 +1,174 @@
+// Flagship Rattle-ARM v0.3.0 showcase:
+// Demonstrates generics (`Pair<A, B>`, `Option<T>`, `Result<T, E>`), IEEE-754 `f64`
+// and narrow integer widths (`u8`, `i32`, `u32`), heap containers (`Vec<T>`, `String`,
+// `HashMapI64<V>`, `StrMap<V>`), `extern "C"` libc FFI, `std::fs`, and loopback `std::net`.
+
+use std::option::Option;
+use std::option::Result;
+use std::vec::Vec;
+use std::string::String;
+use std::map::HashMapI64;
+use std::map::StrMap;
+use std::fs::exists;
+use std::fs::read_to_string;
+use std::fs::remove_file;
+use std::fs::write_string;
+use std::net::TcpListener;
+use std::net::TcpStream;
+
+extern "C" {
+    fn sqrt(x: f64) -> f64;
+    fn abs(x: i32) -> i32;
+}
+
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+impl<A, B> Pair<A, B> {
+    #[total]
+    fn new(first: A, second: B) -> Pair<A, B> {
+        Pair::<A, B> { first: first, second: second }
+    }
+
+    #[total]
+    fn first_val(&self) -> A {
+        self.first
+    }
+
+    #[total]
+    fn second_val(&self) -> B {
+        self.second
+    }
+}
+
+fn identity<T>(v: T) -> T {
+    v
+}
+
+fn safe_ratio(num: f64, den: f64) -> Result<f64, i32> {
+    if den == 0.0 {
+        Result::<f64, i32>::Err(-1)
+    } else {
+        Result::<f64, i32>::Ok(num / den)
+    }
+}
+
+fn main() {
+    let p = Pair::<i64, f64>::new(identity::<i64>(25), 9.0);
+    let root = unsafe {
+        sqrt(p.second_val())
+    };
+    let mag: i32 = unsafe {
+        abs(-42)
+    };
+    let tag: u8 = 200;
+    let count: u32 = 1000;
+    assert_approx_f64(root, 3.0, 0.000001);
+    assert_eq_i64(mag as i64, 42);
+    assert { tag <= 255 && count == 1000 };
+    let ratio = safe_ratio(21.0, 4.0);
+    let rval = ratio.unwrap_or(0.0);
+    assert_approx_f64(rval, 5.25, 0.000001);
+    print_str("sqrt(9) = ");
+    println_f64(root);
+    print_str("abs(-42) = ");
+    println_i64(mag as i64);
+    print_str("ratio = ");
+    println_f64(rval);
+    let mut items = Vec::<Option<i64>>::new();
+    items.push(Option::<i64>::Some(p.first_val()));
+    items.push(Option::<i64>::None);
+    items.push(Option::<i64>::Some(99));
+    assert_eq_usize(items.len(), 3);
+    let first_opt = items.at(0);
+    let second_opt = items.at(1);
+    let last_opt = items.pop();
+    println_i64(first_opt.unwrap_or(-1));
+    println_i64(second_opt.unwrap_or(-1));
+    match last_opt {
+        Option::<Option<i64>>::Some(inner) => {
+            println_i64(inner.unwrap_or(-1));
+        }
+        Option::<Option<i64>>::None => {
+            runtime_assert(false);
+        }
+    }
+    items.free();
+    let mut msg = String::from_str("rattle-v0.3-");
+    msg.push_i64(2026);
+    assert_eq_bool(msg.eq_str("rattle-v0.3-2026"), true);
+    println_str(msg.as_str());
+    let mut imap = HashMapI64::<i64>::new();
+    imap.insert(-7, 70);
+    imap.insert(42, 420);
+    assert_eq_bool(imap.contains(-7), true);
+    let got42 = imap.get(42);
+    println_i64(got42.unwrap_or(0));
+    imap.free();
+    let mut smap = StrMap::<f64>::new();
+    smap.insert("pi", 3.14159);
+    smap.insert("e", 2.71828);
+    let got_pi = smap.get("pi");
+    assert_approx_f64(got_pi.unwrap_or(0.0), 3.14159, 0.00001);
+    let got_e = smap.get("e");
+    println_f64(got_e.unwrap_or(0.0));
+    smap.free();
+    let path = "/tmp/rattle_systems_demo_v030.txt";
+    assert_eq_bool(write_string(path, msg.as_str()), true);
+    assert_eq_bool(exists(path), true);
+    match read_to_string(path) {
+        Option::<String>::Some(rb) => {
+            let mut read_back = rb;
+            assert_eq_bool(read_back.eq_str("rattle-v0.3-2026"), true);
+            println_str(read_back.as_str());
+            read_back.free();
+        }
+        Option::<String>::None => {
+            runtime_assert(false);
+        }
+    }
+    assert_eq_bool(remove_file(path), true);
+    assert_eq_bool(exists(path), false);
+    msg.free();
+    match TcpListener::bind("127.0.0.1", 0) {
+        Option::<TcpListener>::Some(l) => {
+            let mut listener = l;
+            let port = listener.local_port();
+            assert_eq_bool(port > 0, true);
+            match TcpStream::connect("127.0.0.1", port) {
+                Option::<TcpStream>::Some(c) => {
+                    let mut client = c;
+                    match listener.accept() {
+                        Option::<TcpStream>::Some(s) => {
+                            let mut server = s;
+                            let sent = client.write_str("ping");
+                            assert_eq_i64(sent, 4);
+                            let mut req = server.read_string(16);
+                            assert_eq_bool(req.eq_str("ping"), true);
+                            let _w = server.write_str("pong");
+                            let mut resp = client.read_string(16);
+                            assert_eq_bool(resp.eq_str("pong"), true);
+                            println_str(resp.as_str());
+                            req.free();
+                            resp.free();
+                            server.close();
+                        }
+                        Option::<TcpStream>::None => {
+                            runtime_assert(false);
+                        }
+                    }
+                    client.close();
+                }
+                Option::<TcpStream>::None => {
+                    runtime_assert(false);
+                }
+            }
+            listener.close();
+        }
+        Option::<TcpListener>::None => {
+            runtime_assert(false);
+        }
+    }
+}

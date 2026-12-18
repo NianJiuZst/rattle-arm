@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::ast::BinOp;
 use crate::mir::{
-    BasicBlock, BlockId, Builtin, CfgFn, CfgInst, CfgProgram, MirUnaryOp, SlotRef, Terminator,
+    BasicBlock, BlockId, Builtin, CfgFn, CfgInst, CfgProgram, HeapElemKind, MirUnaryOp, NumKind,
+    SlotRef, Terminator,
 };
 
 /// Optimize linear CFG MIR in-place across all functions:
@@ -90,6 +91,11 @@ fn optimize_block(bb: &mut BasicBlock) {
                 state.known_const.insert(dst.offset, u64::from(val));
                 new_insts.push(CfgInst::ConstBool { dst, val });
             }
+            CfgInst::ConstF64 { dst, val_bits } => {
+                // Keep float bit patterns out of integer `known_const` (e.g. -0.0 != 0 bits).
+                state.invalidate(dst);
+                new_insts.push(CfgInst::ConstF64 { dst, val_bits });
+            }
             CfgInst::ConstStr { dst, str_id, len } => {
                 state.invalidate_range(dst, 2);
                 state.known_const.insert(dst.offset + 1, len as u64);
@@ -173,6 +179,59 @@ fn optimize_block(bb: &mut BasicBlock) {
                 } else {
                     state.invalidate(dst);
                     new_insts.push(CfgInst::Unary { dst, op, src });
+                }
+            }
+            CfgInst::BinaryF64 { dst, op, lhs, rhs } => {
+                let lhs = state.resolve(lhs);
+                let rhs = state.resolve(rhs);
+                state.invalidate(dst);
+                new_insts.push(CfgInst::BinaryF64 { dst, op, lhs, rhs });
+            }
+            CfgInst::UnaryF64 { dst, op, src } => {
+                let src = state.resolve(src);
+                state.invalidate(dst);
+                new_insts.push(CfgInst::UnaryF64 { dst, op, src });
+            }
+            CfgInst::Cast { dst, src, from, to } => {
+                let src = state.resolve(src);
+                if from == to {
+                    if let Some(copy_inst) = state.apply_single_copy(dst, src) {
+                        new_insts.push(copy_inst);
+                    }
+                } else if from != NumKind::F64
+                    && to != NumKind::F64
+                    && let Some(&v) = state.known_const.get(&src.offset)
+                {
+                    let (folded_inst, bits) = fold_int_cast(dst, v, to);
+                    state.invalidate(dst);
+                    state.known_const.insert(dst.offset, bits);
+                    new_insts.push(folded_inst);
+                } else {
+                    state.invalidate(dst);
+                    new_insts.push(CfgInst::Cast { dst, src, from, to });
+                }
+            }
+            CfgInst::NarrowInt {
+                dst,
+                src,
+                bits,
+                signed,
+            } => {
+                let src = state.resolve(src);
+                if let Some(&v) = state.known_const.get(&src.offset) {
+                    let nv = narrow_int(v, bits, signed);
+                    let (folded_inst, out_bits) = int_const(dst, nv, signed);
+                    state.invalidate(dst);
+                    state.known_const.insert(dst.offset, out_bits);
+                    new_insts.push(folded_inst);
+                } else {
+                    state.invalidate(dst);
+                    new_insts.push(CfgInst::NarrowInt {
+                        dst,
+                        src,
+                        bits,
+                        signed,
+                    });
                 }
             }
             CfgInst::AddrOfSlot { dst, slot } => {
@@ -313,12 +372,94 @@ fn optimize_block(bb: &mut BasicBlock) {
                     ret_slots,
                 });
             }
+            CfgInst::ExternCall {
+                dst,
+                c_sym,
+                mut args,
+                ret_kind,
+            } => {
+                for (slot, _) in &mut args {
+                    *slot = state.resolve(*slot);
+                }
+                state.clear();
+                new_insts.push(CfgInst::ExternCall {
+                    dst,
+                    c_sym,
+                    args,
+                    ret_kind,
+                });
+            }
+            CfgInst::HeapAlloc { dst, count, elem } => {
+                let count = state.resolve(count);
+                state.clear();
+                new_insts.push(CfgInst::HeapAlloc { dst, count, elem });
+            }
+            CfgInst::HeapRealloc {
+                dst,
+                ptr,
+                new_count,
+                elem,
+            } => {
+                let ptr = state.resolve(ptr);
+                let new_count = state.resolve(new_count);
+                state.clear();
+                new_insts.push(CfgInst::HeapRealloc {
+                    dst,
+                    ptr,
+                    new_count,
+                    elem,
+                });
+            }
+            CfgInst::HeapFree { ptr } => {
+                let ptr = state.resolve(ptr);
+                state.clear();
+                new_insts.push(CfgInst::HeapFree { ptr });
+            }
+            CfgInst::HeapRead {
+                dst,
+                ptr,
+                index,
+                elem,
+            } => {
+                let ptr = state.resolve(ptr);
+                let index = state.resolve(index);
+                state.invalidate_range(dst, heap_elem_slots(elem));
+                new_insts.push(CfgInst::HeapRead {
+                    dst,
+                    ptr,
+                    index,
+                    elem,
+                });
+            }
+            CfgInst::HeapWrite {
+                ptr,
+                index,
+                src,
+                elem,
+            } => {
+                let ptr = state.resolve(ptr);
+                let index = state.resolve(index);
+                let src = if heap_elem_slots(elem) == 1 {
+                    state.resolve(src)
+                } else {
+                    src
+                };
+                state.clear();
+                new_insts.push(CfgInst::HeapWrite {
+                    ptr,
+                    index,
+                    src,
+                    elem,
+                });
+            }
             CfgInst::Builtin { builtin, mut args } => {
                 match builtin {
                     Builtin::PrintI64
                     | Builtin::PrintlnI64
                     | Builtin::PrintUsize
                     | Builtin::PrintlnUsize
+                    | Builtin::PrintF64
+                    | Builtin::PrintlnF64
                     | Builtin::PrintBool
                     | Builtin::PrintlnBool => {
                         if let Some(arg) = args.first_mut() {
@@ -330,7 +471,8 @@ fn optimize_block(bb: &mut BasicBlock) {
                     | Builtin::RuntimeAssert
                     | Builtin::AssertEqI64
                     | Builtin::AssertEqUsize
-                    | Builtin::AssertEqBool => {}
+                    | Builtin::AssertEqBool
+                    | Builtin::AssertApproxF64 => {}
                 }
                 new_insts.push(CfgInst::Builtin { builtin, args });
             }
@@ -359,6 +501,38 @@ fn optimize_block(bb: &mut BasicBlock) {
             }
         }
         Terminator::Return(None) => {}
+    }
+}
+
+fn heap_elem_slots(elem: HeapElemKind) -> usize {
+    match elem {
+        HeapElemKind::U8 | HeapElemKind::I32 | HeapElemKind::U32 => 1,
+        HeapElemKind::Slots(n) => n,
+    }
+}
+
+fn narrow_int(bits: u64, width: u8, signed: bool) -> u64 {
+    match (width, signed) {
+        (8, false) => bits & 0xff,
+        (8, true) => (bits as i8) as i64 as u64,
+        (32, false) => bits & 0xffff_ffff,
+        (32, true) => (bits as i32) as i64 as u64,
+        _ => bits,
+    }
+}
+
+fn fold_int_cast(dst: SlotRef, bits: u64, to: NumKind) -> (CfgInst, u64) {
+    match to {
+        NumKind::Bool => {
+            let b = bits != 0;
+            (CfgInst::ConstBool { dst, val: b }, u64::from(b))
+        }
+        NumKind::U8 => int_const(dst, bits & 0xff, false),
+        NumKind::U32 => int_const(dst, bits & 0xffff_ffff, false),
+        NumKind::I32 => int_const(dst, (bits as i32) as i64 as u64, true),
+        NumKind::Usize => int_const(dst, bits, false),
+        NumKind::I64 => int_const(dst, bits, true),
+        NumKind::F64 => unreachable!("float cast handled separately"),
     }
 }
 
@@ -783,8 +957,13 @@ fn pure_single_slot_dst(inst: &CfgInst) -> Option<SlotRef> {
     match inst {
         CfgInst::ConstI64 { dst, .. }
         | CfgInst::ConstU64 { dst, .. }
+        | CfgInst::ConstF64 { dst, .. }
         | CfgInst::ConstBool { dst, .. }
         | CfgInst::Unary { dst, .. }
+        | CfgInst::BinaryF64 { dst, .. }
+        | CfgInst::UnaryF64 { dst, .. }
+        | CfgInst::Cast { dst, .. }
+        | CfgInst::NarrowInt { dst, .. }
         | CfgInst::SlicePtr { dst, .. }
         | CfgInst::SliceLen { dst, .. } => Some(*dst),
         CfgInst::Copy { dst, slots: 1, .. } => Some(*dst),
@@ -797,14 +976,27 @@ fn for_each_written_slot(inst: &CfgInst, mut f: impl FnMut(usize)) {
     match inst {
         CfgInst::ConstI64 { dst, .. }
         | CfgInst::ConstU64 { dst, .. }
+        | CfgInst::ConstF64 { dst, .. }
         | CfgInst::ConstBool { dst, .. }
         | CfgInst::Binary { dst, .. }
         | CfgInst::Unary { dst, .. }
+        | CfgInst::BinaryF64 { dst, .. }
+        | CfgInst::UnaryF64 { dst, .. }
+        | CfgInst::Cast { dst, .. }
+        | CfgInst::NarrowInt { dst, .. }
         | CfgInst::AddrOfSlot { dst, .. }
         | CfgInst::PtrAddSlots { dst, .. }
         | CfgInst::SlicePtr { dst, .. }
         | CfgInst::SliceLen { dst, .. }
-        | CfgInst::IndexAddr { dst, .. } => f(dst.offset),
+        | CfgInst::IndexAddr { dst, .. }
+        | CfgInst::HeapAlloc { dst, .. }
+        | CfgInst::HeapRealloc { dst, .. } => f(dst.offset),
+        CfgInst::ExternCall { dst: Some(dst), .. } => f(dst.offset),
+        CfgInst::HeapRead { dst, elem, .. } => {
+            for w in 0..heap_elem_slots(*elem) {
+                f(dst.offset + w);
+            }
+        }
         CfgInst::ConstStr { dst, .. } | CfgInst::MakeSlice { dst, .. } => {
             f(dst.offset);
             f(dst.offset + 1);
@@ -824,6 +1016,9 @@ fn for_each_written_slot(inst: &CfgInst, mut f: impl FnMut(usize)) {
             }
         }
         CfgInst::Call { dst: None, .. }
+        | CfgInst::ExternCall { dst: None, .. }
+        | CfgInst::HeapFree { .. }
+        | CfgInst::HeapWrite { .. }
         | CfgInst::StorePtr { .. }
         | CfgInst::BoundsCheck { .. }
         | CfgInst::SliceRangeCheck { .. }
@@ -837,6 +1032,7 @@ fn for_each_read_slot(inst: &CfgInst, mut f: impl FnMut(usize)) {
     match inst {
         CfgInst::ConstI64 { .. }
         | CfgInst::ConstU64 { .. }
+        | CfgInst::ConstF64 { .. }
         | CfgInst::ConstBool { .. }
         | CfgInst::ConstStr { .. }
         | CfgInst::AddrOfSlot { .. } => {}
@@ -845,11 +1041,14 @@ fn for_each_read_slot(inst: &CfgInst, mut f: impl FnMut(usize)) {
                 f(src.offset + w);
             }
         }
-        CfgInst::Binary { lhs, rhs, .. } => {
+        CfgInst::Binary { lhs, rhs, .. } | CfgInst::BinaryF64 { lhs, rhs, .. } => {
             f(lhs.offset);
             f(rhs.offset);
         }
-        CfgInst::Unary { src, .. } => f(src.offset),
+        CfgInst::Unary { src, .. }
+        | CfgInst::UnaryF64 { src, .. }
+        | CfgInst::Cast { src, .. }
+        | CfgInst::NarrowInt { src, .. } => f(src.offset),
         CfgInst::PtrAddSlots { ptr, .. } | CfgInst::LoadPtr { ptr, .. } => f(ptr.offset),
         CfgInst::StorePtr {
             ptr, src, slots, ..
@@ -891,6 +1090,33 @@ fn for_each_read_slot(inst: &CfgInst, mut f: impl FnMut(usize)) {
                 }
             }
         }
+        CfgInst::ExternCall { args, .. } => {
+            for (slot, _) in args {
+                f(slot.offset);
+            }
+        }
+        CfgInst::HeapAlloc { count, .. } => f(count.offset),
+        CfgInst::HeapRealloc { ptr, new_count, .. } => {
+            f(ptr.offset);
+            f(new_count.offset);
+        }
+        CfgInst::HeapFree { ptr } => f(ptr.offset),
+        CfgInst::HeapRead { ptr, index, .. } => {
+            f(ptr.offset);
+            f(index.offset);
+        }
+        CfgInst::HeapWrite {
+            ptr,
+            index,
+            src,
+            elem,
+        } => {
+            f(ptr.offset);
+            f(index.offset);
+            for w in 0..heap_elem_slots(*elem) {
+                f(src.offset + w);
+            }
+        }
         CfgInst::Builtin { builtin, args } => match builtin {
             Builtin::PrintStr | Builtin::PrintlnStr => {
                 if let Some(arg) = args.first() {
@@ -902,12 +1128,15 @@ fn for_each_read_slot(inst: &CfgInst, mut f: impl FnMut(usize)) {
             | Builtin::PrintlnI64
             | Builtin::PrintUsize
             | Builtin::PrintlnUsize
+            | Builtin::PrintF64
+            | Builtin::PrintlnF64
             | Builtin::PrintBool
             | Builtin::PrintlnBool
             | Builtin::RuntimeAssert
             | Builtin::AssertEqI64
             | Builtin::AssertEqUsize
-            | Builtin::AssertEqBool => {
+            | Builtin::AssertEqBool
+            | Builtin::AssertApproxF64 => {
                 for arg in args {
                     f(arg.offset);
                 }
