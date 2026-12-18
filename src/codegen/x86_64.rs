@@ -214,8 +214,18 @@ fn emit_inst(
                 }
                 BinOp::Div => {
                     if *signed {
+                        // Match ARM64 `sdiv` wrapping semantics: `i64::MIN / -1 == i64::MIN`.
+                        let ok_lbl = format!("{fn_prefix}_sdiv_ok_{bb_id}_{iidx}");
+                        let done_lbl = format!("{fn_prefix}_sdiv_done_{bb_id}_{iidx}");
+                        let _ = writeln!(out, "    cmpq $-1, %rcx");
+                        let _ = writeln!(out, "    jne {ok_lbl}");
+                        let _ = writeln!(out, "    movabsq $-9223372036854775808, %rdx");
+                        let _ = writeln!(out, "    cmpq %rdx, %rax");
+                        let _ = writeln!(out, "    je {done_lbl}");
+                        let _ = writeln!(out, "{ok_lbl}:");
                         let _ = writeln!(out, "    cqto");
                         let _ = writeln!(out, "    idivq %rcx");
+                        let _ = writeln!(out, "{done_lbl}:");
                     } else {
                         let _ = writeln!(out, "    xorq %rdx, %rdx");
                         let _ = writeln!(out, "    divq %rcx");
@@ -223,13 +233,26 @@ fn emit_inst(
                 }
                 BinOp::Rem => {
                     if *signed {
+                        // Match ARM64 `msub(sdiv)` wrapping semantics: `i64::MIN % -1 == 0`.
+                        let ok_lbl = format!("{fn_prefix}_srem_ok_{bb_id}_{iidx}");
+                        let done_lbl = format!("{fn_prefix}_srem_done_{bb_id}_{iidx}");
+                        let _ = writeln!(out, "    cmpq $-1, %rcx");
+                        let _ = writeln!(out, "    jne {ok_lbl}");
+                        let _ = writeln!(out, "    movabsq $-9223372036854775808, %rdx");
+                        let _ = writeln!(out, "    cmpq %rdx, %rax");
+                        let _ = writeln!(out, "    jne {ok_lbl}");
+                        let _ = writeln!(out, "    xorl %eax, %eax");
+                        let _ = writeln!(out, "    jmp {done_lbl}");
+                        let _ = writeln!(out, "{ok_lbl}:");
                         let _ = writeln!(out, "    cqto");
                         let _ = writeln!(out, "    idivq %rcx");
+                        let _ = writeln!(out, "    movq %rdx, %rax");
+                        let _ = writeln!(out, "{done_lbl}:");
                     } else {
                         let _ = writeln!(out, "    xorq %rdx, %rdx");
                         let _ = writeln!(out, "    divq %rcx");
+                        let _ = writeln!(out, "    movq %rdx, %rax");
                     }
-                    let _ = writeln!(out, "    movq %rdx, %rax");
                 }
                 BinOp::BitAnd => {
                     let _ = writeln!(out, "    andq %rcx, %rax");

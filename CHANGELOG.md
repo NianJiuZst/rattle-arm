@@ -2,6 +2,30 @@
 
 All notable changes to **Rattle-ARM (`rattlec`)** are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Integer Overflow Verification Soundness (`src/verifier.rs`, `src/solver.rs`, `src/typeck.rs`)**:
+  - Formally defined deterministic fixed-width two's-complement wrapping arithmetic for all 5 integer types (`i64`, `i32`, `usize`, `u32`, `u8`) at runtime (with specification expressions evaluated in mathematical `Z`).
+  - Extended verifier width bounds (`int_width_bounds`, `wrap_int_const`, `push_int_bounds`, `narrow_int_result`, and array-read `term_to_symval`) to cover `i64` and `usize`, closing false proofs such as `fn increment(x: i64) -> i64 ensures { result > x } { x + 1 }`, `x - 1`, `x * 2`, `-x`, `usize` wraparound, and `usize as i64` truncation.
+  - Preserved exact mathematical `Z` semantics for implicit mixed-integer comparisons and negation in contracts while soundly handling explicit symbolic casts in `eval_spec_val`.
+  - Replaced `i128::saturating_*` in `Term::{add,sub,neg,mul}` (and added checked `div`/`rem` folding) in `src/solver.rs`, and replaced `wrapping_neg()` with checked negation (plus missing `i32`/`u32`/`u8`/`f64`/`bool` binary const ops) in `eval_const_expr` (`src/typeck.rs`).
+- **Cross-Backend Signed Division Parity (`src/codegen/x86_64.rs`, `src/opt.rs`)**:
+  - Guarded x86-64 `idivq` against `i64::MIN / -1` and `i64::MIN % -1` (returning `i64::MIN` and `0` instead of trapping with `SIGFPE`), matching ARM64 `sdiv`/`msub` and `-O` constant folding.
+- **Standard Library, Scaffold & Example Contracts (`src/stdlib.rs`, `src/project.rs`, `examples/`)**:
+  - Added `requires { x > -9223372036854775808 }` to `std::math::abs_i64` and returned `OptionI64::None` on `(i64::MIN, -1)` in `std::math::checked_div_i64`.
+  - Guarded `Vec::push`, `String::push_byte`, and `String::push_str` against `usize::MAX` wraparound with sound implication postconditions.
+  - Fixed overflow-prone `bounded_add` in `rattlec new`, `safe_average` (`n > i64::MAX`) in `examples/verified_pkg/src/algo.rt`, and unsound postconditions in `examples/vec_at.rt` and `examples/fib_total.rt`.
+- **Docs & Div-by-Zero Exit Code (`docs/LANGUAGE_GUIDE.md`, `docs/ARCHITECTURE.md`)**:
+  - Corrected documented runtime integer div-by-zero panic exit code from `101` to `102` matching ARM64/x86-64 backends.
+
+### Added
+- **Grouped `use` Imports (`src/ast.rs`, `src/parser.rs`, `src/module.rs`, `src/fmt.rs`)**:
+  - Implemented `use path::{A, B as C, *};` (including `use std::{option, math};`, trailing commas, empty/alias validation, and `rattlec fmt` preservation), fixing `README.md`, `README.zh-CN.md`, and `docs/LANGUAGE_GUIDE.md` examples.
+  - Added `tests/readme_examples.rs` to extract, verify, and run all fenced Rattle code blocks in `README.md` and `README.zh-CN.md` (default and `-O`).
+- **Verification Certificate v1.1 Status Auditing (`src/cert.rs`, `src/verifier.rs`, `src/main.rs`)**:
+  - Added `verification_mode`, `arithmetic_semantics`, top-level and per-function `status` (`proved`, `proved_with_assumptions`, `runtime_checked`, `unprovable`), certificate emission for `--unproved` and failed verification (`error`), and per-function `div_checks_eliminated` in `VerificationReport::render()`.
+
 ## [0.3.0] - 2026-12-19
 
 ### Added

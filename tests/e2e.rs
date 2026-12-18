@@ -262,7 +262,10 @@ fn multi_file_verified_pkg_test_run_cert_and_four_target_objects() {
     );
     let cert_json = std::fs::read_to_string(&cert_path).expect("read cert json");
     let _ = std::fs::remove_file(&cert_path);
-    assert!(cert_json.contains("\"schema_version\": \"1.0\""));
+    assert!(cert_json.contains("\"schema_version\": \"1.1\""));
+    assert!(cert_json.contains("\"verification_mode\": \"verified\""));
+    assert!(cert_json.contains("\"arithmetic_semantics\": \"wrapping\""));
+    assert!(cert_json.contains("\"status\": \"proved\""));
     assert!(cert_json.contains("\"verified\": true"));
     assert!(cert_json.contains("\"algo::init_buffer\""));
     assert!(cert_json.contains("\"std::slice::fill_i64\""));
@@ -356,8 +359,7 @@ fn scaffold_new_project_test_run_and_fmt_check() {
 
 #[test]
 fn formatter_round_trip_and_idempotency() {
-    let messy =
-        "fn   add(x:i64,y:i64)->i64 requires{x>=0} ensures{result>=y}{let mut z:i64=x;z+=y;z}\n";
+    let messy = "fn   add(x:i64,y:i64)->i64 requires{x>=0&&x+y>=-9223372036854775808&&x+y<=9223372036854775807} ensures{result>=y}{let mut z:i64=x;z+=y;z}\n";
     let formatted1 = rattle_arm::fmt::format_source(messy).expect("format messy");
     let formatted2 = rattle_arm::fmt::format_source(&formatted1).expect("format idempotent");
     assert_eq!(formatted1, formatted2, "formatter must be idempotent");
@@ -371,7 +373,7 @@ fn lsp_stdio_jsonrpc_diagnostics_hover_and_symbols() {
         format!("Content-Length: {}\r\n\r\n{}", json.len(), json)
     }
 
-    let good_doc = "fn double(x: i64) -> i64 ensures { result == x + x } { x + x }";
+    let good_doc = "fn double(x: i64) -> i64 requires { x >= -4611686018427387904 && x <= 4611686018427387903 } ensures { result == x + x } { x + x }";
     let bad_doc = "fn bad(a: &[i64], i: usize) -> i64 { a[i] }";
 
     let mut reqs = String::new();
@@ -448,6 +450,13 @@ fn sum10(
     a1: i64, a2: i64, a3: i64, a4: i64, a5: i64,
     a6: i64, a7: i64, a8: i64, a9: i64, a10: i64
 ) -> i64
+    requires {
+        a1 >= -1000 && a1 <= 1000 && a2 >= -1000 && a2 <= 1000
+            && a3 >= -1000 && a3 <= 1000 && a4 >= -1000 && a4 <= 1000
+            && a5 >= -1000 && a5 <= 1000 && a6 >= -1000 && a6 <= 1000
+            && a7 >= -1000 && a7 <= 1000 && a8 >= -1000 && a8 <= 1000
+            && a9 >= -1000 && a9 <= 1000 && a10 >= -1000 && a10 <= 1000
+    }
     ensures { result == a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 }
 {
     a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10
@@ -520,7 +529,7 @@ struct Counter {
 impl Counter {
     #[total]
     fn inc(&mut self, delta: i64)
-        requires { delta > 0 }
+        requires { delta > 0 && self.value <= 9223372036854775807 - delta }
         ensures { self.value == old(self.value) + delta }
     {
         self.value += delta;
@@ -529,7 +538,7 @@ impl Counter {
 
 #[total]
 fn add_in_place(x: &mut i64, d: i64)
-    requires { d >= 0 }
+    requires { d >= 0 && *x <= 9223372036854775807 - d }
     ensures { *x == old(*x) + d }
 {
     *x += d;
@@ -1749,4 +1758,283 @@ fn systems_demo_example_runs_formats_and_cross_assembles() {
     );
 
     assemble_all_four_targets("systems_demo", &source);
+}
+
+#[test]
+fn integer_overflow_soundness_x86_div_and_cert_statuses() {
+    // 1. Core regression: `increment(x: i64) ensures { result > x }` must be rejected
+    //    without an overflow-preventing precondition, and emit an `unprovable` JSON cert.
+    let bad_inc = r#"
+fn increment(x: i64) -> i64
+    ensures { result > x }
+{
+    x + 1
+}
+"#;
+    let bad_inc_path = unique_tmp("bad_inc", "rt");
+    let unprovable_cert = unique_tmp("bad_inc_cert", "json");
+    std::fs::write(&bad_inc_path, bad_inc).expect("write bad_inc");
+    let out = Command::new(rattlec_bin())
+        .arg("check")
+        .arg(&bad_inc_path)
+        .arg("--emit-cert")
+        .arg(&unprovable_cert)
+        .output()
+        .expect("check bad_inc");
+    assert!(!out.status.success(), "bad increment must be rejected");
+    let unprovable_json = std::fs::read_to_string(&unprovable_cert).expect("read unprovable cert");
+    assert!(unprovable_json.contains("\"schema_version\": \"1.1\""));
+    assert!(unprovable_json.contains("\"verified\": false"));
+    assert!(unprovable_json.contains("\"status\": \"unprovable\""));
+    assert!(unprovable_json.contains("\"verification_mode\": \"verified\""));
+    assert!(unprovable_json.contains("\"arithmetic_semantics\": \"wrapping\""));
+    assert!(unprovable_json.contains("\"error\": "));
+    let _ = std::fs::remove_file(&bad_inc_path);
+    let _ = std::fs::remove_file(&unprovable_cert);
+
+    // 2. With `requires { x < 9223372036854775807 }`, `increment` verifies with status `proved`.
+    let good_inc = r#"
+fn increment(x: i64) -> i64
+    requires { x < 9223372036854775807 }
+    ensures { result > x }
+{
+    x + 1
+}
+"#;
+    let good_inc_path = unique_tmp("good_inc", "rt");
+    let proved_cert = unique_tmp("good_inc_cert", "json");
+    std::fs::write(&good_inc_path, good_inc).expect("write good_inc");
+    let out = Command::new(rattlec_bin())
+        .arg("check")
+        .arg(&good_inc_path)
+        .arg("--emit-cert")
+        .arg(&proved_cert)
+        .output()
+        .expect("check good_inc");
+    assert!(
+        out.status.success(),
+        "good increment failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let proved_json = std::fs::read_to_string(&proved_cert).expect("read proved cert");
+    assert!(proved_json.contains("\"schema_version\": \"1.1\""));
+    assert!(proved_json.contains("\"verified\": true"));
+    assert!(proved_json.contains("\"status\": \"proved\""));
+    assert!(proved_json.contains("\"arithmetic_semantics\": \"wrapping\""));
+    let _ = std::fs::remove_file(&proved_cert);
+
+    // `--unproved --emit-cert` reports `runtime_checked`.
+    let unproved_cert = unique_tmp("unproved_inc_cert", "json");
+    let out = Command::new(rattlec_bin())
+        .arg("check")
+        .arg(&good_inc_path)
+        .arg("--unproved")
+        .arg("--emit-cert")
+        .arg(&unproved_cert)
+        .output()
+        .expect("check good_inc --unproved");
+    assert!(out.status.success());
+    let unproved_json = std::fs::read_to_string(&unproved_cert).expect("read unproved cert");
+    assert!(unproved_json.contains("\"verified\": false"));
+    assert!(unproved_json.contains("\"verification_mode\": \"unproved\""));
+    assert!(unproved_json.contains("\"status\": \"runtime_checked\""));
+    let _ = std::fs::remove_file(&good_inc_path);
+    let _ = std::fs::remove_file(&unproved_cert);
+
+    // `unsafe { assume }` reports `proved_with_assumptions`.
+    let assumed_src = r#"
+fn assumed_ok(x: i64) -> i64
+    ensures { result >= 0 }
+{
+    unsafe {
+        assume { x >= 0 };
+    }
+    x
+}
+"#;
+    let assumed_path = unique_tmp("assumed_ok", "rt");
+    let assumed_cert = unique_tmp("assumed_cert", "json");
+    std::fs::write(&assumed_path, assumed_src).expect("write assumed_ok");
+    let out = Command::new(rattlec_bin())
+        .arg("check")
+        .arg(&assumed_path)
+        .arg("--emit-cert")
+        .arg(&assumed_cert)
+        .output()
+        .expect("check assumed_ok");
+    assert!(
+        out.status.success(),
+        "assumed_ok failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let assumed_json = std::fs::read_to_string(&assumed_cert).expect("read assumed cert");
+    assert!(assumed_json.contains("\"verified\": true"));
+    assert!(assumed_json.contains("\"status\": \"proved_with_assumptions\""));
+    let _ = std::fs::remove_file(&assumed_path);
+    let _ = std::fs::remove_file(&assumed_cert);
+
+    // 3. Adjacent ops & widths must all be rejected when overflow can violate `ensures`/`assert`.
+    let unsound_cases = [
+        (
+            "i64_sub",
+            "fn dec(x: i64) -> i64 ensures { result < x } { x - 1 }",
+        ),
+        (
+            "i64_mul",
+            "fn dbl(x: i64) -> i64 requires { x > 0 } ensures { result > x } { x * 2 }",
+        ),
+        (
+            "i64_neg",
+            "fn neg(x: i64) -> i64 requires { x < 0 } ensures { result > 0 } { -x }",
+        ),
+        (
+            "i64_eq",
+            "fn inc(x: i64) -> i64 ensures { result == x + 1 } { x + 1 }",
+        ),
+        (
+            "usize_add",
+            "fn uinc(x: usize) -> usize ensures { result > x } { x + 1 }",
+        ),
+        (
+            "usize_sub",
+            "fn udec(x: usize) -> usize ensures { result < x } { x - 1 }",
+        ),
+        (
+            "usize_mul",
+            "fn udbl(x: usize) -> usize requires { x > 0 } ensures { result > x } { x * 2 }",
+        ),
+        (
+            "usize_to_i64",
+            "fn u2i(x: usize) -> i64 ensures { result >= 0 } { x as i64 }",
+        ),
+        (
+            "spec_cast_u8",
+            "fn bad_cast(x: i64) -> u8 ensures { result == (x as u8) && result == x } { x as u8 }",
+        ),
+        (
+            "i32_add",
+            "fn f(x: i32) { let y: i32 = x + 1; assert { y > x }; }",
+        ),
+        (
+            "u32_add",
+            "fn f(x: u32) { let y: u32 = x + 1; assert { y > x }; }",
+        ),
+        (
+            "u8_add",
+            "fn f(x: u8) { let y: u8 = x + 1; assert { y > x }; }",
+        ),
+        (
+            "abs_min",
+            "use std::math::abs_i64;\nfn f() -> i64 { abs_i64(-9223372036854775808) }",
+        ),
+        (
+            "const_neg_min",
+            "const M: i64 = -9223372036854775808;\nconst BAD: i64 = -M;\nfn main() {}",
+        ),
+    ];
+    for (name, src) in unsound_cases {
+        let (ok, _, _) = check_source_cli(name, src);
+        assert!(!ok, "expected unsound case '{name}' to be rejected");
+    }
+
+    // 4. Sound guarded variants, mixed spec Z comparison, narrow array read bounds,
+    //    checked narrow/float/bool consts, and wrapping runtime parity (default & -O).
+    let sound_runtime = r#"
+use std::math::checked_div_i64;
+
+const U8_SUM: u8 = 200 + 55;
+const I32_PROD: i32 = -10 * 3;
+const F64_SUM: f64 = 1.5 + 2.5;
+const BOOL_AND: bool = true && false;
+
+fn wrap_inc(x: i64) -> i64 { x + 1 }
+fn wrap_div(a: i64, b: i64) -> i64
+    requires { b != 0 }
+{ a / b }
+fn wrap_rem(a: i64, b: i64) -> i64
+    requires { b != 0 }
+{ a % b }
+
+fn safe_usize_inc(x: usize) -> usize
+    requires { x < 18446744073709551615 }
+    ensures { result > x }
+{
+    x + 1
+}
+
+fn check_mixed_spec(u: usize)
+    ensures { u >= -1 }
+{}
+
+fn arr_u8_bound(a: &[u8], i: usize) -> u8
+    requires { i < len(a) }
+    ensures { result <= 255 }
+{
+    a[i]
+}
+
+fn main() {
+    let min_i64: i64 = -9223372036854775808;
+    println_i64(wrap_inc(9223372036854775807));
+    println_i64(wrap_inc(9223372036854775806));
+    println_i64(wrap_inc(0));
+    println_i64(wrap_inc(-1));
+    println_i64(wrap_inc(min_i64));
+    println_i64(wrap_div(min_i64, -1));
+    println_i64(wrap_rem(min_i64, -1));
+    let div_min = checked_div_i64(min_i64, -1);
+    println_bool(div_min.is_some());
+    assert_eq_i64(U8_SUM as i64, 255);
+    assert_eq_i64(I32_PROD as i64, -30);
+    assert_approx_f64(F64_SUM, 4.0, 0.000001);
+    assert_eq_bool(BOOL_AND, false);
+    assert_eq_usize(safe_usize_inc(41), 42);
+    check_mixed_spec(18446744073709551615);
+    let bytes: [u8; 2] = [10, 250];
+    assert_eq_i64(arr_u8_bound(&bytes, 1) as i64, 250);
+}
+"#;
+    for opt in [false, true] {
+        let (code, stdout, stderr) = run_source_native("sound_wrapping", sound_runtime, false, opt);
+        assert_eq!(code, 0, "opt={opt}, stderr: {stderr}");
+        assert_eq!(
+            stdout,
+            "-9223372036854775808\n9223372036854775807\n1\n0\n-9223372036854775807\n-9223372036854775808\n0\nfalse\n"
+        );
+    }
+
+    // Per-function report includes div checks eliminated.
+    let sound_path = unique_tmp("sound_report", "rt");
+    std::fs::write(&sound_path, sound_runtime).expect("write sound_report");
+    let rep_out = Command::new(rattlec_bin())
+        .arg("check")
+        .arg(&sound_path)
+        .output()
+        .expect("check sound_report");
+    let _ = std::fs::remove_file(&sound_path);
+    assert!(rep_out.status.success());
+    let rep_stdout = String::from_utf8_lossy(&rep_out.stdout);
+    assert!(
+        rep_stdout.contains("fn wrap_div") && rep_stdout.contains("1 div checks eliminated"),
+        "expected per-function div checks eliminated in report:\n{rep_stdout}"
+    );
+
+    // x86-64 backends must emit the `i64::MIN / -1` guard (no SIGFPE trap).
+    for target in [Target::X86_64_DARWIN, Target::X86_64_LINUX] {
+        let art = compile_source(
+            sound_runtime,
+            &CompileOptions {
+                target,
+                unproved: false,
+                optimize: true,
+                base_dir: None,
+            },
+        )
+        .expect("compile x86_64 wrap_div");
+        assert!(
+            art.assembly.contains("_sdiv_ok_") && art.assembly.contains("_srem_ok_"),
+            "expected x86-64 idivq overflow guard in assembly for {target}"
+        );
+    }
+    assemble_all_four_targets("sound_wrapping", sound_runtime);
 }

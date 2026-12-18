@@ -558,11 +558,7 @@ fn fold_binary(dst: SlotRef, op: BinOp, lv: u64, rv: u64, signed: bool) -> Optio
                 return None;
             }
             let res = if signed {
-                let (a, b) = (lv as i64, rv as i64);
-                if a == i64::MIN && b == -1 {
-                    return None;
-                }
-                a.wrapping_div(b) as u64
+                (lv as i64).wrapping_div(rv as i64) as u64
             } else {
                 lv / rv
             };
@@ -573,11 +569,7 @@ fn fold_binary(dst: SlotRef, op: BinOp, lv: u64, rv: u64, signed: bool) -> Optio
                 return None;
             }
             let res = if signed {
-                let (a, b) = (lv as i64, rv as i64);
-                if a == i64::MIN && b == -1 {
-                    return None;
-                }
-                a.wrapping_rem(b) as u64
+                (lv as i64).wrapping_rem(rv as i64) as u64
             } else {
                 lv % rv
             };

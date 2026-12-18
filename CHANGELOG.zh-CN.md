@@ -2,6 +2,30 @@
 
 本文档记录 **Rattle-ARM (`rattlec`)** 的所有重要变更。
 
+## [未发布]
+
+### 修复
+- **整数溢出验证可靠性（`src/verifier.rs`、`src/solver.rs`、`src/typeck.rs`）**：
+  - 正式明确全部 5 种整数类型（`i64`、`i32`、`usize`、`u32`、`u8`）在运行时采用确定性定宽**二进制补码回绕算术**（规范/契约表达式在无界数学整数 `Z` 中求值）。
+  - 将验证器位宽界（`int_width_bounds`、`wrap_int_const`、`push_int_bounds`、`narrow_int_result` 与数组读取 `term_to_symval`）扩展到 `i64` 与 `usize`，彻底修复 `fn increment(x: i64) -> i64 ensures { result > x } { x + 1 }`、`x - 1`、`x * 2`、`-x`、`usize` 回绕以及 `usize as i64` 截断的虚假验证漏洞。
+  - 在契约中保留隐式混合整数比较与取负的精确数学 `Z` 语义，并在 `eval_spec_val` 中健全处理显式符号转换。
+  - 将 `src/solver.rs` 中 `Term::{add,sub,neg,mul}` 的 `i128::saturating_*` 替换为 `checked_*`（并补齐 `div`/`rem` 检查折叠）；将 `src/typeck.rs` 中 `eval_const_expr` 的 `wrapping_neg()` 替换为检查取负并补齐 `i32`/`u32`/`u8`/`f64`/`bool` 二元常量运算。
+- **跨后端有符号除法语义一致性（`src/codegen/x86_64.rs`、`src/opt.rs`）**：
+  - 在 x86-64 `idivq` 前增加 `i64::MIN / -1` 与 `i64::MIN % -1` 保护（分别返回 `i64::MIN` 与 `0`，避免触发 `SIGFPE`），与 ARM64 `sdiv`/`msub` 及 `-O` 常量折叠保持完全一致。
+- **标准库、脚手架与示例契约（`src/stdlib.rs`、`src/project.rs`、`examples/`）**：
+  - 为 `std::math::abs_i64` 增加 `requires { x > -9223372036854775808 }`，并使 `std::math::checked_div_i64` 在 `(i64::MIN, -1)` 时返回 `OptionI64::None`。
+  - 在 `Vec::push`、`String::push_byte` 与 `String::push_str` 中防护 `usize::MAX` 回绕，并将后置条件收紧为健全的蕴含式。
+  - 修复 `rattlec new` 脚手架中的 `bounded_add` 溢出漏洞、`examples/verified_pkg/src/algo.rt` 中 `safe_average` 的 `n > i64::MAX` 转换问题，以及 `examples/vec_at.rt` 与 `examples/fib_total.rt` 的不健全后置条件。
+- **文档与除零退出码修正（`docs/LANGUAGE_GUIDE.md`、`docs/ARCHITECTURE.md`）**：
+  - 将文档中运行时整数除零 panic 退出码由 `101` 修正为与 ARM64/x86-64 后端一致的 `102`。
+
+### 新增
+- **分组 `use` 导入（`src/ast.rs`、`src/parser.rs`、`src/module.rs`、`src/fmt.rs`）**：
+  - 实现 `use path::{A, B as C, *};`（含 `use std::{option, math};`、尾随逗号、空组/别名合法性校验以及 `rattlec fmt` 原样保留），修复 `README.md`、`README.zh-CN.md` 与 `docs/LANGUAGE_GUIDE.md` 示例。
+  - 新增 `tests/readme_examples.rs`，自动提取并验证/运行 `README.md` 与 `README.zh-CN.md` 中全部 Rattle 代码块（默认与 `-O` 双模式）。
+- **验证证书 v1.1 状态审计（`src/cert.rs`、`src/verifier.rs`、`src/main.rs`）**：
+  - 新增 `verification_mode`、`arithmetic_semantics`、顶层与函数级 `status`（`proved`、`proved_with_assumptions`、`runtime_checked`、`unprovable`），支持 `--unproved` 与验证失败（含 `error`）时导出证书，并在 `VerificationReport::render()` 函数级输出中补充 `div_checks_eliminated`。
+
 ## [0.3.0] - 2026-12-19
 
 ### 新增

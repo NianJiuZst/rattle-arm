@@ -116,6 +116,7 @@ use std::option::OptionI64;
 
 #[total]
 pub fn abs_i64(x: i64) -> i64
+    requires { x > -9223372036854775808 }
     ensures { result >= 0 }
     ensures { x >= 0 ==> result == x }
     ensures { x < 0 ==> result == -x }
@@ -169,7 +170,7 @@ pub fn max_usize(a: usize, b: usize) -> usize
 
 #[total]
 pub fn checked_div_i64(a: i64, b: i64) -> OptionI64 {
-    if b == 0 {
+    if b == 0 || (a == -9223372036854775808 && b == -1) {
         OptionI64::None
     } else {
         OptionI64::Some(a / b)
@@ -390,11 +391,13 @@ impl<T> Vec<T> {
     }
 
     pub fn push(&mut self, val: T)
-        ensures { self.len == old(self.len) + 1 }
+        ensures { old(self.len) < 18446744073709551615 ==> self.len == old(self.len) + 1 }
     {
-        self.reserve_one();
-        unsafe { heap_write::<T>(self.ptr, self.len, val); };
-        self.len += 1;
+        if self.len < 18446744073709551615 {
+            self.reserve_one();
+            unsafe { heap_write::<T>(self.ptr, self.len, val); };
+            self.len += 1;
+        }
     }
 
     pub fn pop(&mut self) -> Option<T>
@@ -532,29 +535,33 @@ impl String {
     }
 
     pub fn push_byte(&mut self, b: u8)
-        ensures { self.len == old(self.len) + 1 }
+        ensures { old(self.len) < 18446744073709551615 ==> self.len == old(self.len) + 1 }
     {
-        self.ensure_cap(self.len + 1);
-        unsafe { heap_write::<u8>(self.ptr, self.len, b); };
-        self.len += 1;
+        if self.len < 18446744073709551615 {
+            self.ensure_cap(self.len + 1);
+            unsafe { heap_write::<u8>(self.ptr, self.len, b); };
+            self.len += 1;
+        }
     }
 
     pub fn push_str(&mut self, s: str)
-        ensures { self.len == old(self.len) + len(s) }
+        ensures { old(self.len) <= 18446744073709551615 - len(s) ==> self.len == old(self.len) + len(s) }
     {
         let n = len(s);
         if n == 0 {
             return;
         }
-        self.ensure_cap(self.len + n);
-        let src = unsafe { str_ptr(s) };
-        let mut i: usize = 0;
-        while i < n {
-            let b = unsafe { heap_read::<u8>(src, i) };
-            unsafe { heap_write::<u8>(self.ptr, self.len + i, b); };
-            i += 1;
+        if self.len <= 18446744073709551615 - n {
+            self.ensure_cap(self.len + n);
+            let src = unsafe { str_ptr(s) };
+            let mut i: usize = 0;
+            while i < n {
+                let b = unsafe { heap_read::<u8>(src, i) };
+                unsafe { heap_write::<u8>(self.ptr, self.len + i, b); };
+                i += 1;
+            }
+            self.len += n;
         }
-        self.len += n;
     }
 
     pub fn push_i64(&mut self, v: i64) {
@@ -731,7 +738,7 @@ impl<V> HashMapI64<V> {
         if self.cap == 0 {
             self.rehash(16);
         } else if (self.filled + 1) * 10 >= self.cap * 7 {
-            if self.len * 2 >= self.cap {
+            if self.len * 2 >= self.cap && self.cap <= 9223372036854775807 {
                 self.rehash(self.cap * 2);
             } else {
                 self.rehash(self.cap);
@@ -945,7 +952,7 @@ impl<V> StrMap<V> {
         if self.cap == 0 {
             self.rehash(16);
         } else if (self.filled + 1) * 10 >= self.cap * 7 {
-            if self.len * 2 >= self.cap {
+            if self.len * 2 >= self.cap && self.cap <= 9223372036854775807 {
                 self.rehash(self.cap * 2);
             } else {
                 self.rehash(self.cap);

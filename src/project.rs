@@ -173,11 +173,10 @@ pub fn scaffold_new_project(parent_dir: &Path, name: &str) -> Result<PathBuf, St
          \x20   requires {{ a >= 0 && b >= 0 && limit >= 0 }}\n\
          \x20   ensures {{ result >= 0 && result <= limit }}\n\
          {{\n\
-         \x20   let sum = a + b;\n\
-         \x20   if sum > limit {{\n\
+         \x20   if a > limit - b {{\n\
          \x20       limit\n\
          \x20   }} else {{\n\
-         \x20       sum\n\
+         \x20       a + b\n\
          \x20   }}\n\
          }}\n\n\
          #[test]\n\

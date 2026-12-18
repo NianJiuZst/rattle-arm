@@ -1,9 +1,11 @@
 // Demonstrates recursive and iterative #[total] verification with `decreases`.
+// Arithmetic on `i64` uses fixed-width two's-complement wrapping semantics (Fibonacci
+// overflows signed 64-bit `i64` starting at `n == 93`), so these functions prove
+// termination without claiming an unbounded mathematical `result >= 0` postcondition.
 
 #[total]
 fn fib_rec(n: i64) -> i64
     requires { n >= 0 }
-    ensures { result >= 0 }
     decreases { n }
 {
     if n <= 1 {
@@ -16,7 +18,6 @@ fn fib_rec(n: i64) -> i64
 #[total]
 fn fib_iter(n: i64) -> i64
     requires { n >= 0 }
-    ensures { result >= 0 }
 {
     if n <= 1 {
         return n;
@@ -25,7 +26,7 @@ fn fib_iter(n: i64) -> i64
     let mut b: i64 = 1;
     let mut i: i64 = 1;
     while i < n
-        invariant { i >= 1 && i <= n && a >= 0 && b >= 0 }
+        invariant { i >= 1 && i <= n }
         decreases { n - i }
     {
         let next = a + b;

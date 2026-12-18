@@ -20,6 +20,7 @@ impl SliceView {
 fn safe_pair_sum(buf: &[i64], i: usize, j: usize) -> i64
     requires { i < len(buf) }
     requires { j < len(buf) }
+    requires { buf[i] + buf[j] >= -9223372036854775808 && buf[i] + buf[j] <= 9223372036854775807 }
     ensures { result == buf[i] + buf[j] }
 {
     buf[i] + buf[j]

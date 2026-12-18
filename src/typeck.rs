@@ -456,7 +456,13 @@ impl TypeChecker {
                     return Ok(ConstVal::I64(iv));
                 }
                 if let ConstVal::I64(v) = self.eval_const_expr(inner, &Ty::I64)? {
-                    Ok(ConstVal::I64(v.wrapping_neg()))
+                    v.checked_neg().map(ConstVal::I64).ok_or_else(|| {
+                        Diagnostic::new(
+                            DiagStage::TypeCheck,
+                            Some(expr.span),
+                            "overflowing i64 const negation",
+                        )
+                    })
                 } else {
                     unreachable!()
                 }
@@ -474,7 +480,13 @@ impl TypeChecker {
                     return Ok(ConstVal::I32(iv));
                 }
                 if let ConstVal::I32(v) = self.eval_const_expr(inner, &Ty::I32)? {
-                    Ok(ConstVal::I32(v.wrapping_neg()))
+                    v.checked_neg().map(ConstVal::I32).ok_or_else(|| {
+                        Diagnostic::new(
+                            DiagStage::TypeCheck,
+                            Some(expr.span),
+                            "overflowing i32 const negation",
+                        )
+                    })
                 } else {
                     unreachable!()
                 }
@@ -528,6 +540,122 @@ impl TypeChecker {
                     )
                 })?;
                 Ok(ConstVal::I64(r))
+            }
+            (ExprKind::Binary { op, lhs, rhs }, Ty::I32) => {
+                let ConstVal::I32(a) = self.eval_const_expr(lhs, &Ty::I32)? else {
+                    unreachable!()
+                };
+                let ConstVal::I32(b) = self.eval_const_expr(rhs, &Ty::I32)? else {
+                    unreachable!()
+                };
+                let r = match op {
+                    BinOp::Add => a.checked_add(b),
+                    BinOp::Sub => a.checked_sub(b),
+                    BinOp::Mul => a.checked_mul(b),
+                    BinOp::Div if b != 0 => a.checked_div(b),
+                    BinOp::Rem if b != 0 => a.checked_rem(b),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagStage::TypeCheck,
+                        Some(expr.span),
+                        "invalid or overflowing i32 const expression",
+                    )
+                })?;
+                Ok(ConstVal::I32(r))
+            }
+            (ExprKind::Binary { op, lhs, rhs }, Ty::U32) => {
+                let ConstVal::U32(a) = self.eval_const_expr(lhs, &Ty::U32)? else {
+                    unreachable!()
+                };
+                let ConstVal::U32(b) = self.eval_const_expr(rhs, &Ty::U32)? else {
+                    unreachable!()
+                };
+                let r = match op {
+                    BinOp::Add => a.checked_add(b),
+                    BinOp::Sub => a.checked_sub(b),
+                    BinOp::Mul => a.checked_mul(b),
+                    BinOp::Div if b != 0 => a.checked_div(b),
+                    BinOp::Rem if b != 0 => a.checked_rem(b),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagStage::TypeCheck,
+                        Some(expr.span),
+                        "invalid or overflowing u32 const expression",
+                    )
+                })?;
+                Ok(ConstVal::U32(r))
+            }
+            (ExprKind::Binary { op, lhs, rhs }, Ty::U8) => {
+                let ConstVal::U8(a) = self.eval_const_expr(lhs, &Ty::U8)? else {
+                    unreachable!()
+                };
+                let ConstVal::U8(b) = self.eval_const_expr(rhs, &Ty::U8)? else {
+                    unreachable!()
+                };
+                let r = match op {
+                    BinOp::Add => a.checked_add(b),
+                    BinOp::Sub => a.checked_sub(b),
+                    BinOp::Mul => a.checked_mul(b),
+                    BinOp::Div if b != 0 => a.checked_div(b),
+                    BinOp::Rem if b != 0 => a.checked_rem(b),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        DiagStage::TypeCheck,
+                        Some(expr.span),
+                        "invalid or overflowing u8 const expression",
+                    )
+                })?;
+                Ok(ConstVal::U8(r))
+            }
+            (ExprKind::Binary { op, lhs, rhs }, Ty::F64) => {
+                let ConstVal::F64(a) = self.eval_const_expr(lhs, &Ty::F64)? else {
+                    unreachable!()
+                };
+                let ConstVal::F64(b) = self.eval_const_expr(rhs, &Ty::F64)? else {
+                    unreachable!()
+                };
+                let r = match op {
+                    BinOp::Add => a + b,
+                    BinOp::Sub => a - b,
+                    BinOp::Mul => a * b,
+                    BinOp::Div => a / b,
+                    _ => {
+                        return Err(Diagnostic::new(
+                            DiagStage::TypeCheck,
+                            Some(expr.span),
+                            "unsupported f64 const operator",
+                        ));
+                    }
+                };
+                Ok(ConstVal::F64(r))
+            }
+            (ExprKind::Binary { op, lhs, rhs }, Ty::Bool) => {
+                let ConstVal::Bool(a) = self.eval_const_expr(lhs, &Ty::Bool)? else {
+                    unreachable!()
+                };
+                let ConstVal::Bool(b) = self.eval_const_expr(rhs, &Ty::Bool)? else {
+                    unreachable!()
+                };
+                let r = match op {
+                    BinOp::And => a && b,
+                    BinOp::Or => a || b,
+                    BinOp::Eq => a == b,
+                    BinOp::Ne => a != b,
+                    _ => {
+                        return Err(Diagnostic::new(
+                            DiagStage::TypeCheck,
+                            Some(expr.span),
+                            "unsupported bool const operator",
+                        ));
+                    }
+                };
+                Ok(ConstVal::Bool(r))
             }
             (ExprKind::Binary { op, lhs, rhs }, Ty::Usize) => {
                 let ConstVal::Usize(a) = self.eval_const_expr(lhs, &Ty::Usize)? else {
@@ -1515,7 +1643,7 @@ impl<'a> FnChecker<'a> {
                             lhs: Box::new(lhs_read),
                             rhs: Box::new(rhs_mir),
                             div_check_id,
-                            div_proved: false,
+                            div_proved: place.ty.is_float(),
                         },
                         ty: place.ty.clone(),
                         span: stmt.span,
@@ -2421,19 +2549,12 @@ impl<'a> FnChecker<'a> {
                         .unwrap_or(&Ty::I64);
                     let me = self.check_expr(inner, Some(hint), mode)?;
                     if mode.is_spec() && me.ty == Ty::Usize {
-                        let casted = MirExpr {
-                            kind: MirExprKind::Cast {
-                                expr: Box::new(me),
-                                from: Ty::Usize,
-                                to: Ty::I64,
-                            },
-                            ty: Ty::I64,
-                            span: inner.span,
-                        };
+                        // Specification arithmetic evaluates in mathematical Z, so negating a
+                        // `usize` does not perform a truncating runtime cast to `i64`.
                         return Ok(MirExpr {
                             kind: MirExprKind::Unary {
                                 op: MirUnaryOp::Neg,
-                                expr: Box::new(casted),
+                                expr: Box::new(me),
                             },
                             ty: Ty::I64,
                             span: expr.span,
@@ -3499,7 +3620,7 @@ impl<'a> FnChecker<'a> {
         let lhs_is_lit = matches!(lhs.kind, ExprKind::IntLit(_));
         let rhs_is_lit = matches!(rhs.kind, ExprKind::IntLit(_));
 
-        let (mut l, mut r) = if lhs_is_lit && !rhs_is_lit {
+        let (l, r) = if lhs_is_lit && !rhs_is_lit {
             let r = self.check_expr(rhs, hint, mode)?;
             let l = self.check_expr(lhs, Some(&r.ty), mode)?;
             (l, r)
@@ -3511,32 +3632,8 @@ impl<'a> FnChecker<'a> {
 
         if l.ty != r.ty {
             if mode.is_spec() && l.ty.is_int() && r.ty.is_int() {
-                if l.ty != Ty::I64 {
-                    let from = l.ty.clone();
-                    let sp = l.span;
-                    l = MirExpr {
-                        kind: MirExprKind::Cast {
-                            expr: Box::new(l),
-                            from,
-                            to: Ty::I64,
-                        },
-                        ty: Ty::I64,
-                        span: sp,
-                    };
-                }
-                if r.ty != Ty::I64 {
-                    let from = r.ty.clone();
-                    let sp = r.span;
-                    r = MirExpr {
-                        kind: MirExprKind::Cast {
-                            expr: Box::new(r),
-                            from,
-                            to: Ty::I64,
-                        },
-                        ty: Ty::I64,
-                        span: sp,
-                    };
-                }
+                // Specification arithmetic/comparisons evaluate in mathematical Z; keep
+                // operands uncast so e.g. `usize` values >= 2^63 never silently wrap as `i64`.
             } else {
                 return Err(Diagnostic::new(
                     DiagStage::TypeCheck,

@@ -36,8 +36,12 @@ impl VerificationReport {
         for f in &self.functions {
             let total_tag = if f.is_total { " [total]" } else { "" };
             out.push_str(&format!(
-                "  fn {}{}: {} obligations proved, {} bounds checks eliminated\n",
-                f.name, total_tag, f.obligations_proved, f.bounds_checks_eliminated
+                "  fn {}{}: {} obligations proved, {} bounds checks eliminated, {} div checks eliminated\n",
+                f.name,
+                total_tag,
+                f.obligations_proved,
+                f.bounds_checks_eliminated,
+                f.div_checks_eliminated
             ));
             for assume in &f.trusted_assumptions {
                 out.push_str(&format!("    ! trusted assumption (unsafe): {assume}\n"));
@@ -374,8 +378,7 @@ impl<'a> FnVerifier<'a> {
 
     fn fresh_sym_val(&mut self, base_name: &str, ty: &Ty, path: &mut Vec<Formula>) -> SymVal {
         match ty {
-            Ty::I64 => SymVal::Int(Term::var(base_name)),
-            Ty::Usize | Ty::U8 | Ty::U32 | Ty::I32 => {
+            Ty::I64 | Ty::Usize | Ty::U8 | Ty::U32 | Ty::I32 => {
                 let t = Term::var(base_name);
                 push_int_bounds(&t, ty, path);
                 SymVal::Int(t)
@@ -391,7 +394,7 @@ impl<'a> FnVerifier<'a> {
             Ty::Unit => SymVal::Unit,
             Ty::Str => {
                 let len = Term::var(format!("len({base_name})"));
-                path.push(Formula::ge(len.clone(), Term::Const(0)));
+                push_int_bounds(&len, &Ty::Usize, path);
                 SymVal::Container {
                     arr: Term::var(format!("{base_name}_data")),
                     len,
@@ -403,7 +406,7 @@ impl<'a> FnVerifier<'a> {
             },
             Ty::SliceRef { .. } => {
                 let len = Term::var(format!("len({base_name})"));
-                path.push(Formula::ge(len.clone(), Term::Const(0)));
+                push_int_bounds(&len, &Ty::Usize, path);
                 SymVal::Container {
                     arr: Term::var(base_name),
                     len,
@@ -856,7 +859,7 @@ impl<'a> FnVerifier<'a> {
 
     fn inject_type_invariants(&self, val: &SymVal, ty: &Ty, path: &mut Vec<Formula>) {
         match (val, ty) {
-            (SymVal::Int(t), Ty::Usize | Ty::U8 | Ty::U32 | Ty::I32) => {
+            (SymVal::Int(t), Ty::I64 | Ty::Usize | Ty::U8 | Ty::U32 | Ty::I32) => {
                 push_int_bounds(t, ty, path);
             }
             (SymVal::Enum { tag, .. }, Ty::Enum(eid)) => {
@@ -1146,7 +1149,10 @@ impl<'a> FnVerifier<'a> {
                     "array/slice index out of bounds",
                 )?;
                 let sel = Term::Select(Box::new(arr_term), Box::new(idx_term));
-                Ok((self.term_to_symval(sel, &place.ty), Flow::Next))
+                Ok((
+                    self.term_to_symval(sel, &place.ty, &mut state.path),
+                    Flow::Next,
+                ))
             }
         }
     }
@@ -1174,13 +1180,18 @@ impl<'a> FnVerifier<'a> {
         }
     }
 
-    fn term_to_symval(&self, t: Term, ty: &Ty) -> SymVal {
+    fn term_to_symval(&self, t: Term, ty: &Ty, path: &mut Vec<Formula>) -> SymVal {
         match ty {
             Ty::Bool => SymVal::Bool(Formula::Ne(t, Term::Const(0))),
             Ty::F64 => SymVal::Float(t.to_string()),
             Ty::HeapPtr(_) => SymVal::HeapPtr(t),
             Ty::Unit => SymVal::Unit,
-            _ => SymVal::Int(t),
+            _ => {
+                if ty.is_int() {
+                    push_int_bounds(&t, ty, path);
+                }
+                SymVal::Int(t)
+            }
         }
     }
 
@@ -1510,7 +1521,10 @@ impl<'a> FnVerifier<'a> {
                     "array/slice index out of bounds",
                 )?;
                 let sel = Term::Select(Box::new(arr_t), Box::new(idx_t));
-                Ok((self.term_to_symval(sel, &expr.ty), Flow::Next))
+                Ok((
+                    self.term_to_symval(sel, &expr.ty, &mut state.path),
+                    Flow::Next,
+                ))
             }
             MirExprKind::Len(inner) => {
                 let (v, flow) = self.verify_expr(inner, state)?;
@@ -1744,7 +1758,7 @@ impl<'a> FnVerifier<'a> {
                         &callee_pre_state,
                         Some(&ret_val),
                     )?;
-                    state.path.push(ens_f);
+                    push_simplified_fact(&mut state.path, ens_f);
                 }
 
                 Ok((ret_val, Flow::Next))
@@ -1831,7 +1845,7 @@ impl<'a> FnVerifier<'a> {
                         &ext_pre_state,
                         Some(&ret_val),
                     )?;
-                    state.path.push(ens_f);
+                    push_simplified_fact(&mut state.path, ens_f);
                 }
 
                 Ok((ret_val, Flow::Next))
@@ -2348,10 +2362,32 @@ fn eval_spec_val(
             if *to == Ty::Bool {
                 return Ok(SymVal::Bool(v.as_bool()));
             }
+            if from == to {
+                return Ok(v);
+            }
+            if matches!(to, Ty::HeapPtr(_)) {
+                return Ok(SymVal::HeapPtr(v.as_int()));
+            }
             if let SymVal::Int(Term::Const(c)) = v {
                 return Ok(SymVal::Int(Term::Const(wrap_int_const(c, to))));
             }
-            Ok(v)
+            if cast_always_preserves_value(from, to) {
+                return Ok(v);
+            }
+            let t = v.as_int();
+            if let Some((lo, hi)) = int_width_bounds(to) {
+                let in_range = Formula::and(vec![
+                    Formula::ge(t.clone(), Term::Const(lo)),
+                    Formula::Le(t.clone(), Term::Const(hi)),
+                ]);
+                if matches!(prove(&state.path, &in_range), ProofResult::Proved) {
+                    return Ok(SymVal::Int(t));
+                }
+            }
+            Ok(SymVal::Int(Term::Uninterp(
+                format!("cast_{}", int_ty_tag(to)),
+                vec![t],
+            )))
         }
         MirExprKind::Unary { op, expr: inner } => {
             let v = eval_spec_val(program, scope, inner, state, entry_state, ret_val)?;
@@ -2680,8 +2716,34 @@ fn int_width_bounds(ty: &Ty) -> Option<(i128, i128)> {
         Ty::U8 => Some((0, 255)),
         Ty::U32 => Some((0, u32::MAX as i128)),
         Ty::I32 => Some((i32::MIN as i128, i32::MAX as i128)),
+        Ty::Usize => Some((0, u64::MAX as i128)),
+        Ty::I64 => Some((i64::MIN as i128, i64::MAX as i128)),
         _ => None,
     }
+}
+
+fn int_ty_tag(ty: &Ty) -> &'static str {
+    match ty {
+        Ty::U8 => "u8",
+        Ty::U32 => "u32",
+        Ty::I32 => "i32",
+        Ty::Usize => "usize",
+        Ty::I64 => "i64",
+        _ => "int",
+    }
+}
+
+fn cast_always_preserves_value(from: &Ty, to: &Ty) -> bool {
+    if from == to {
+        return true;
+    }
+    matches!((from, to), (Ty::Bool, t) if t.is_int())
+        || matches!(
+            (from, to),
+            (Ty::U8, Ty::U32 | Ty::Usize | Ty::I32 | Ty::I64)
+                | (Ty::U32, Ty::Usize | Ty::I64)
+                | (Ty::I32, Ty::I64)
+        )
 }
 
 fn wrap_int_const(val: i128, ty: &Ty) -> i128 {
@@ -2689,6 +2751,8 @@ fn wrap_int_const(val: i128, ty: &Ty) -> i128 {
         Ty::U8 => (val as u8) as i128,
         Ty::U32 => (val as u32) as i128,
         Ty::I32 => (val as i32) as i128,
+        Ty::Usize => (val as u64) as i128,
+        Ty::I64 => (val as i64) as i128,
         _ => val,
     }
 }
@@ -2699,18 +2763,40 @@ fn push_unique(path: &mut Vec<Formula>, f: Formula) {
     }
 }
 
+/// Simplifies postcondition facts via sound Modus Ponens so resolved implications
+/// (e.g. `Vec::push`'s `old(self.len) < u64::MAX ==> self.len == old(self.len) + 1`)
+/// do not accumulate as disjunctions and blow up the solver's DNF case-split budget.
+fn push_simplified_fact(path: &mut Vec<Formula>, f: Formula) {
+    match f {
+        Formula::True => {}
+        Formula::And(items) => {
+            for item in items {
+                push_simplified_fact(path, item);
+            }
+        }
+        Formula::Implies(cond, concl) => {
+            if matches!(prove(path, &cond), ProofResult::Proved) {
+                push_simplified_fact(path, *concl);
+            } else if matches!(
+                prove(path, &Formula::not((*cond).clone())),
+                ProofResult::Proved
+            ) {
+                // Antecedent is contradictory; implication is vacuously true.
+            } else {
+                push_unique(path, Formula::Implies(cond, concl));
+            }
+        }
+        other => push_unique(path, other),
+    }
+}
+
 fn push_int_bounds(t: &Term, ty: &Ty, path: &mut Vec<Formula>) {
     if matches!(t, Term::Const(_)) {
         return;
     }
-    match ty {
-        Ty::Usize => push_unique(path, Formula::ge(t.clone(), Term::Const(0))),
-        _ => {
-            if let Some((lo, hi)) = int_width_bounds(ty) {
-                push_unique(path, Formula::ge(t.clone(), Term::Const(lo)));
-                push_unique(path, Formula::Le(t.clone(), Term::Const(hi)));
-            }
-        }
+    if let Some((lo, hi)) = int_width_bounds(ty) {
+        push_unique(path, Formula::ge(t.clone(), Term::Const(lo)));
+        push_unique(path, Formula::Le(t.clone(), Term::Const(hi)));
     }
 }
 

@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use rattle_arm::span::DiagStage;
 use rattle_arm::target::Target;
 use rattle_arm::{
     CompileOptions, build_executable, build_test_executable, cert, check_source_with_dir,
@@ -187,8 +188,21 @@ fn run_cli() -> Result<ExitCode, String> {
 
     match cmd {
         "check" => {
-            let (_, report) = check_source_with_dir(&source, base_dir.as_deref(), unproved)
-                .map_err(|d| d.render(&filename, &source))?;
+            let (_, report) = match check_source_with_dir(&source, base_dir.as_deref(), unproved) {
+                Ok(res) => res,
+                Err(d) => {
+                    let rendered = d.render(&filename, &source);
+                    if d.stage == DiagStage::Verifier
+                        && let Some(cp) = cert_path
+                    {
+                        let json = cert::render_unprovable_certificate_json(
+                            &filename, &source, target, &rendered,
+                        );
+                        let _ = std::fs::write(&cp, json);
+                    }
+                    return Err(rendered);
+                }
+            };
             if let Some(rep) = report {
                 print!("{}", rep.render());
                 if let Some(cp) = cert_path {
@@ -200,6 +214,13 @@ fn run_cli() -> Result<ExitCode, String> {
                 }
             } else {
                 println!("Type-check succeeded (proofs skipped via --unproved).");
+                if let Some(cp) = cert_path {
+                    let json = cert::render_unproved_certificate_json(&filename, &source, target);
+                    std::fs::write(&cp, json).map_err(|e| {
+                        format!("failed to write certificate '{}': {e}", cp.display())
+                    })?;
+                    println!("Wrote verification certificate -> {}", cp.display());
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -228,8 +249,21 @@ fn run_cli() -> Result<ExitCode, String> {
                     PathBuf::from(stem)
                 }
             });
-            let artifact = build_executable(&source, &out_path, &opts, emit_obj)
-                .map_err(|d| d.render(&filename, &source))?;
+            let artifact = match build_executable(&source, &out_path, &opts, emit_obj) {
+                Ok(a) => a,
+                Err(d) => {
+                    let rendered = d.render(&filename, &source);
+                    if d.stage == DiagStage::Verifier
+                        && let Some(cp) = cert_path
+                    {
+                        let json = cert::render_unprovable_certificate_json(
+                            &filename, &source, target, &rendered,
+                        );
+                        let _ = std::fs::write(&cp, json);
+                    }
+                    return Err(rendered);
+                }
+            };
             if let Some(rep) = &artifact.report {
                 print!("{}", rep.render());
                 if let Some(cp) = cert_path {
@@ -239,6 +273,11 @@ fn run_cli() -> Result<ExitCode, String> {
                     })?;
                     println!("Wrote verification certificate -> {}", cp.display());
                 }
+            } else if let Some(cp) = cert_path {
+                let json = cert::render_unproved_certificate_json(&filename, &source, target);
+                std::fs::write(&cp, json)
+                    .map_err(|e| format!("failed to write certificate '{}': {e}", cp.display()))?;
+                println!("Wrote verification certificate -> {}", cp.display());
             }
             println!(
                 "Built {} for {} -> {}",

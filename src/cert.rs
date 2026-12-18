@@ -30,10 +30,15 @@ pub fn render_certificate_json(
         .map(|f| f.trusted_assumptions.len())
         .sum();
     let ffi_total: usize = report.functions.iter().map(|f| f.ffi_calls.len()).sum();
+    let status = if trusted_total > 0 {
+        "proved_with_assumptions"
+    } else {
+        "proved"
+    };
 
     let mut out = String::new();
     out.push_str("{\n");
-    let _ = writeln!(out, "  \"schema_version\": \"1.0\",");
+    let _ = writeln!(out, "  \"schema_version\": \"1.1\",");
     let _ = writeln!(out, "  \"compiler\": \"rattlec\",");
     let _ = writeln!(
         out,
@@ -47,7 +52,10 @@ pub fn render_certificate_json(
         "  \"target\": \"{}\",",
         escape_json_str(target.triple())
     );
+    out.push_str("  \"verification_mode\": \"verified\",\n");
+    out.push_str("  \"arithmetic_semantics\": \"wrapping\",\n");
     out.push_str("  \"verified\": true,\n");
+    let _ = writeln!(out, "  \"status\": \"{status}\",");
     out.push_str("  \"summary\": {\n");
     let _ = writeln!(
         out,
@@ -73,8 +81,14 @@ pub fn render_certificate_json(
     } else {
         out.push_str("  \"functions\": [\n");
         for (idx, func) in report.functions.iter().enumerate() {
+            let fn_status = if func.trusted_assumptions.is_empty() {
+                "proved"
+            } else {
+                "proved_with_assumptions"
+            };
             out.push_str("    {\n");
             let _ = writeln!(out, "      \"name\": \"{}\",", escape_json_str(&func.name));
+            let _ = writeln!(out, "      \"status\": \"{fn_status}\",");
             let _ = writeln!(out, "      \"total\": {},", func.is_total);
             let _ = writeln!(
                 out,
@@ -129,6 +143,80 @@ pub fn render_certificate_json(
         out.push_str("  ]\n");
     }
 
+    out.push_str("}\n");
+    out
+}
+
+/// Renders a JSON certificate for `--unproved` builds where static proofs were skipped
+/// and runtime checks remain enabled.
+pub fn render_unproved_certificate_json(filename: &str, source: &str, target: Target) -> String {
+    render_non_verified_certificate_json(
+        filename,
+        source,
+        target,
+        "unproved",
+        "runtime_checked",
+        None,
+    )
+}
+
+/// Renders a JSON certificate when static verification failed (`status: "unprovable"`).
+pub fn render_unprovable_certificate_json(
+    filename: &str,
+    source: &str,
+    target: Target,
+    error: &str,
+) -> String {
+    render_non_verified_certificate_json(
+        filename,
+        source,
+        target,
+        "verified",
+        "unprovable",
+        Some(error),
+    )
+}
+
+fn render_non_verified_certificate_json(
+    filename: &str,
+    source: &str,
+    target: Target,
+    verification_mode: &str,
+    status: &str,
+    error: Option<&str>,
+) -> String {
+    let source_hash = fnv1a64_hex(source);
+    let mut out = String::new();
+    out.push_str("{\n");
+    let _ = writeln!(out, "  \"schema_version\": \"1.1\",");
+    let _ = writeln!(out, "  \"compiler\": \"rattlec\",");
+    let _ = writeln!(
+        out,
+        "  \"compiler_version\": \"{}\",",
+        escape_json_str(env!("CARGO_PKG_VERSION"))
+    );
+    let _ = writeln!(out, "  \"file\": \"{}\",", escape_json_str(filename));
+    let _ = writeln!(out, "  \"source_fnv1a64\": \"{source_hash}\",");
+    let _ = writeln!(
+        out,
+        "  \"target\": \"{}\",",
+        escape_json_str(target.triple())
+    );
+    let _ = writeln!(out, "  \"verification_mode\": \"{verification_mode}\",");
+    out.push_str("  \"arithmetic_semantics\": \"wrapping\",\n");
+    out.push_str("  \"verified\": false,\n");
+    let _ = writeln!(out, "  \"status\": \"{status}\",");
+    if let Some(err) = error {
+        let _ = writeln!(out, "  \"error\": \"{}\",", escape_json_str(err));
+    }
+    out.push_str("  \"summary\": {\n");
+    out.push_str("    \"obligations_proved\": 0,\n");
+    out.push_str("    \"bounds_checks_eliminated\": 0,\n");
+    out.push_str("    \"div_checks_eliminated\": 0,\n");
+    out.push_str("    \"trusted_assumptions_count\": 0,\n");
+    out.push_str("    \"ffi_calls_count\": 0\n");
+    out.push_str("  },\n");
+    out.push_str("  \"functions\": []\n");
     out.push_str("}\n");
     out
 }

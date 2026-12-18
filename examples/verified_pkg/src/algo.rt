@@ -61,7 +61,7 @@ pub fn init_buffer(buf: &mut [i64], val: i64)
 #[total]
 pub fn safe_average(scores: &[i64]) -> OptionI64 {
     let n = len(scores);
-    if n == 0 {
+    if n == 0 || n > 9223372036854775807 {
         OptionI64::None
     } else {
         let total = sum_i64(scores);

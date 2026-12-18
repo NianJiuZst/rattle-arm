@@ -7,6 +7,7 @@
 
 #[total]
 fn binary_search(arr: &[i64], target: i64) -> i64
+    requires { len(arr) <= 9223372036854775807 }
     ensures { result >= -1 && result < len(arr) }
 {
     let mut lo: usize = 0;

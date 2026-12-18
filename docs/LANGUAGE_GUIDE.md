@@ -66,7 +66,8 @@ For compiler internals, monomorphization, packed heap layout, C ABI details, and
 Explicit conversions use `as`:
 - Integer-to-integer across `i64`, `i32`, `usize`, `u32`, `u8`, `bool`-to-integer, integer-to-`f64`, and `f64`-to-integer are supported.
 - **Verification rule**: casting a **signed** integer (`i64`, `i32`) to an **unsigned** integer (`usize`, `u32`, `u8`) generates a static proof obligation that the source value is non-negative (`x >= 0`).
-- **Narrow integer arithmetic**: operations on `u8`, `i32`, and `u32` emit exact truncation/sign-extension (`NarrowInt`) in codegen and preserve width range invariants (`0..=255`, `-2147483648..=2147483647`, `0..=4294967295`) in the verifier.
+- **Integer arithmetic & overflow semantics**: All 5 integer types (`i64`, `i32`, `usize`, `u32`, `u8`) use deterministic fixed-width **two's-complement wrapping arithmetic** at runtime across ARM64, x86-64, and `-O` constant folding (including `MIN / -1 == MIN` and `MIN % -1 == 0` for signed types; x86-64 guards `idivq` so it never traps with `SIGFPE`). Shift counts are hardware-masked (`mod 64`).
+- **Narrow & 64-bit integer verification**: The verifier tracks exact width bounds for all 5 integer types (`u8`: `0..=255`, `u32`: `0..=4294967295`, `i32`: `-2147483648..=2147483647`, `usize`: `0..=18446744073709551615`, `i64`: `-9223372036854775808..=9223372036854775807`). Runtime arithmetic results (`+`, `-`, `*`, `/`, `%`, unary `-`, shifts) and narrowing/sign-changing casts (`usize -> i64`, `u32 -> i32`, `i64 -> i32/u32/u8`, etc.) preserve exact mathematical terms only when provably in range; otherwise they become fresh width-bounded symbolic values. Consequently, `fn increment(x: i64) -> i64 ensures { result > x } { x + 1 }` is rejected unless an overflow-preventing precondition like `requires { x < 9223372036854775807 }` is supplied.
 - **Floating-point division**: IEEE-754 `f64` division does **not** emit integer division-by-zero checks or traps.
 
 ### 2.2 Compile-Time Constants (`const`)
@@ -352,9 +353,10 @@ pub fn swap_at(arr: &mut [i64], i: usize, j: usize)
   - `result` refers to the function's return value (valid only in `ensures`).
   - `old(expr)` evaluates `expr` in the function's entry state (valid only in `ensures`).
 - **`decreases { M }`**: Integer termination measure, proved non-negative (`M >= 0`) on entry and strictly smaller (`0 <= M_call < M_entry`) at every self-recursive call.
-- **Numeric invariants in specifications**:
-  - `usize` is always `>= 0`; `u8` is bounded to `0..=255`; `u32` to `0..=4294967295`; `i32` to `-2147483648..=2147483647`.
-  - Casting signed (`i64`, `i32`) to unsigned (`usize`, `u32`, `u8`) requires proving `>= 0`.
+- **Numeric invariants & contract arithmetic (`Z`)**:
+  - Runtime integer types carry exact width bounds in the verifier: `u8` (`0..=255`), `u32` (`0..=4294967295`), `i32` (`-2147483648..=2147483647`), `usize` (`0..=18446744073709551615`), and `i64` (`-9223372036854775808..=9223372036854775807`).
+  - **Specification expressions** (`requires`, `ensures`, `invariant`, `decreases`, `assert`, `assume`) evaluate integer arithmetic and implicit mixed-integer comparisons in **unbounded mathematical integers `Z`**. Explicit `as` casts inside specs wrap when not provably in range. To reason about wrapping runtime arithmetic (e.g., `x + 1`), bind it in code (`let y = x + 1; assert { y > x };`) rather than writing `assert { x + 1 > x };` directly in `Z`.
+  - Casting signed (`i64`, `i32`) to unsigned (`usize`, `u32`, `u8`) requires proving `>= 0`; narrowing/sign-changing casts (`usize -> i64`, `u32 -> i32`, etc.) preserve exact values only when provably in the target range.
   - Concrete IEEE-754 `f64` literals fold in arithmetic, negation, and comparisons (e.g., `sqrt(16.0)` satisfies `requires { x >= 0.0 }`); symbolic `f64` comparisons use NaN-safe predicates (`fcmp_<op>(lhs, rhs) != 0`), and `f64` division requires no integer div-by-zero proof.
 - **Specification conveniences**:
   - `==>` (logical implication) is available in all contract clauses, `assert`, and `assume`.
@@ -530,13 +532,13 @@ Rattle-ARM bundles 11 embedded standard library modules written in `.rt` itself�
 #### `std::math`
 | Function | Signature & Contracts |
 |---|---|
-| `abs_i64` | `#[total] pub fn abs_i64(x: i64) -> i64` — `ensures { result >= 0 }`, `ensures { x >= 0 ==> result == x }`, `ensures { x < 0 ==> result == -x }` |
+| `abs_i64` | `#[total] pub fn abs_i64(x: i64) -> i64` — `requires { x > -9223372036854775808 }`, `ensures { result >= 0 }`, `ensures { x >= 0 ==> result == x }`, `ensures { x < 0 ==> result == -x }` |
 | `min_i64` | `#[total] pub fn min_i64(a: i64, b: i64) -> i64` — `ensures { result <= a && result <= b }`, `ensures { result == a \|\| result == b }` |
 | `max_i64` | `#[total] pub fn max_i64(a: i64, b: i64) -> i64` — `ensures { result >= a && result >= b }`, `ensures { result == a \|\| result == b }` |
 | `clamp_i64` | `#[total] pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64` — `requires { lo <= hi }`, `ensures { result >= lo && result <= hi }` |
 | `min_usize` | `#[total] pub fn min_usize(a: usize, b: usize) -> usize` — `ensures { result <= a && result <= b }` |
 | `max_usize` | `#[total] pub fn max_usize(a: usize, b: usize) -> usize` — `ensures { result >= a && result >= b }` |
-| `checked_div_i64` | `#[total] pub fn checked_div_i64(a: i64, b: i64) -> OptionI64` — returns `OptionI64::None` when `b == 0` |
+| `checked_div_i64` | `#[total] pub fn checked_div_i64(a: i64, b: i64) -> OptionI64` — returns `OptionI64::None` when `b == 0` or `(a == -9223372036854775808 && b == -1)` |
 
 #### `std::mem`
 | Function | Signature & Contracts |
@@ -566,7 +568,7 @@ Growable heap array `pub struct Vec<T>` with proved length contracts (explicit m
 - `#[total] len(&self) -> usize` — `ensures { result == self.len }`
 - `#[total] cap(&self) -> usize` — `ensures { result == self.cap }`
 - `#[total] is_empty(&self) -> bool` — `ensures { result == (self.len == 0) }`
-- `push(&mut self, val: T)` — `ensures { self.len == old(self.len) + 1 }`
+- `push(&mut self, val: T)` — `ensures { old(self.len) < 18446744073709551615 ==> self.len == old(self.len) + 1 }`
 - `pop(&mut self) -> Option<T>` — `ensures { (old(self.len) == 0 ==> self.len == 0) && (old(self.len) > 0 ==> self.len == old(self.len) - 1) }`
 - `#[total] at(&self, index: usize) -> T` — `requires { index < self.len }`
 - `#[total] set(&mut self, index: usize, val: T)` — `requires { index < self.len }`, `ensures { self.len == old(self.len) }`
@@ -581,8 +583,8 @@ Growable UTF-8 buffer `pub struct String` with proved length contracts (explicit
 - `String::from_str(s: str) -> String` — `ensures { result.len == len(s) }`
 - `#[total] len(&self) -> usize` — `ensures { result == self.len }`
 - `#[total] is_empty(&self) -> bool` — `ensures { result == (self.len == 0) }`
-- `push_byte(&mut self, b: u8)` — `ensures { self.len == old(self.len) + 1 }`
-- `push_str(&mut self, s: str)` — `ensures { self.len == old(self.len) + len(s) }`
+- `push_byte(&mut self, b: u8)` — `ensures { old(self.len) < 18446744073709551615 ==> self.len == old(self.len) + 1 }`
+- `push_str(&mut self, s: str)` — `ensures { old(self.len) <= 18446744073709551615 - len(s) ==> self.len == old(self.len) + len(s) }`
 - `push_i64(&mut self, v: i64)`
 - `#[total] byte_at(&self, i: usize) -> u8` — `requires { i < self.len }`
 - `as_str(&self) -> str`, `eq_str(&self, other: str) -> bool`, `hash(&self) -> usize` (FNV-1a)
@@ -727,7 +729,7 @@ rattlec test examples/verified_pkg/src/algo.rt
 ### 8.2 Key Flags
 
 - **`-O` / `--opt` / `--release`**: Enables CFG MIR optimization passes (constant folding, copy/dead-code elimination, CFG cleanup) prior to assembly emission. Automatically enabled when `opt = true` is set in `rattle.toml`.
-- **`--emit-cert <path.json>`**: Writes a machine-readable JSON verification certificate (`schema_version: "1.0"`) on successful `check` or `build`, recording `source_fnv1a64`, `target`, `summary` (`obligations_proved`, `bounds_checks_eliminated`, `div_checks_eliminated`, `trusted_assumptions_count`, `ffi_calls_count`), and per-function `trusted_assumptions` and `ffi_calls` arrays.
+- **`--emit-cert <path.json>`**: Writes a machine-readable JSON verification certificate (`schema_version: "1.1"`) on `check` or `build`, recording `source_fnv1a64`, `target`, `verification_mode` (`"verified"` | `"unproved"`), `arithmetic_semantics` (`"wrapping"`), `verified`, `status` (`"proved"` | `"proved_with_assumptions"` | `"runtime_checked"` | `"unprovable"`), `summary` (`obligations_proved`, `bounds_checks_eliminated`, `div_checks_eliminated`, `trusted_assumptions_count`, `ffi_calls_count`), and per-function `status`, `trusted_assumptions`, and `ffi_calls` arrays. Failed verification still exits `1` and writes `status: "unprovable"` with `error`.
 - **`--target <triple>`**: Selects the output architecture/OS ABI for `build` and `emit-asm`:
   - `aarch64-apple-darwin` — macOS ARM64 (Apple Silicon, Mach-O)
   - `aarch64-unknown-linux-gnu` — Linux ARM64 (ELF)

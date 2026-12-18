@@ -26,7 +26,10 @@ impl Term {
 
     pub fn add(a: Term, b: Term) -> Self {
         match (&a, &b) {
-            (Term::Const(x), Term::Const(y)) => Term::Const(x.saturating_add(*y)),
+            (Term::Const(x), Term::Const(y)) => match x.checked_add(*y) {
+                Some(z) => Term::Const(z),
+                None => Term::Add(Box::new(a), Box::new(b)),
+            },
             (Term::Const(0), _) => b,
             (_, Term::Const(0)) => a,
             _ => Term::Add(Box::new(a), Box::new(b)),
@@ -35,7 +38,10 @@ impl Term {
 
     pub fn sub(a: Term, b: Term) -> Self {
         match (&a, &b) {
-            (Term::Const(x), Term::Const(y)) => Term::Const(x.saturating_sub(*y)),
+            (Term::Const(x), Term::Const(y)) => match x.checked_sub(*y) {
+                Some(z) => Term::Const(z),
+                None => Term::Sub(Box::new(a), Box::new(b)),
+            },
             (_, Term::Const(0)) => a,
             _ if a == b => Term::Const(0),
             _ => Term::Sub(Box::new(a), Box::new(b)),
@@ -44,7 +50,10 @@ impl Term {
 
     pub fn neg(a: Term) -> Self {
         match a {
-            Term::Const(x) => Term::Const(x.saturating_neg()),
+            Term::Const(x) => match x.checked_neg() {
+                Some(z) => Term::Const(z),
+                None => Term::Neg(Box::new(a)),
+            },
             Term::Neg(inner) => *inner,
             other => Term::Neg(Box::new(other)),
         }
@@ -52,7 +61,10 @@ impl Term {
 
     pub fn mul(a: Term, b: Term) -> Self {
         match (&a, &b) {
-            (Term::Const(x), Term::Const(y)) => Term::Const(x.saturating_mul(*y)),
+            (Term::Const(x), Term::Const(y)) => match x.checked_mul(*y) {
+                Some(z) => Term::Const(z),
+                None => Term::Mul(Box::new(a), Box::new(b)),
+            },
             (Term::Const(0), _) | (_, Term::Const(0)) => Term::Const(0),
             (Term::Const(1), _) => b,
             (_, Term::Const(1)) => a,
@@ -62,7 +74,10 @@ impl Term {
 
     pub fn div(a: Term, b: Term) -> Self {
         match (&a, &b) {
-            (Term::Const(x), Term::Const(y)) if *y != 0 => Term::Const(x / y),
+            (Term::Const(x), Term::Const(y)) if *y != 0 => match x.checked_div(*y) {
+                Some(z) => Term::Const(z),
+                None => Term::Div(Box::new(a), Box::new(b)),
+            },
             (_, Term::Const(1)) => a,
             _ => Term::Div(Box::new(a), Box::new(b)),
         }
@@ -70,7 +85,10 @@ impl Term {
 
     pub fn rem(a: Term, b: Term) -> Self {
         match (&a, &b) {
-            (Term::Const(x), Term::Const(y)) if *y != 0 => Term::Const(x % y),
+            (Term::Const(x), Term::Const(y)) if *y != 0 => match x.checked_rem(*y) {
+                Some(z) => Term::Const(z),
+                None => Term::Rem(Box::new(a), Box::new(b)),
+            },
             (_, Term::Const(1)) => Term::Const(0),
             _ => Term::Rem(Box::new(a), Box::new(b)),
         }
@@ -968,8 +986,12 @@ impl<'a> Linearizer<'a> {
             Term::Div(a, b) => {
                 let la = self.linearize(a);
                 let lb = self.linearize(b);
-                if la.coeffs.is_empty() && lb.coeffs.is_empty() && lb.constant != 0 {
-                    return LinExpr::constant(la.constant / lb.constant);
+                if la.coeffs.is_empty()
+                    && lb.coeffs.is_empty()
+                    && lb.constant != 0
+                    && let Some(q) = la.constant.checked_div(lb.constant)
+                {
+                    return LinExpr::constant(q);
                 }
                 if lb.coeffs.is_empty() && lb.constant == 1 {
                     return la;
@@ -985,8 +1007,12 @@ impl<'a> Linearizer<'a> {
             Term::Rem(a, b) => {
                 let la = self.linearize(a);
                 let lb = self.linearize(b);
-                if la.coeffs.is_empty() && lb.coeffs.is_empty() && lb.constant != 0 {
-                    return LinExpr::constant(la.constant % lb.constant);
+                if la.coeffs.is_empty()
+                    && lb.coeffs.is_empty()
+                    && lb.constant != 0
+                    && let Some(r) = la.constant.checked_rem(lb.constant)
+                {
+                    return LinExpr::constant(r);
                 }
                 if lb.coeffs.is_empty() && lb.constant == 1 {
                     return LinExpr::constant(0);
@@ -1573,8 +1599,11 @@ fn tighten_bounds(
 
 fn implied_ge(ineqs: &[LinIneq], expr: &LinExpr, k: i128) -> bool {
     // `expr >= k` is implied iff `expr <= k - 1` (i.e. `expr - (k - 1) <= 0`) is UNSAT with `ineqs`.
+    let Some(km1) = k.checked_sub(1) else {
+        return false;
+    };
     let mut test = ineqs.to_vec();
-    let neg = expr.sub(&LinExpr::constant(k - 1));
+    let neg = expr.sub(&LinExpr::constant(km1));
     test.push(LinIneq::from_le_zero(&neg));
     fourier_motzkin_unsat(&test)
 }
