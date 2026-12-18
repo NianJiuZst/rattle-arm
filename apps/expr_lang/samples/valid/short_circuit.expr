@@ -1,0 +1,9 @@
+fn boom() { return 1 / 0; }
+fn main() {
+  let a = false && (1 / 0 == 0);
+  let b = true || (boom() == 1);
+  let c = !false && (3 >= 3) && (2 != 5);
+  print(a);
+  print(b);
+  return c;
+}

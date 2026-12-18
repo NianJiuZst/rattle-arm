@@ -1,0 +1,144 @@
+// Flat arena AST for RattleExpr (`expr_lang`).
+
+use std::string::String;
+use std::vec::Vec;
+
+pub const EX_INT: u8 = 1;
+pub const EX_BOOL: u8 = 2;
+pub const EX_STR: u8 = 3;
+pub const EX_VAR: u8 = 4;
+pub const EX_UNARY: u8 = 5;
+pub const EX_BINARY: u8 = 6;
+pub const EX_CALL: u8 = 7;
+
+pub const OP_NEG: u8 = 1;
+pub const OP_NOT: u8 = 2;
+pub const OP_ADD: u8 = 3;
+pub const OP_SUB: u8 = 4;
+pub const OP_MUL: u8 = 5;
+pub const OP_DIV: u8 = 6;
+pub const OP_MOD: u8 = 7;
+pub const OP_EQ: u8 = 8;
+pub const OP_NEQ: u8 = 9;
+pub const OP_LT: u8 = 10;
+pub const OP_LTE: u8 = 11;
+pub const OP_GT: u8 = 12;
+pub const OP_GTE: u8 = 13;
+pub const OP_AND: u8 = 14;
+pub const OP_OR: u8 = 15;
+
+pub const ST_LET: u8 = 1;
+pub const ST_ASSIGN: u8 = 2;
+pub const ST_IF: u8 = 3;
+pub const ST_WHILE: u8 = 4;
+pub const ST_RETURN: u8 = 5;
+pub const ST_PRINT: u8 = 6;
+
+pub struct ExprNode {
+    pub kind: u8,
+    pub line: usize,
+    pub col: usize,
+    pub op: u8,
+    pub int_val: i64,
+    pub bool_val: bool,
+    pub str_id: usize,
+    pub lhs: usize,
+    pub rhs: usize,
+    pub arg_start: usize,
+    pub arg_count: usize,
+}
+
+pub struct StmtNode {
+    pub kind: u8,
+    pub line: usize,
+    pub col: usize,
+    pub name_id: usize,
+    pub expr_id: usize,
+    pub then_block: usize,
+    pub else_block: usize,
+    pub has_else: bool,
+}
+
+pub struct BlockNode {
+    pub start: usize,
+    pub count: usize,
+}
+
+pub struct FnNode {
+    pub name_id: usize,
+    pub line: usize,
+    pub col: usize,
+    pub param_start: usize,
+    pub param_count: usize,
+    pub body_block: usize,
+}
+
+pub struct Program {
+    pub strings: Vec<String>,
+    pub exprs: Vec<ExprNode>,
+    pub call_args: Vec<usize>,
+    pub stmts: Vec<StmtNode>,
+    pub block_stmts: Vec<usize>,
+    pub blocks: Vec<BlockNode>,
+    pub fn_params: Vec<usize>,
+    pub funcs: Vec<FnNode>,
+}
+
+impl Program {
+    pub fn new() -> Program {
+        Program {
+            strings: Vec::<String>::new(),
+            exprs: Vec::<ExprNode>::new(),
+            call_args: Vec::<usize>::new(),
+            stmts: Vec::<StmtNode>::new(),
+            block_stmts: Vec::<usize>::new(),
+            blocks: Vec::<BlockNode>::new(),
+            fn_params: Vec::<usize>::new(),
+            funcs: Vec::<FnNode>::new(),
+        }
+    }
+
+    pub fn push_string(&mut self, s: String) -> usize {
+        let idx = self.strings.len();
+        self.strings.push(s);
+        idx
+    }
+
+    pub fn push_expr(&mut self, e: ExprNode) -> usize {
+        let idx = self.exprs.len();
+        self.exprs.push(e);
+        idx
+    }
+
+    pub fn push_stmt(&mut self, s: StmtNode) -> usize {
+        let idx = self.stmts.len();
+        self.stmts.push(s);
+        idx
+    }
+
+    pub fn push_block(&mut self, b: BlockNode) -> usize {
+        let idx = self.blocks.len();
+        self.blocks.push(b);
+        idx
+    }
+
+    pub fn free(&mut self) {
+        let slen = self.strings.len();
+        let mut i: usize = 0;
+        while i < slen
+            invariant { i <= slen && self.strings.len() == slen }
+        {
+            let mut s = self.strings.at(i);
+            s.free();
+            i += 1;
+        }
+        self.strings.free();
+        self.exprs.free();
+        self.call_args.free();
+        self.stmts.free();
+        self.block_stmts.free();
+        self.blocks.free();
+        self.fn_params.free();
+        self.funcs.free();
+    }
+}

@@ -1,0 +1,17 @@
+// Repro: calling a method (e.g. `v.len()`) on the RHS of short-circuit `&&` or
+// `||` loses the relation between its return value and `*v.len` when checking
+// `v.at(b)` inside the `if` body.
+// Command: rattlec check apps/expr_lang/repros/short_circuit_method_call.rt
+// Expected: Verification succeeds (both `a < v.len()` and `b < v.len()` hold).
+// Actual:   `error[verify]: precondition ('requires') of 'std::vec::Vec__usize::at' not satisfied`,
+//           `unproved goal: (b + 1) <= *v.len` with `ret_std_vec_Vec__usize_len#1 >= 2, *v.len = 1`.
+
+use std::vec::Vec;
+
+fn pick_second(v: &Vec<usize>, a: usize, b: usize) -> usize {
+    if a < v.len() && b < v.len() {
+        v.at(b)
+    } else {
+        0
+    }
+}

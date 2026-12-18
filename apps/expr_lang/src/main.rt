@@ -1,0 +1,155 @@
+// CLI entry point for RattleExpr (`expr_lang`): `run`, `fmt`, and `ast`.
+
+mod token;
+mod ast;
+mod lexer;
+mod parser;
+mod fmt;
+mod eval;
+
+use ast::Program;
+use eval::{Env, format_val, run_program};
+use fmt::{format_ast, format_program};
+use lexer::tokenize;
+use parser::parse_program;
+use std::env::{arg_at, args_count};
+use std::fs::read_to_string;
+use std::io::{eprint_str, eprintln_str};
+use std::option::Option;
+use std::process::exit;
+use std::string::String;
+use std::vec::Vec;
+use token::{ErrState, Token};
+
+fn fail_usage() {
+    eprintln_str("error: usage: expr_lang <run|fmt|ast> <file.expr>");
+    exit(2);
+}
+
+fn print_err(err: &ErrState) {
+    let mut msg = String::from_str("error: line ");
+    msg.push_i64(err.line as i64);
+    msg.push_str(", col ");
+    msg.push_i64(err.col as i64);
+    msg.push_str(": ");
+    msg.push_str(err.msg.as_str());
+    eprintln_str(msg.as_str());
+    msg.free();
+}
+
+fn main() {
+    let argc = args_count();
+    if argc != 3 {
+        fail_usage();
+    }
+    let mut cmd = arg_at(1);
+    let is_run = cmd.eq_str("run");
+    let is_fmt = cmd.eq_str("fmt");
+    let is_ast = cmd.eq_str("ast");
+    if !is_run && !is_fmt && !is_ast {
+        cmd.free();
+        fail_usage();
+    }
+
+    let mut path = arg_at(2);
+    match read_to_string(path.as_str()) {
+        Option::<String>::None => {
+            eprint_str("error: failed to read file: ");
+            eprintln_str(path.as_str());
+            path.free();
+            cmd.free();
+            exit(1);
+        }
+        Option::<String>::Some(raw) => {
+            let mut src = raw;
+            let mut prog = Program::new();
+            let mut tokens = Vec::<Token>::new();
+            let mut err = ErrState::none();
+
+            if !tokenize(&src, &mut prog, &mut tokens, &mut err) {
+                print_err(&err);
+                err.free();
+                tokens.free();
+                prog.free();
+                src.free();
+                path.free();
+                cmd.free();
+                exit(1);
+            }
+
+            if !parse_program(&tokens, &mut prog, &mut err) {
+                print_err(&err);
+                err.free();
+                tokens.free();
+                prog.free();
+                src.free();
+                path.free();
+                cmd.free();
+                exit(1);
+            }
+
+            let mut failed: bool = false;
+            if is_fmt {
+                let mut out = String::new();
+                format_program(&prog, &mut out);
+                print_str(out.as_str());
+                out.free();
+            } else if is_ast {
+                let mut out = String::new();
+                format_ast(&prog, &mut out);
+                print_str(out.as_str());
+                out.free();
+            } else {
+                let mut env = Env::new();
+                let res = run_program(&prog, &mut env, &mut err);
+                if err.has_err {
+                    print_err(&err);
+                    failed = true;
+                } else {
+                    print_str(env.out_buf.as_str());
+                    let mut tail = String::from_str("=> ");
+                    format_val(res, &env, &mut tail);
+                    println_str(tail.as_str());
+                    tail.free();
+                }
+                env.free();
+            }
+
+            err.free();
+            tokens.free();
+            prog.free();
+            src.free();
+            path.free();
+            cmd.free();
+            if failed {
+                exit(1);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_eval_recursion_and_fmt() {
+    let mut src = String::from_str("fn fact(n){if n<=1{return 1;}return n*fact(n-1);}fn main(){return fact(6);}");
+    let mut prog = Program::new();
+    let mut tokens = Vec::<Token>::new();
+    let mut err = ErrState::none();
+    assert_eq_bool(tokenize(&src, &mut prog, &mut tokens, &mut err), true);
+    assert_eq_bool(parse_program(&tokens, &mut prog, &mut err), true);
+
+    let mut env = Env::new();
+    let res = run_program(&prog, &mut env, &mut err);
+    assert_eq_bool(err.has_err, false);
+    assert_eq_i64(res.int_val, 720);
+
+    let mut formatted = String::new();
+    format_program(&prog, &mut formatted);
+    assert_eq_bool(formatted.len() > 0, true);
+
+    formatted.free();
+    env.free();
+    err.free();
+    tokens.free();
+    prog.free();
+    src.free();
+}

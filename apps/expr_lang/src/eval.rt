@@ -1,0 +1,600 @@
+// Tree-walking interpreter for RattleExpr (`expr_lang`).
+//
+// - 64-bit two's-complement wrapping `i64` arithmetic (incl. `i64::MIN / -1 == i64::MIN`
+//   and `i64::MIN % -1 == 0`); division/modulo by 0 raises a runtime error.
+// - Short-circuit `&&` and `||` requiring boolean operands.
+// - Strict lexical scoping with block-level shadowing and per-call frame isolation.
+// - Guards: `MAX_CALL_DEPTH = 64`, `MAX_STEPS = 100000`.
+
+use ast::{
+    EX_BINARY, EX_BOOL, EX_CALL, EX_INT, EX_STR, EX_UNARY, EX_VAR, OP_ADD, OP_AND, OP_DIV, OP_EQ,
+    OP_GT, OP_GTE, OP_LT, OP_LTE, OP_MOD, OP_MUL, OP_NEG, OP_NEQ, OP_NOT, OP_OR, OP_SUB, Program,
+    ST_ASSIGN, ST_IF, ST_LET, ST_PRINT, ST_RETURN, ST_WHILE,
+};
+use std::string::String;
+use std::vec::Vec;
+use token::ErrState;
+
+pub const MAX_CALL_DEPTH: usize = 64;
+pub const MAX_STEPS: usize = 100000;
+
+pub const TY_INT: u8 = 1;
+pub const TY_BOOL: u8 = 2;
+pub const TY_STR: u8 = 3;
+
+pub struct Val {
+    pub kind: u8,
+    pub int_val: i64,
+    pub bool_val: bool,
+    pub str_id: usize,
+}
+
+#[total]
+pub fn val_int(v: i64) -> Val {
+    Val { kind: TY_INT, int_val: v, bool_val: false, str_id: 0 }
+}
+
+#[total]
+pub fn val_bool(v: bool) -> Val {
+    Val { kind: TY_BOOL, int_val: 0, bool_val: v, str_id: 0 }
+}
+
+#[total]
+pub fn val_str(sid: usize) -> Val {
+    Val { kind: TY_STR, int_val: 0, bool_val: false, str_id: sid }
+}
+
+pub struct Binding {
+    pub name_id: usize,
+    pub val: Val,
+}
+
+pub struct Env {
+    pub bindings: Vec<Binding>,
+    pub str_pool: Vec<String>,
+    pub out_buf: String,
+    pub steps: usize,
+    pub call_depth: usize,
+    pub returning: bool,
+    pub ret_val: Val,
+}
+
+impl Env {
+    pub fn new() -> Env {
+        Env {
+            bindings: Vec::<Binding>::new(),
+            str_pool: Vec::<String>::new(),
+            out_buf: String::new(),
+            steps: 0,
+            call_depth: 0,
+            returning: false,
+            ret_val: val_int(0),
+        }
+    }
+
+    pub fn intern_string(&mut self, s: String) -> usize {
+        let idx = self.str_pool.len();
+        self.str_pool.push(s);
+        idx
+    }
+
+    pub fn free(&mut self) {
+        let slen = self.str_pool.len();
+        let mut i: usize = 0;
+        while i < slen
+            invariant { i <= slen && self.str_pool.len() == slen }
+        {
+            let mut s = self.str_pool.at(i);
+            s.free();
+            i += 1;
+        }
+        self.str_pool.free();
+        self.bindings.free();
+        self.out_buf.free();
+    }
+}
+
+pub fn format_val(v: Val, env: &Env, out: &mut String) {
+    if v.kind == TY_INT {
+        out.push_i64(v.int_val);
+    } else if v.kind == TY_BOOL {
+        if v.bool_val {
+            out.push_str("true");
+        } else {
+            out.push_str("false");
+        }
+    } else if v.kind == TY_STR {
+        if v.str_id < env.str_pool.len() {
+            let s = env.str_pool.at(v.str_id);
+            out.push_str(s.as_str());
+        }
+    }
+}
+
+fn names_eq(prog: &Program, a_id: usize, b_id: usize) -> bool {
+    if a_id == b_id {
+        return true;
+    }
+    let slen = prog.strings.len();
+    if a_id < slen && b_id < slen {
+        let a = prog.strings.at(a_id);
+        let b = prog.strings.at(b_id);
+        a.eq_str(b.as_str())
+    } else {
+        false
+    }
+}
+
+fn lookup_var(prog: &Program, env: &Env, frame_base: usize, name_id: usize) -> i64 {
+    let blen = env.bindings.len();
+    if blen <= frame_base {
+        return -1;
+    }
+    let count = blen - frame_base;
+    let mut rev: usize = 0;
+    while rev < count {
+        let idx = blen - 1 - rev;
+        let b = env.bindings.at(idx);
+        if names_eq(prog, b.name_id, name_id) {
+            return idx as i64;
+        }
+        rev += 1;
+    }
+    -1
+}
+
+fn lookup_fn(prog: &Program, name_id: usize) -> i64 {
+    let flen = prog.funcs.len();
+    let mut i: usize = 0;
+    while i < flen {
+        let f = prog.funcs.at(i);
+        if names_eq(prog, f.name_id, name_id) {
+            return i as i64;
+        }
+        i += 1;
+    }
+    -1
+}
+
+fn pop_bindings_to(env: &mut Env, target_len: usize) {
+    while env.bindings.len() > target_len {
+        env.bindings.pop();
+    }
+}
+
+fn charge_step(env: &mut Env, err: &mut ErrState, line: usize, col: usize) -> bool {
+    if env.steps >= MAX_STEPS {
+        err.set(line, col, "step limit exceeded");
+        return false;
+    }
+    env.steps += 1;
+    true
+}
+
+fn eval_expr(
+    prog: &Program,
+    env: &mut Env,
+    frame_base: usize,
+    eid: usize,
+    err: &mut ErrState,
+) -> Val {
+    if err.has_err {
+        return val_int(0);
+    }
+    if eid >= prog.exprs.len() {
+        return val_int(0);
+    }
+    let e = prog.exprs.at(eid);
+    if e.kind == EX_INT {
+        val_int(e.int_val)
+    } else if e.kind == EX_BOOL {
+        val_bool(e.bool_val)
+    } else if e.kind == EX_STR {
+        let mut copy = String::new();
+        if e.str_id < prog.strings.len() {
+            let s = prog.strings.at(e.str_id);
+            copy.push_str(s.as_str());
+        }
+        val_str(env.intern_string(copy))
+    } else if e.kind == EX_VAR {
+        let slot = lookup_var(prog, env, frame_base, e.str_id);
+        if slot < 0 {
+            err.set(e.line, e.col, "undefined variable");
+            return val_int(0);
+        }
+        let idx = slot as usize;
+        if idx < env.bindings.len() {
+            let b = env.bindings.at(idx);
+            b.val
+        } else {
+            val_int(0)
+        }
+    } else if e.kind == EX_UNARY {
+        let v = eval_expr(prog, env, frame_base, e.lhs, err);
+        if err.has_err {
+            return val_int(0);
+        }
+        if e.op == OP_NEG {
+            if v.kind != TY_INT {
+                err.set(e.line, e.col, "type error: unary '-' expects int");
+                return val_int(0);
+            }
+            val_int(-v.int_val)
+        } else {
+            if v.kind != TY_BOOL {
+                err.set(e.line, e.col, "type error: unary '!' expects bool");
+                return val_int(0);
+            }
+            val_bool(!v.bool_val)
+        }
+    } else if e.kind == EX_BINARY {
+        if e.op == OP_AND {
+            let lv = eval_expr(prog, env, frame_base, e.lhs, err);
+            if err.has_err {
+                return val_int(0);
+            }
+            if lv.kind != TY_BOOL {
+                err.set(e.line, e.col, "type error: '&&' expects bool");
+                return val_int(0);
+            }
+            if !lv.bool_val {
+                return val_bool(false);
+            }
+            let rv = eval_expr(prog, env, frame_base, e.rhs, err);
+            if err.has_err {
+                return val_int(0);
+            }
+            if rv.kind != TY_BOOL {
+                err.set(e.line, e.col, "type error: '&&' expects bool");
+                return val_int(0);
+            }
+            val_bool(rv.bool_val)
+        } else if e.op == OP_OR {
+            let lv = eval_expr(prog, env, frame_base, e.lhs, err);
+            if err.has_err {
+                return val_int(0);
+            }
+            if lv.kind != TY_BOOL {
+                err.set(e.line, e.col, "type error: '||' expects bool");
+                return val_int(0);
+            }
+            if lv.bool_val {
+                return val_bool(true);
+            }
+            let rv = eval_expr(prog, env, frame_base, e.rhs, err);
+            if err.has_err {
+                return val_int(0);
+            }
+            if rv.kind != TY_BOOL {
+                err.set(e.line, e.col, "type error: '||' expects bool");
+                return val_int(0);
+            }
+            val_bool(rv.bool_val)
+        } else {
+            let lv = eval_expr(prog, env, frame_base, e.lhs, err);
+            if err.has_err {
+                return val_int(0);
+            }
+            let rv = eval_expr(prog, env, frame_base, e.rhs, err);
+            if err.has_err {
+                return val_int(0);
+            }
+            if e.op == OP_ADD {
+                if lv.kind == TY_INT && rv.kind == TY_INT {
+                    val_int(lv.int_val + rv.int_val)
+                } else if lv.kind == TY_STR && rv.kind == TY_STR {
+                    let mut combined = String::new();
+                    if lv.str_id < env.str_pool.len() {
+                        let ls = env.str_pool.at(lv.str_id);
+                        combined.push_str(ls.as_str());
+                    }
+                    if rv.str_id < env.str_pool.len() {
+                        let rs = env.str_pool.at(rv.str_id);
+                        combined.push_str(rs.as_str());
+                    }
+                    val_str(env.intern_string(combined))
+                } else {
+                    err.set(e.line, e.col, "type error: '+' expects matching int or str");
+                    val_int(0)
+                }
+            } else if e.op == OP_SUB {
+                if lv.kind != TY_INT || rv.kind != TY_INT {
+                    err.set(e.line, e.col, "type error: '-' expects int");
+                    return val_int(0);
+                }
+                val_int(lv.int_val - rv.int_val)
+            } else if e.op == OP_MUL {
+                if lv.kind != TY_INT || rv.kind != TY_INT {
+                    err.set(e.line, e.col, "type error: '*' expects int");
+                    return val_int(0);
+                }
+                val_int(lv.int_val * rv.int_val)
+            } else if e.op == OP_DIV {
+                if lv.kind != TY_INT || rv.kind != TY_INT {
+                    err.set(e.line, e.col, "type error: '/' expects int");
+                    return val_int(0);
+                }
+                if rv.int_val == 0 {
+                    err.set(e.line, e.col, "division by zero");
+                    return val_int(0);
+                }
+                val_int(lv.int_val / rv.int_val)
+            } else if e.op == OP_MOD {
+                if lv.kind != TY_INT || rv.kind != TY_INT {
+                    err.set(e.line, e.col, "type error: '%' expects int");
+                    return val_int(0);
+                }
+                if rv.int_val == 0 {
+                    err.set(e.line, e.col, "modulo by zero");
+                    return val_int(0);
+                }
+                val_int(lv.int_val % rv.int_val)
+            } else if e.op == OP_EQ || e.op == OP_NEQ {
+                if lv.kind != rv.kind {
+                    err.set(e.line, e.col, "type error: equality expects matching types");
+                    return val_int(0);
+                }
+                let eq: bool = if lv.kind == TY_INT {
+                    lv.int_val == rv.int_val
+                } else if lv.kind == TY_BOOL {
+                    lv.bool_val == rv.bool_val
+                } else {
+                    let plen = env.str_pool.len();
+                    if lv.str_id < plen && rv.str_id < plen {
+                        let ls = env.str_pool.at(lv.str_id);
+                        let rs = env.str_pool.at(rv.str_id);
+                        ls.eq_str(rs.as_str())
+                    } else {
+                        false
+                    }
+                };
+                if e.op == OP_EQ { val_bool(eq) } else { val_bool(!eq) }
+            } else {
+                if lv.kind != TY_INT || rv.kind != TY_INT {
+                    err.set(e.line, e.col, "type error: comparison expects int");
+                    return val_int(0);
+                }
+                if e.op == OP_LT {
+                    val_bool(lv.int_val < rv.int_val)
+                } else if e.op == OP_LTE {
+                    val_bool(lv.int_val <= rv.int_val)
+                } else if e.op == OP_GT {
+                    val_bool(lv.int_val > rv.int_val)
+                } else {
+                    val_bool(lv.int_val >= rv.int_val)
+                }
+            }
+        }
+    } else if e.kind == EX_CALL {
+        let fidx_i64 = lookup_fn(prog, e.str_id);
+        if fidx_i64 < 0 {
+            err.set(e.line, e.col, "undefined function");
+            return val_int(0);
+        }
+        let fidx = fidx_i64 as usize;
+        if fidx >= prog.funcs.len() {
+            return val_int(0);
+        }
+        let f = prog.funcs.at(fidx);
+        if e.arg_count != f.param_count {
+            err.set(e.line, e.col, "wrong number of arguments");
+            return val_int(0);
+        }
+        let mut arg_vals = Vec::<Val>::new();
+        let clen = prog.call_args.len();
+        let mut i: usize = 0;
+        while i < e.arg_count {
+            if e.arg_start <= clen && i < clen - e.arg_start {
+                let aid = prog.call_args.at(e.arg_start + i);
+                let av = eval_expr(prog, env, frame_base, aid, err);
+                if err.has_err {
+                    arg_vals.free();
+                    return val_int(0);
+                }
+                arg_vals.push(av);
+            }
+            i += 1;
+        }
+        let res = call_func(prog, env, fidx, &arg_vals, e.line, e.col, err);
+        arg_vals.free();
+        res
+    } else {
+        val_int(0)
+    }
+}
+
+fn eval_block(
+    prog: &Program,
+    env: &mut Env,
+    frame_base: usize,
+    bid: usize,
+    err: &mut ErrState,
+) {
+    if err.has_err || env.returning {
+        return;
+    }
+    if bid >= prog.blocks.len() {
+        return;
+    }
+    let scope_base = env.bindings.len();
+    let blk = prog.blocks.at(bid);
+    let bslen = prog.block_stmts.len();
+    let mut i: usize = 0;
+    while i < blk.count && !err.has_err && !env.returning {
+        if blk.start <= bslen && i < bslen - blk.start {
+            let sid = prog.block_stmts.at(blk.start + i);
+            eval_stmt(prog, env, frame_base, sid, err);
+        }
+        i += 1;
+    }
+    pop_bindings_to(env, scope_base);
+}
+
+fn eval_stmt(
+    prog: &Program,
+    env: &mut Env,
+    frame_base: usize,
+    sid: usize,
+    err: &mut ErrState,
+) {
+    if err.has_err || env.returning {
+        return;
+    }
+    if sid >= prog.stmts.len() {
+        return;
+    }
+    let st = prog.stmts.at(sid);
+    if !charge_step(env, err, st.line, st.col) {
+        return;
+    }
+    if st.kind == ST_LET {
+        let v = eval_expr(prog, env, frame_base, st.expr_id, err);
+        if err.has_err {
+            return;
+        }
+        env.bindings.push(Binding { name_id: st.name_id, val: v });
+    } else if st.kind == ST_ASSIGN {
+        let v = eval_expr(prog, env, frame_base, st.expr_id, err);
+        if err.has_err {
+            return;
+        }
+        let slot = lookup_var(prog, env, frame_base, st.name_id);
+        if slot < 0 {
+            err.set(st.line, st.col, "undefined variable");
+            return;
+        }
+        let idx = slot as usize;
+        if idx < env.bindings.len() {
+            env.bindings.set(idx, Binding { name_id: st.name_id, val: v });
+        }
+    } else if st.kind == ST_RETURN {
+        let v = eval_expr(prog, env, frame_base, st.expr_id, err);
+        if err.has_err {
+            return;
+        }
+        env.ret_val = v;
+        env.returning = true;
+    } else if st.kind == ST_PRINT {
+        let v = eval_expr(prog, env, frame_base, st.expr_id, err);
+        if err.has_err {
+            return;
+        }
+        let mut line_out = String::new();
+        format_val(v, env, &mut line_out);
+        env.out_buf.push_str(line_out.as_str());
+        env.out_buf.push_byte(10);
+        line_out.free();
+    } else if st.kind == ST_IF {
+        let cv = eval_expr(prog, env, frame_base, st.expr_id, err);
+        if err.has_err {
+            return;
+        }
+        if cv.kind != TY_BOOL {
+            err.set(st.line, st.col, "type error: 'if' condition expects bool");
+            return;
+        }
+        if cv.bool_val {
+            eval_block(prog, env, frame_base, st.then_block, err);
+        } else if st.has_else {
+            eval_block(prog, env, frame_base, st.else_block, err);
+        }
+    } else if st.kind == ST_WHILE {
+        let mut keep: bool = true;
+        while keep && !err.has_err && !env.returning {
+            if !charge_step(env, err, st.line, st.col) {
+                return;
+            }
+            let cv = eval_expr(prog, env, frame_base, st.expr_id, err);
+            if err.has_err {
+                return;
+            }
+            if cv.kind != TY_BOOL {
+                err.set(st.line, st.col, "type error: 'while' condition expects bool");
+                return;
+            }
+            if cv.bool_val {
+                eval_block(prog, env, frame_base, st.then_block, err);
+            } else {
+                keep = false;
+            }
+        }
+    }
+}
+
+fn call_func(
+    prog: &Program,
+    env: &mut Env,
+    fidx: usize,
+    args: &Vec<Val>,
+    call_line: usize,
+    call_col: usize,
+    err: &mut ErrState,
+) -> Val {
+    if env.call_depth >= MAX_CALL_DEPTH {
+        err.set(call_line, call_col, "recursion depth limit exceeded");
+        return val_int(0);
+    }
+    if fidx >= prog.funcs.len() {
+        return val_int(0);
+    }
+    let f = prog.funcs.at(fidx);
+    let prev_frame_base = env.bindings.len();
+    let prev_returning = env.returning;
+    let prev_ret_val = env.ret_val;
+    env.returning = false;
+    env.ret_val = val_int(0);
+    env.call_depth += 1;
+
+    let plen = prog.fn_params.len();
+    let alen = args.len();
+    let mut i: usize = 0;
+    while i < f.param_count {
+        if f.param_start <= plen && i < plen - f.param_start && i < alen {
+            let pid = prog.fn_params.at(f.param_start + i);
+            env.bindings.push(Binding { name_id: pid, val: args.at(i) });
+        }
+        i += 1;
+    }
+
+    eval_block(prog, env, prev_frame_base, f.body_block, err);
+    let result = if env.returning { env.ret_val } else { val_int(0) };
+
+    pop_bindings_to(env, prev_frame_base);
+    env.call_depth -= 1;
+    env.returning = prev_returning;
+    env.ret_val = prev_ret_val;
+    result
+}
+
+pub fn run_program(prog: &Program, env: &mut Env, err: &mut ErrState) -> Val {
+    let flen = prog.funcs.len();
+    let mut main_idx: i64 = -1;
+    let mut i: usize = 0;
+    while i < flen {
+        let f = prog.funcs.at(i);
+        if f.name_id < prog.strings.len() {
+            let name = prog.strings.at(f.name_id);
+            if name.eq_str("main") {
+                main_idx = i as i64;
+            }
+        }
+        i += 1;
+    }
+    if main_idx < 0 {
+        err.set(1, 1, "missing 'main' function");
+        return val_int(0);
+    }
+    let idx = main_idx as usize;
+    if idx >= flen {
+        return val_int(0);
+    }
+    let mf = prog.funcs.at(idx);
+    if mf.param_count != 0 {
+        err.set(mf.line, mf.col, "'main' must take 0 parameters");
+        return val_int(0);
+    }
+    let mut empty_args = Vec::<Val>::new();
+    let res = call_func(prog, env, idx, &empty_args, mf.line, mf.col, err);
+    empty_args.free();
+    res
+}

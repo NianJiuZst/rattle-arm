@@ -1,0 +1,7 @@
+fn greet(who) { return "你好，" + who + "！\n\t\"ok\""; }
+fn main() {
+  let s = greet("世界");
+  print(s);
+  print(s == "你好，世界！\n\t\"ok\"");
+  return "完成\\done";
+}

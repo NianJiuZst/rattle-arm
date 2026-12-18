@@ -1,0 +1,2 @@
+fn inf(n) { return inf(n + 1); }
+fn main() { return inf(0); }

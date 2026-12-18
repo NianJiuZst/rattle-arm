@@ -1,0 +1,20 @@
+fn fact(n) {
+  if n <= 1 {
+    return 1;
+  }
+  return n * fact(n - 1);
+}
+fn fib(n) {
+  if n <= 1 { return n; }
+  return fib(n - 1) + fib(n - 2);
+}
+fn gcd(a, b) {
+  if b == 0 { return a; }
+  return gcd(b, a % b);
+}
+fn main() {
+  print(fact(10));
+  print(fib(12));
+  print(gcd(1071, 462));
+  return fib(10) + gcd(48, 18);
+}

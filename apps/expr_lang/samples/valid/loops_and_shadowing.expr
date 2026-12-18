@@ -1,0 +1,18 @@
+fn main() {
+  let x = 10;
+  let sum = 0;
+  let i = 0;
+  while i < 5 {
+    let x = i * 2;
+    sum = sum + x;
+    i = i + 1;
+  }
+  if true {
+    let x = 999;
+    print(x);
+  } else {
+    print(0);
+  }
+  print(x);
+  return sum;
+}

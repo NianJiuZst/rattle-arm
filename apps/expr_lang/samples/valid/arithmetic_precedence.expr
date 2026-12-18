@@ -1,0 +1,11 @@
+// Precedence, associativity, unary, negative truncating div/rem
+fn main() {
+  print(1 + 2 * 3 - 4 / 2);
+  print((10 - 3) - 2);
+  print(10 - (3 - 2));
+  print(-7 / 2);
+  print(-7 % 2);
+  print(7 % -2);
+  print(--5);
+  return 1 + (2 + 3);
+}
