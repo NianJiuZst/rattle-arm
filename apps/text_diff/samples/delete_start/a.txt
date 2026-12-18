@@ -1,0 +1,5 @@
+drop 1
+drop 2
+keep 1
+keep 2
+keep 3

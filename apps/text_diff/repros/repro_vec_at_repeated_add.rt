@@ -1,0 +1,23 @@
+// Minimal repro: repeated `base + idx` in guard vs `Vec::at` creates fresh
+// `narrow#*` temps that the verifier does not equate when `base`/`idx` are
+// symbolic function parameters (wrapping usize addition).
+// Expected: verify succeeds since `base + idx < v.len()` was just checked.
+// Actual: fails with unproved goal `(narrow#* + 1) <= *v.len`.
+
+use std::vec::Vec;
+
+fn get_pair(v: &Vec<i64>, base: usize, li: usize, ri: usize) -> bool {
+    if base + ri < v.len() && base + li < v.len() {
+        return v.at(base + li) < v.at(base + ri);
+    }
+    false
+}
+
+fn main() {
+    let mut v = Vec::<i64>::new();
+    v.push(10);
+    v.push(20);
+    let _b = get_pair(&v, 0, 0, 1);
+    v.free();
+}
+

@@ -1,0 +1,420 @@
+// Section 00: request handler helper
+fn handle_task_00(id: usize, limit: usize) -> usize {
+    let base: usize = id + 0;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 01: request handler helper
+fn handle_task_01(id: usize, limit: usize) -> usize {
+    let base: usize = id + 3;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 02: request handler helper
+fn handle_task_02(id: usize, limit: usize) -> usize {
+    let base: usize = id + 6;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 03: request handler helper
+fn handle_task_03(id: usize, limit: usize) -> usize {
+    let base: usize = id + 9;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 04: request handler helper
+fn handle_task_04(id: usize, limit: usize) -> usize {
+    let base: usize = id + 12;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 05: request handler helper
+fn handle_task_05(id: usize, limit: usize) -> usize {
+    let base: usize = id + 15;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 06: request handler helper
+fn handle_task_06(id: usize, limit: usize) -> usize {
+    let base: usize = id + 18;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 07: request handler helper
+fn handle_task_07(id: usize, limit: usize) -> usize {
+    let base: usize = id + 21;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 08: request handler helper
+fn handle_task_08(id: usize, limit: usize) -> usize {
+    let base: usize = id + 24;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 09: request handler helper
+fn handle_task_09(id: usize, limit: usize) -> usize {
+    let base: usize = id + 27;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 10: request handler helper
+fn handle_task_10(id: usize, limit: usize) -> usize {
+    let base: usize = id + 30;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 11: request handler helper
+fn handle_task_11(id: usize, limit: usize) -> usize {
+    let base: usize = id + 33;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 12: request handler helper
+fn handle_task_12(id: usize, limit: usize) -> usize {
+    let base: usize = id + 36;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 13: request handler helper
+fn handle_task_13(id: usize, limit: usize) -> usize {
+    let base: usize = id + 39;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 14: request handler helper
+fn handle_task_14(id: usize, limit: usize) -> usize {
+    let base: usize = id + 42;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 15: request handler helper
+fn handle_task_15(id: usize, limit: usize) -> usize {
+    let base: usize = id + 45;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 16: request handler helper
+fn handle_task_16(id: usize, limit: usize) -> usize {
+    let base: usize = id + 48;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 17: request handler helper
+fn handle_task_17(id: usize, limit: usize) -> usize {
+    let base: usize = id + 51;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 18: request handler helper
+fn handle_task_18(id: usize, limit: usize) -> usize {
+    let base: usize = id + 54;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 19: request handler helper
+fn handle_task_19(id: usize, limit: usize) -> usize {
+    let base: usize = id + 57;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 20: request handler helper
+fn handle_task_20(id: usize, limit: usize) -> usize {
+    let base: usize = id + 60;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 21: request handler helper
+fn handle_task_21(id: usize, limit: usize) -> usize {
+    let base: usize = id + 63;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 22: request handler helper
+fn handle_task_22(id: usize, limit: usize) -> usize {
+    let base: usize = id + 66;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 23: request handler helper
+fn handle_task_23(id: usize, limit: usize) -> usize {
+    let base: usize = id + 69;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 24: request handler helper
+fn handle_task_24(id: usize, limit: usize) -> usize {
+    let base: usize = id + 72;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 25: request handler helper
+fn handle_task_25(id: usize, limit: usize) -> usize {
+    let base: usize = id + 75;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 26: request handler helper
+fn handle_task_26(id: usize, limit: usize) -> usize {
+    let base: usize = id + 78;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 27: request handler helper
+fn handle_task_27(id: usize, limit: usize) -> usize {
+    let base: usize = id + 81;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 28: request handler helper
+fn handle_task_28(id: usize, limit: usize) -> usize {
+    let base: usize = id + 84;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+
+// Section 29: request handler helper
+fn handle_task_29(id: usize, limit: usize) -> usize {
+    let base: usize = id + 87;
+    let mut acc: usize = 0;
+    for step in 0..limit {
+        if step % 2 == 0 {
+            acc += base + step;
+        } else {
+            acc += step;
+        }
+    }
+    acc
+}
+

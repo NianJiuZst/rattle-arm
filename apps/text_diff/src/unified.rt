@@ -1,0 +1,259 @@
+// Unified diff hunk grouping and standard POSIX/GNU unified diff formatting.
+//
+// Hunk header range formatting follows POSIX `diff -u` / Python `difflib`:
+//   count == 0 -> `<0-based-pos>,0`
+//   count == 1 -> `<1-based-start>`
+//   count >= 2 -> `<1-based-start>,<count>`
+//
+// Lines without a trailing LF emit `\ No newline at end of file` immediately
+// after the line payload.
+
+use diff::{DiffStats, EditOp, OP_DELETE, OP_EQUAL};
+use lines::{Line, push_line_bytes};
+use std::string::String;
+use std::vec::Vec;
+
+const BYTE_NL: u8 = 10;
+const BYTE_PLUS: u8 = 43;
+const BYTE_MINUS: u8 = 45;
+const BYTE_SPACE: u8 = 32;
+
+pub struct Hunk {
+    pub start_op: usize,
+    pub end_op: usize,
+    pub old_pos: usize,
+    pub new_pos: usize,
+    pub old_count: usize,
+    pub new_count: usize,
+}
+
+fn build_hunk(ops: &Vec<EditOp>, start_op: usize, end_op: usize) -> Hunk {
+    let mut old_pos: usize = 0;
+    let mut new_pos: usize = 0;
+    let n = ops.len();
+    let clamped_end = if end_op <= n {
+        end_op
+    } else {
+        n
+    };
+    let clamped_start = if start_op <= clamped_end {
+        start_op
+    } else {
+        clamped_end
+    };
+
+    let mut i: usize = 0;
+    while i < clamped_start
+        invariant { i <= clamped_start && clamped_start <= n }
+        decreases { clamped_start - i }
+    {
+        let op = ops.at(i);
+        if op.kind == OP_EQUAL {
+            old_pos += 1;
+            new_pos += 1;
+        } else if op.kind == OP_DELETE {
+            old_pos += 1;
+        } else {
+            new_pos += 1;
+        }
+        i += 1;
+    }
+
+    let mut old_count: usize = 0;
+    let mut new_count: usize = 0;
+    let mut j: usize = clamped_start;
+    while j < clamped_end
+        invariant { j <= clamped_end && clamped_end <= n }
+        decreases { clamped_end - j }
+    {
+        let op = ops.at(j);
+        if op.kind == OP_EQUAL {
+            old_count += 1;
+            new_count += 1;
+        } else if op.kind == OP_DELETE {
+            old_count += 1;
+        } else {
+            new_count += 1;
+        }
+        j += 1;
+    }
+
+    Hunk {
+        start_op: clamped_start,
+        end_op: clamped_end,
+        old_pos: old_pos,
+        new_pos: new_pos,
+        old_count: old_count,
+        new_count: new_count,
+    }
+}
+
+pub fn collect_hunks(ops: &Vec<EditOp>, raw_ctx: usize) -> Vec<Hunk> {
+    let mut hunks = Vec::<Hunk>::new();
+    let n = ops.len();
+    if n == 0 {
+        return hunks;
+    }
+    // Clamp context to n so `2 * ctx` and `last + 1 + ctx` never overflow.
+    let ctx: usize = if raw_ctx <= n {
+        raw_ctx
+    } else {
+        n
+    };
+    let merge_gap: usize = ctx * 2;
+
+    let mut in_hunk: bool = false;
+    let mut first_change: usize = 0;
+    let mut last_change: usize = 0;
+
+    let mut i: usize = 0;
+    while i < n
+        invariant { i <= n }
+        decreases { n - i }
+    {
+        let op = ops.at(i);
+        if op.kind != OP_EQUAL {
+            if !in_hunk {
+                in_hunk = true;
+                first_change = i;
+                last_change = i;
+            } else {
+                let gap = if i > last_change {
+                    i - last_change - 1
+                } else {
+                    0
+                };
+                if gap <= merge_gap {
+                    last_change = i;
+                } else {
+                    let hstart = if first_change > ctx {
+                        first_change - ctx
+                    } else {
+                        0
+                    };
+                    let hend = if last_change + 1 <= n - ctx {
+                        last_change + 1 + ctx
+                    } else {
+                        n
+                    };
+                    hunks.push(build_hunk(ops, hstart, hend));
+                    first_change = i;
+                    last_change = i;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if in_hunk {
+        let hstart = if first_change > ctx {
+            first_change - ctx
+        } else {
+            0
+        };
+        let hend = if last_change + 1 <= n - ctx {
+            last_change + 1 + ctx
+        } else {
+            n
+        };
+        hunks.push(build_hunk(ops, hstart, hend));
+    }
+    hunks
+}
+
+fn push_range(out: &mut String, pos: usize, count: usize) {
+    if count == 0 {
+        out.push_i64(pos as i64);
+        out.push_str(",0");
+    } else if count == 1 {
+        out.push_i64(pos + 1 as i64);
+    } else {
+        out.push_i64(pos + 1 as i64);
+        out.push_str(",");
+        out.push_i64(count as i64);
+    }
+}
+
+fn emit_line(out: &mut String, prefix: u8, bytes: &Vec<u8>, line: Line) {
+    out.push_byte(prefix);
+    push_line_bytes(out, bytes, line);
+    out.push_byte(BYTE_NL);
+    if !line.has_nl {
+        out.push_str("\\ No newline at end of file\n");
+    }
+}
+
+pub fn format_unified_diff(path_a: str, path_b: str, a_bytes: &Vec<u8>, a_lines: &Vec<Line>, b_bytes: &Vec<u8>, b_lines: &Vec<Line>, ops: &Vec<EditOp>, hunks: &Vec<Hunk>, out: &mut String) {
+    if hunks.len() == 0 {
+        return;
+    }
+    out.push_str("--- ");
+    out.push_str(path_a);
+    out.push_byte(BYTE_NL);
+    out.push_str("+++ ");
+    out.push_str(path_b);
+    out.push_byte(BYTE_NL);
+
+    let hcount = hunks.len();
+    let mut hi: usize = 0;
+    while hi < hcount
+        invariant { hi <= hcount }
+        decreases { hcount - hi }
+    {
+        let h = hunks.at(hi);
+        out.push_str("@@ -");
+        push_range(out, h.old_pos, h.old_count);
+        out.push_str(" +");
+        push_range(out, h.new_pos, h.new_count);
+        out.push_str(" @@\n");
+
+        let mut oi: usize = h.start_op;
+        while oi < h.end_op
+            decreases { h.end_op - oi }
+        {
+            if oi < ops.len() {
+                let op = ops.at(oi);
+                if op.kind == OP_EQUAL {
+                    if op.a_idx < a_lines.len() {
+                        emit_line(out, BYTE_SPACE, a_bytes, a_lines.at(op.a_idx));
+                    }
+                } else if op.kind == OP_DELETE {
+                    if op.a_idx < a_lines.len() {
+                        emit_line(out, BYTE_MINUS, a_bytes, a_lines.at(op.a_idx));
+                    }
+                } else if op.b_idx < b_lines.len() {
+                    emit_line(out, BYTE_PLUS, b_bytes, b_lines.at(op.b_idx));
+                }
+            }
+            oi += 1;
+        }
+        hi += 1;
+    }
+}
+
+pub fn format_stats(stats: &DiffStats, out: &mut String) {
+    out.push_str("identical: ");
+    if stats.identical {
+        out.push_str("true\n");
+    } else {
+        out.push_str("false\n");
+    }
+    out.push_str("lines_a: ");
+    out.push_i64(stats.lines_a as i64);
+    out.push_byte(BYTE_NL);
+    out.push_str("lines_b: ");
+    out.push_i64(stats.lines_b as i64);
+    out.push_byte(BYTE_NL);
+    out.push_str("insertions: ");
+    out.push_i64(stats.insertions as i64);
+    out.push_byte(BYTE_NL);
+    out.push_str("deletions: ");
+    out.push_i64(stats.deletions as i64);
+    out.push_byte(BYTE_NL);
+    out.push_str("unchanged: ");
+    out.push_i64(stats.unchanged as i64);
+    out.push_byte(BYTE_NL);
+    out.push_str("hunks: ");
+    out.push_i64(stats.hunks as i64);
+    out.push_byte(BYTE_NL);
+}

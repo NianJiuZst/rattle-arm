@@ -1,0 +1,343 @@
+// CLI entry point for `text_diff`: verified unified text diff tool.
+//
+// Usage:
+//   text_diff [-U <context>] [--stat] <file_a> <file_b>
+//
+// Exit codes (matching POSIX `diff`):
+//   0 - inputs are identical
+//   1 - inputs differ
+//   2 - usage error, invalid context, unreadable file, or complexity limit
+
+mod lines;
+mod diff;
+mod unified;
+
+use diff::{MAX_EDIT_DIST, OP_DELETE, OP_EQUAL, OP_INSERT, compute_diff, compute_stats};
+use lines::{MAX_FILE_BYTES, MAX_LINES, push_str_bytes, split_lines};
+use std::env::{arg_at, args_count};
+use std::fs::read_bytes;
+use std::io::{eprint_str, eprintln_str};
+use std::option::Option;
+use std::process::exit;
+use std::string::{String, str_byte_at};
+use std::vec::Vec;
+use unified::{collect_hunks, format_stats, format_unified_diff};
+
+const BYTE_ZERO: u8 = 48;
+const BYTE_NINE: u8 = 57;
+const BYTE_MINUS: u8 = 45;
+const MAX_CONTEXT: usize = 1000000000;
+
+fn fail_usage()
+    ensures { false }
+{
+    eprintln_str("error: usage: text_diff [-U <context>] [--stat] <file_a> <file_b>");
+    exit(2);
+}
+
+fn fail_msg(prefix: str, detail: str)
+    ensures { false }
+{
+    eprint_str(prefix);
+    eprintln_str(detail);
+    exit(2);
+}
+
+fn parse_context(s: str) -> i64 {
+    let n = len(s);
+    if n == 0 {
+        return -1;
+    }
+    let mut val: usize = 0;
+    let mut i: usize = 0;
+    while i < n
+        invariant { i <= n && val <= MAX_CONTEXT }
+        decreases { n - i }
+    {
+        let ch = str_byte_at(s, i);
+        if ch < BYTE_ZERO || ch > BYTE_NINE {
+            return -1;
+        }
+        let digit: usize = ch - BYTE_ZERO as usize;
+        if val < MAX_CONTEXT {
+            if val <= (MAX_CONTEXT - digit) / 10 {
+                val = val * 10 + digit;
+            } else {
+                val = MAX_CONTEXT;
+            }
+        }
+        i += 1;
+    }
+    val as i64
+}
+
+fn main() {
+    let argc = args_count();
+    if argc < 3 {
+        fail_usage();
+    }
+    let mut ctx: usize = 3;
+    let mut stat_mode: bool = false;
+    let mut has_a: bool = false;
+    let mut has_b: bool = false;
+    let mut path_a = String::new();
+    let mut path_b = String::new();
+
+    let mut expect_ctx: bool = false;
+    let mut idx: usize = 1;
+    while idx < argc
+        invariant { idx <= argc }
+        decreases { argc - idx }
+    {
+        let mut arg = arg_at(idx);
+        if expect_ctx {
+            let parsed = parse_context(arg.as_str());
+            if parsed < 0 {
+                let mut bad = arg;
+                path_a.free();
+                path_b.free();
+                eprint_str("error: invalid context value: ");
+                eprintln_str(bad.as_str());
+                bad.free();
+                exit(2);
+            }
+            arg.free();
+            ctx = parsed as usize;
+            expect_ctx = false;
+        } else if !has_a && arg.eq_str("-U") {
+            arg.free();
+            expect_ctx = true;
+        } else if !has_a && arg.eq_str("--stat") {
+            arg.free();
+            stat_mode = true;
+        } else if !has_a && arg.len() > 0 && arg.byte_at(0) == BYTE_MINUS {
+            let mut bad = arg;
+            path_a.free();
+            path_b.free();
+            eprint_str("error: unknown option: ");
+            eprintln_str(bad.as_str());
+            bad.free();
+            exit(2);
+        } else if !has_a {
+            path_a.free();
+            path_a = arg;
+            has_a = true;
+        } else if !has_b {
+            path_b.free();
+            path_b = arg;
+            has_b = true;
+        } else {
+            arg.free();
+            path_a.free();
+            path_b.free();
+            fail_usage();
+        }
+        idx += 1;
+    }
+
+    if expect_ctx || !has_a || !has_b {
+        path_a.free();
+        path_b.free();
+        fail_usage();
+    }
+
+    let opt_a = read_bytes(path_a.as_str());
+    let mut a_bytes = Vec::<u8>::new();
+    let mut a_ok: bool = false;
+    match opt_a {
+        Option::<Vec<u8>>::Some(v) => {
+            a_bytes.free();
+            a_bytes = v;
+            a_ok = true;
+        }
+        Option::<Vec<u8>>::None => {
+            a_ok = false;
+        }
+    }
+    if !a_ok {
+        a_bytes.free();
+        path_b.free();
+        eprint_str("error: failed to read file: ");
+        eprintln_str(path_a.as_str());
+        path_a.free();
+        exit(2);
+    }
+
+    let opt_b = read_bytes(path_b.as_str());
+    let mut b_bytes = Vec::<u8>::new();
+    let mut b_ok: bool = false;
+    match opt_b {
+        Option::<Vec<u8>>::Some(v) => {
+            b_bytes.free();
+            b_bytes = v;
+            b_ok = true;
+        }
+        Option::<Vec<u8>>::None => {
+            b_ok = false;
+        }
+    }
+    if !b_ok {
+        b_bytes.free();
+        a_bytes.free();
+        path_a.free();
+        eprint_str("error: failed to read file: ");
+        eprintln_str(path_b.as_str());
+        path_b.free();
+        exit(2);
+    }
+
+    if a_bytes.len() > MAX_FILE_BYTES || b_bytes.len() > MAX_FILE_BYTES {
+        let too_big_a = a_bytes.len() > MAX_FILE_BYTES;
+        a_bytes.free();
+        b_bytes.free();
+        if too_big_a {
+            path_b.free();
+            eprint_str("error: file exceeds size limit: ");
+            eprintln_str(path_a.as_str());
+            path_a.free();
+        } else {
+            path_a.free();
+            eprint_str("error: file exceeds size limit: ");
+            eprintln_str(path_b.as_str());
+            path_b.free();
+        }
+        exit(2);
+    }
+
+    let mut a_lines = split_lines(&a_bytes);
+    let mut b_lines = split_lines(&b_bytes);
+    if a_lines.len() > MAX_LINES || b_lines.len() > MAX_LINES {
+        a_lines.free();
+        b_lines.free();
+        a_bytes.free();
+        b_bytes.free();
+        path_a.free();
+        path_b.free();
+        fail_msg("error: ", "file exceeds maximum line count (65536)");
+    }
+
+    let mut res = compute_diff(&a_bytes, &a_lines, &b_bytes, &b_lines, MAX_EDIT_DIST);
+    if !res.ok {
+        res.ops.free();
+        a_lines.free();
+        b_lines.free();
+        a_bytes.free();
+        b_bytes.free();
+        path_a.free();
+        path_b.free();
+        fail_msg("error: ", "diff exceeds complexity limit (edit distance > 2048)");
+    }
+
+    let mut hunks = collect_hunks(&res.ops, ctx);
+    let differs: bool = hunks.len() > 0;
+    let mut out = String::new();
+    if stat_mode {
+        let stats = compute_stats(a_lines.len(), b_lines.len(), &res.ops, hunks.len());
+        format_stats(&stats, &mut out);
+    } else if differs {
+        format_unified_diff(path_a.as_str(), path_b.as_str(), &a_bytes, &a_lines, &b_bytes, &b_lines, &res.ops, &hunks, &mut out);
+    }
+
+    if out.len() > 0 {
+        print_str(out.as_str());
+    }
+
+    out.free();
+    hunks.free();
+    res.ops.free();
+    a_lines.free();
+    b_lines.free();
+    a_bytes.free();
+    b_bytes.free();
+    path_a.free();
+    path_b.free();
+
+    if differs {
+        exit(1);
+    }
+    exit(0);
+}
+
+#[test]
+fn test_diff_and_unified_format() {
+    let mut a = Vec::<u8>::new();
+    let mut b = Vec::<u8>::new();
+    push_str_bytes(&mut a, "a\nb\nc\nd\ne\nf\n");
+    push_str_bytes(&mut b, "a\nB\nc\nd\ne\nF");
+
+    let mut la = split_lines(&a);
+    let mut lb = split_lines(&b);
+    assert_eq_usize(la.len(), 6);
+    assert_eq_usize(lb.len(), 6);
+    if la.len() == 6 && lb.len() == 6 {
+        assert_eq_bool(la.at(5).has_nl, true);
+        assert_eq_bool(lb.at(5).has_nl, false);
+    }
+
+    let mut res = compute_diff(&a, &la, &b, &lb, MAX_EDIT_DIST);
+    assert_eq_bool(res.ok, true);
+    assert_eq_usize(res.ops.len(), 8);
+    if res.ops.len() == 8 {
+        assert_eq_bool(res.ops.at(0).kind == OP_EQUAL, true);
+        assert_eq_bool(res.ops.at(1).kind == OP_DELETE, true);
+        assert_eq_bool(res.ops.at(2).kind == OP_INSERT, true);
+        assert_eq_bool(res.ops.at(6).kind == OP_DELETE, true);
+        assert_eq_bool(res.ops.at(7).kind == OP_INSERT, true);
+    }
+
+    // At -U 0, the two changes are separated (2 hunks).
+    let mut h0 = collect_hunks(&res.ops, 0);
+    assert_eq_usize(h0.len(), 2);
+    let st0 = compute_stats(la.len(), lb.len(), &res.ops, h0.len());
+    assert_eq_bool(st0.identical, false);
+    assert_eq_usize(st0.insertions, 2);
+    assert_eq_usize(st0.deletions, 2);
+    assert_eq_usize(st0.unchanged, 4);
+
+    // At -U 3, gap is 3 equal lines <= 6, so they merge into 1 hunk.
+    let mut h3 = collect_hunks(&res.ops, 3);
+    assert_eq_usize(h3.len(), 1);
+
+    let mut out0 = String::new();
+    format_unified_diff("a", "b", &a, &la, &b, &lb, &res.ops, &h0, &mut out0);
+    assert_eq_bool(out0.eq_str("--- a\n+++ b\n@@ -2 +2 @@\n-b\n+B\n@@ -6 +6 @@\n-f\n+F\n\\ No newline at end of file\n"), true);
+
+    out0.free();
+    h3.free();
+    h0.free();
+    res.ops.free();
+    la.free();
+    lb.free();
+    a.free();
+    b.free();
+}
+
+#[test]
+fn test_empty_and_no_newline() {
+    let mut empty = Vec::<u8>::new();
+    let mut one = Vec::<u8>::new();
+    push_str_bytes(&mut one, "hello");
+
+    let mut le = split_lines(&empty);
+    let mut lo = split_lines(&one);
+    assert_eq_usize(le.len(), 0);
+    assert_eq_usize(lo.len(), 1);
+    if lo.len() == 1 {
+        assert_eq_bool(lo.at(0).has_nl, false);
+    }
+
+    let mut res = compute_diff(&empty, &le, &one, &lo, MAX_EDIT_DIST);
+    assert_eq_bool(res.ok, true);
+    let mut h = collect_hunks(&res.ops, 3);
+    let mut out = String::new();
+    format_unified_diff("empty", "one", &empty, &le, &one, &lo, &res.ops, &h, &mut out);
+    assert_eq_bool(out.eq_str("--- empty\n+++ one\n@@ -0,0 +1 @@\n+hello\n\\ No newline at end of file\n"), true);
+
+    out.free();
+    h.free();
+    res.ops.free();
+    le.free();
+    lo.free();
+    empty.free();
+    one.free();
+}

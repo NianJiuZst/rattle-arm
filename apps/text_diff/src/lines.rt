@@ -1,0 +1,130 @@
+// Line splitting, metadata preservation, and fast byte-exact comparison.
+//
+// Files are split on LF (0x0A). CR (0x0D) is preserved verbatim as the final
+// byte of line content, so CRLF vs LF differences remain visible and unified
+// patch application reconstructs exact input bytes.
+
+use std::string::{String, str_byte_at};
+use std::vec::Vec;
+
+pub const BYTE_NL: u8 = 10;
+pub const MAX_FILE_BYTES: usize = 16777216;
+pub const MAX_LINES: usize = 65536;
+
+pub struct Line {
+    pub start: usize,
+    pub len: usize,
+    pub has_nl: bool,
+    pub hash: usize,
+}
+
+#[total]
+pub fn hash_range(bytes: &Vec<u8>, start: usize, count: usize) -> usize
+    requires { start <= bytes.len() && count <= bytes.len() - start }
+{
+    // FNV-1a 64-bit hash used only as a fast negative filter before exact compare.
+    let mut h: usize = 14695981039346656037;
+    let mut i: usize = 0;
+    while i < count
+        invariant { i <= count && start + count <= bytes.len() }
+        decreases { count - i }
+    {
+        h = (h ^ bytes.at(start + i) as usize) * 1099511628211;
+        i += 1;
+    }
+    h
+}
+
+pub fn split_lines(bytes: &Vec<u8>) -> Vec<Line> {
+    let mut lines = Vec::<Line>::new();
+    let total = bytes.len();
+    if total == 0 {
+        return lines;
+    }
+
+    let mut line_start: usize = 0;
+    let mut i: usize = 0;
+    while i < total
+        invariant { line_start <= i && i <= total }
+        decreases { total - i }
+    {
+        if bytes.at(i) == BYTE_NL {
+            let line_len = i - line_start;
+            let h = hash_range(bytes, line_start, line_len);
+            lines.push(Line {
+                start: line_start,
+                len: line_len,
+                has_nl: true,
+                hash: h,
+            });
+            line_start = i + 1;
+        }
+        i += 1;
+    }
+
+    if line_start < total {
+        let line_len = total - line_start;
+        let h = hash_range(bytes, line_start, line_len);
+        lines.push(Line {
+            start: line_start,
+            len: line_len,
+            has_nl: false,
+            hash: h,
+        });
+    }
+    lines
+}
+
+#[total]
+pub fn lines_equal(a_bytes: &Vec<u8>, a_lines: &Vec<Line>, a_idx: usize, b_bytes: &Vec<u8>, b_lines: &Vec<Line>, b_idx: usize) -> bool
+    requires { a_idx < a_lines.len() && b_idx < b_lines.len() }
+{
+    let la = a_lines.at(a_idx);
+    let lb = b_lines.at(b_idx);
+    if la.has_nl != lb.has_nl || la.len != lb.len || la.hash != lb.hash {
+        return false;
+    }
+    if la.start > a_bytes.len() || la.len > a_bytes.len() - la.start {
+        return false;
+    }
+    if lb.start > b_bytes.len() || lb.len > b_bytes.len() - lb.start {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < la.len
+        invariant { i <= la.len && la.len == lb.len && la.start <= a_bytes.len() && la.len <= a_bytes.len() - la.start && lb.start <= b_bytes.len() && lb.len <= b_bytes.len() - lb.start }
+        decreases { la.len - i }
+    {
+        if a_bytes.at(la.start + i) != b_bytes.at(lb.start + i) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn push_str_bytes(dst: &mut Vec<u8>, s: str) {
+    let n = len(s);
+    let mut i: usize = 0;
+    while i < n
+        invariant { i <= n }
+        decreases { n - i }
+    {
+        dst.push(str_byte_at(s, i));
+        i += 1;
+    }
+}
+
+pub fn push_line_bytes(dst: &mut String, bytes: &Vec<u8>, line: Line) {
+    if line.start > bytes.len() || line.len > bytes.len() - line.start {
+        return;
+    }
+    let mut i: usize = 0;
+    while i < line.len
+        invariant { i <= line.len && line.start <= bytes.len() && line.len <= bytes.len() - line.start }
+        decreases { line.len - i }
+    {
+        dst.push_byte(bytes.at(line.start + i));
+        i += 1;
+    }
+}

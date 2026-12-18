@@ -1,0 +1,432 @@
+// Myers O((N+M)D) shortest-edit-script diff engine and summary stats.
+//
+// Deterministic tie-breaking:
+//   1. Trim the longest common prefix first, then the longest common suffix
+//      from the remaining slices.
+//   2. On the middle slices, run forward Myers shortest-edit-script with
+//      `down = (k == -d) || (k != d && V[k - 1] < V[k + 1])`.
+//   3. Within each contiguous non-equal run between EQUAL lines, emit all
+//      DELETE ops before all INSERT ops while preserving relative order.
+
+use lines::{Line, lines_equal};
+use std::vec::Vec;
+
+pub const OP_EQUAL: u8 = 0;
+pub const OP_DELETE: u8 = 1;
+pub const OP_INSERT: u8 = 2;
+
+// Upper bound on edit distance D. With dense per-layer storage of size
+// (2*d + 1), layer d starts at offset d*d, so total trace entries <= (D+1)^2
+// (at most 4,198,401 i64 entries, ~32 MiB).
+pub const MAX_EDIT_DIST: usize = 2048;
+
+pub struct EditOp {
+    pub kind: u8,
+    pub a_idx: usize,
+    pub b_idx: usize,
+}
+
+pub struct DiffResult {
+    pub ok: bool,
+    pub ops: Vec<EditOp>,
+}
+
+pub struct DiffStats {
+    pub identical: bool,
+    pub lines_a: usize,
+    pub lines_b: usize,
+    pub insertions: usize,
+    pub deletions: usize,
+    pub unchanged: usize,
+    pub hunks: usize,
+}
+
+fn push_canonical_mid(ops: &mut Vec<EditOp>, rev_mid: &Vec<EditOp>) {
+    let total = rev_mid.len();
+    let mut del_buf = Vec::<EditOp>::new();
+    let mut ins_buf = Vec::<EditOp>::new();
+
+    let mut rem = total;
+    while rem > 0
+        invariant { rem <= total }
+        decreases { rem }
+    {
+        rem -= 1;
+        let op = rev_mid.at(rem);
+        if op.kind == OP_EQUAL {
+            let mut di: usize = 0;
+            while di < del_buf.len()
+                invariant { di <= del_buf.len() }
+                decreases { del_buf.len() - di }
+            {
+                ops.push(del_buf.at(di));
+                di += 1;
+            }
+            del_buf.clear();
+            let mut ii: usize = 0;
+            while ii < ins_buf.len()
+                invariant { ii <= ins_buf.len() }
+                decreases { ins_buf.len() - ii }
+            {
+                ops.push(ins_buf.at(ii));
+                ii += 1;
+            }
+            ins_buf.clear();
+            ops.push(op);
+        } else if op.kind == OP_DELETE {
+            del_buf.push(op);
+        } else {
+            ins_buf.push(op);
+        }
+    }
+
+    let mut di: usize = 0;
+    while di < del_buf.len()
+        invariant { di <= del_buf.len() }
+        decreases { del_buf.len() - di }
+    {
+        ops.push(del_buf.at(di));
+        di += 1;
+    }
+    let mut ii: usize = 0;
+    while ii < ins_buf.len()
+        invariant { ii <= ins_buf.len() }
+        decreases { ins_buf.len() - ii }
+    {
+        ops.push(ins_buf.at(ii));
+        ii += 1;
+    }
+    del_buf.free();
+    ins_buf.free();
+}
+
+fn trace_at_checked(trace: &Vec<i64>, base: usize, idx: usize, layer_len: usize) -> i64 {
+    if idx < layer_len {
+        let pos: usize = base + idx;
+        if pos < trace.len() {
+            return trace.at(pos);
+        }
+    }
+    0
+}
+
+fn myers_choose_down(trace: &Vec<i64>, prev_base: usize, prev_len: usize, offset: usize, d: usize) -> bool {
+    if offset == 0 {
+        return true;
+    }
+    if offset == d * 2 || offset < 2 {
+        return false;
+    }
+    let left_x = trace_at_checked(trace, prev_base, offset - 2, prev_len);
+    let right_x = trace_at_checked(trace, prev_base, offset, prev_len);
+    left_x < right_x
+}
+
+fn follow_snake(a_bytes: &Vec<u8>, a_lines: &Vec<Line>, b_bytes: &Vec<u8>, b_lines: &Vec<Line>, prefix: usize, n_mid: usize, m_mid: usize, start_x: i64, start_y: i64) -> i64 {
+    let n_i64: i64 = n_mid as i64;
+    let m_i64: i64 = m_mid as i64;
+    let mut x: i64 = start_x;
+    let mut y: i64 = start_y;
+    while x >= 0 && y >= 0 && x < n_i64 && y < m_i64 {
+        let ai: usize = prefix + (x as usize);
+        let bi: usize = prefix + (y as usize);
+        if ai >= a_lines.len() || bi >= b_lines.len() {
+            break;
+        }
+        if !lines_equal(a_bytes, a_lines, ai, b_bytes, b_lines, bi) {
+            break;
+        }
+        x += 1;
+        y += 1;
+    }
+    x
+}
+
+fn find_myers_trace(a_bytes: &Vec<u8>, a_lines: &Vec<Line>, b_bytes: &Vec<u8>, b_lines: &Vec<Line>, prefix: usize, n_mid: usize, m_mid: usize, max_sum: usize, trace: &mut Vec<i64>) -> i64
+    requires { prefix + n_mid <= a_lines.len() && prefix + m_mid <= b_lines.len() && max_sum <= MAX_EDIT_DIST }
+{
+    // Layer d = 0: common prefix was already stripped, so snake length is 0.
+    trace.push(0);
+
+    let n_i64: i64 = n_mid as i64;
+    let m_i64: i64 = m_mid as i64;
+    let mut d: usize = 1;
+
+    while d <= max_sum
+        invariant { d >= 1 && d <= max_sum + 1 && max_sum <= MAX_EDIT_DIST && prefix + n_mid <= a_lines.len() && prefix + m_mid <= b_lines.len() }
+        decreases { max_sum + 1 - d }
+    {
+        let prev_d: usize = d - 1;
+        let prev_base: usize = prev_d * prev_d;
+        let prev_len: usize = 2 * prev_d + 1;
+        if trace.len() < prev_base + prev_len {
+            return -1;
+        }
+        let d_i64: i64 = d as i64;
+        let layer_len: usize = 2 * d + 1;
+        let mut offset: usize = 0;
+        while offset < layer_len
+            invariant { offset <= layer_len && layer_len == 2 * d + 1 && d <= max_sum && max_sum <= MAX_EDIT_DIST && prefix + n_mid <= a_lines.len() && prefix + m_mid <= b_lines.len() }
+            decreases { layer_len - offset }
+        {
+            if offset % 2 == 0 {
+                let k: i64 = (offset as i64) - d_i64;
+                let down = myers_choose_down(trace, prev_base, prev_len, offset, d);
+                let start_x: i64 = if down {
+                    trace_at_checked(trace, prev_base, offset, prev_len)
+                } else if offset >= 2 {
+                    trace_at_checked(trace, prev_base, offset - 2, prev_len) + 1
+                } else {
+                    0
+                };
+                let start_y: i64 = start_x - k;
+                let end_x: i64 = follow_snake(a_bytes, a_lines, b_bytes, b_lines, prefix, n_mid, m_mid, start_x, start_y);
+                let end_y: i64 = end_x - k;
+                trace.push(end_x);
+                if end_x == n_i64 && end_y == m_i64 {
+                    return d as i64;
+                }
+            } else {
+                trace.push(0);
+            }
+            offset += 1;
+        }
+        d += 1;
+    }
+    -1
+}
+
+fn backtrack_myers(trace: &Vec<i64>, final_d: usize, prefix: usize, n_mid: usize, m_mid: usize, rev_mid: &mut Vec<EditOp>)
+    requires { final_d <= MAX_EDIT_DIST }
+{
+    let mut bx: i64 = n_mid as i64;
+    let mut by: i64 = m_mid as i64;
+    let mut cur_d: usize = final_d;
+
+    while cur_d > 0
+        invariant { cur_d <= MAX_EDIT_DIST }
+        decreases { cur_d }
+    {
+        let prev_d: usize = cur_d - 1;
+        let prev_base: usize = prev_d * prev_d;
+        let prev_len: usize = 2 * prev_d + 1;
+        let k: i64 = bx - by;
+        let offset_i64: i64 = k + (cur_d as i64);
+        let down: bool = if offset_i64 >= 0 {
+            myers_choose_down(trace, prev_base, prev_len, offset_i64 as usize, cur_d)
+        } else {
+            true
+        };
+
+        let prev_k: i64 = if down {
+            k + 1
+        } else {
+            k - 1
+        };
+        let pki_i64: i64 = (prev_d as i64) + prev_k;
+        let prev_x: i64 = if pki_i64 >= 0 {
+            trace_at_checked(trace, prev_base, pki_i64 as usize, prev_len)
+        } else {
+            0
+        };
+        let prev_y: i64 = prev_x - prev_k;
+
+        while bx > prev_x && by > prev_y {
+            bx -= 1;
+            by -= 1;
+            if bx >= 0 && by >= 0 {
+                rev_mid.push(EditOp {
+                    kind: OP_EQUAL,
+                    a_idx: prefix + (bx as usize),
+                    b_idx: prefix + (by as usize),
+                });
+            }
+        }
+
+        if down {
+            by -= 1;
+            if bx >= 0 && by >= 0 {
+                rev_mid.push(EditOp {
+                    kind: OP_INSERT,
+                    a_idx: prefix + (bx as usize),
+                    b_idx: prefix + (by as usize),
+                });
+            }
+        } else {
+            bx -= 1;
+            if bx >= 0 && by >= 0 {
+                rev_mid.push(EditOp {
+                    kind: OP_DELETE,
+                    a_idx: prefix + (bx as usize),
+                    b_idx: prefix + (by as usize),
+                });
+            }
+        }
+        cur_d -= 1;
+    }
+
+    // Flush any remaining initial diagonal snake (normally empty after prefix strip).
+    while bx > 0 && by > 0 {
+        bx -= 1;
+        by -= 1;
+        rev_mid.push(EditOp {
+            kind: OP_EQUAL,
+            a_idx: prefix + (bx as usize),
+            b_idx: prefix + (by as usize),
+        });
+    }
+}
+
+pub fn compute_diff(a_bytes: &Vec<u8>, a_lines: &Vec<Line>, b_bytes: &Vec<u8>, b_lines: &Vec<Line>, max_d_limit: usize) -> DiffResult
+    requires { max_d_limit <= MAX_EDIT_DIST }
+{
+    let total_a = a_lines.len();
+    let total_b = b_lines.len();
+    let mut ops = Vec::<EditOp>::new();
+
+    // 1. Common prefix
+    let mut prefix: usize = 0;
+    while prefix < total_a && prefix < total_b
+        invariant { prefix <= total_a && prefix <= total_b }
+        decreases { total_a - prefix }
+    {
+        if !lines_equal(a_bytes, a_lines, prefix, b_bytes, b_lines, prefix) {
+            break;
+        }
+        prefix += 1;
+    }
+
+    // 2. Common suffix on the remaining slices
+    let mut n_mid: usize = total_a - prefix;
+    let mut m_mid: usize = total_b - prefix;
+    let mut suffix: usize = 0;
+    while n_mid > 0 && m_mid > 0
+        invariant { prefix + n_mid + suffix == total_a && prefix + m_mid + suffix == total_b }
+        decreases { n_mid }
+    {
+        if !lines_equal(a_bytes, a_lines, prefix + n_mid - 1, b_bytes, b_lines, prefix + m_mid - 1) {
+            break;
+        }
+        n_mid -= 1;
+        m_mid -= 1;
+        suffix += 1;
+    }
+
+    // Emit common prefix equal ops
+    let mut pi: usize = 0;
+    while pi < prefix
+        invariant { pi <= prefix }
+        decreases { prefix - pi }
+    {
+        ops.push(EditOp {
+            kind: OP_EQUAL,
+            a_idx: pi,
+            b_idx: pi,
+        });
+        pi += 1;
+    }
+
+    // Fast paths when at least one middle slice is empty
+    if n_mid == 0 {
+        let mut bi: usize = 0;
+        while bi < m_mid
+            invariant { bi <= m_mid }
+            decreases { m_mid - bi }
+        {
+            ops.push(EditOp {
+                kind: OP_INSERT,
+                a_idx: prefix,
+                b_idx: prefix + bi,
+            });
+            bi += 1;
+        }
+    } else if m_mid == 0 {
+        let mut ai: usize = 0;
+        while ai < n_mid
+            invariant { ai <= n_mid }
+            decreases { n_mid - ai }
+        {
+            ops.push(EditOp {
+                kind: OP_DELETE,
+                a_idx: prefix + ai,
+                b_idx: prefix,
+            });
+            ai += 1;
+        }
+    } else {
+        // 3. Forward Myers O((N+M)D) search on middle slices
+        let bounded_limit: usize = if max_d_limit <= MAX_EDIT_DIST {
+            max_d_limit
+        } else {
+            MAX_EDIT_DIST
+        };
+        let max_sum: usize = if n_mid <= bounded_limit && m_mid <= bounded_limit - n_mid {
+            n_mid + m_mid
+        } else {
+            bounded_limit
+        };
+
+        let mut trace = Vec::<i64>::new();
+        let found_d: i64 = find_myers_trace(a_bytes, a_lines, b_bytes, b_lines, prefix, n_mid, m_mid, max_sum, &mut trace);
+        if found_d < 0 || found_d as usize > MAX_EDIT_DIST {
+            trace.free();
+            ops.free();
+            return DiffResult { ok: false, ops: Vec::<EditOp>::new() };
+        }
+
+        // 4. Backtrack from (n_mid, m_mid) at step found_d down to (0, 0).
+        let mut rev_mid = Vec::<EditOp>::new();
+        backtrack_myers(&trace, found_d as usize, prefix, n_mid, m_mid, &mut rev_mid);
+        push_canonical_mid(&mut ops, &rev_mid);
+        rev_mid.free();
+        trace.free();
+    }
+
+    // Emit common suffix equal ops
+    let mut si: usize = 0;
+    while si < suffix
+        invariant { si <= suffix && prefix + n_mid + suffix == total_a && prefix + m_mid + suffix == total_b }
+        decreases { suffix - si }
+    {
+        ops.push(EditOp {
+            kind: OP_EQUAL,
+            a_idx: prefix + n_mid + si,
+            b_idx: prefix + m_mid + si,
+        });
+        si += 1;
+    }
+
+    DiffResult { ok: true, ops: ops }
+}
+
+pub fn compute_stats(lines_a: usize, lines_b: usize, ops: &Vec<EditOp>, hunk_count: usize) -> DiffStats {
+    let mut insertions: usize = 0;
+    let mut deletions: usize = 0;
+    let mut unchanged: usize = 0;
+    let n = ops.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant { i <= n }
+        decreases { n - i }
+    {
+        let op = ops.at(i);
+        if op.kind == OP_EQUAL {
+            unchanged += 1;
+        } else if op.kind == OP_DELETE {
+            deletions += 1;
+        } else {
+            insertions += 1;
+        }
+        i += 1;
+    }
+    let identical: bool = insertions == 0 && deletions == 0;
+    DiffStats {
+        identical: identical,
+        lines_a: lines_a,
+        lines_b: lines_b,
+        insertions: insertions,
+        deletions: deletions,
+        unchanged: unchanged,
+        hunks: hunk_count,
+    }
+}
